@@ -9898,6 +9898,36 @@ bool CodeGen::mapParBodyPurity(const Node &s, const std::string &aliasBare,
             if (e.name.find('g') != std::string::npos) return false;
             return !e.right || exprOk(*e.right, false);
         }
+        case NK::TrOp: {
+            /* //r returns a non-mutating copy of the operand (default $_ in a
+               closed map body) — safe to fan out. In-place tr/// (no /r)
+               writes the borrowed $_, so it stays sequential. */
+            if (asWrite) return false;
+            size_t a = e.sval.find('\x01'), b = e.sval.find('\x01', a + 1);
+            std::string flags = b == std::string::npos ? std::string() : e.sval.substr(b + 1);
+            if (flags.find('r') == std::string::npos) return false;
+            return e.left && exprOk(*e.left, false);
+        }
+        case NK::RegexSubst: {
+            /* //r with a LITERAL replacement (no $/@ interp → no capture
+               reads), no /g, no interpolated pattern — returns a non-mutating
+               copy of $_, safe to fan out. In-place s/// writes $_; /g uses
+               pos(); /gr yields a list; a repl with $1 reads the global
+               capture slots. All stay sequential. */
+            if (asWrite) return false;
+            size_t sep = e.name.find('\x01');
+            if (sep == std::string::npos) return false;
+            std::string repl  = e.name.substr(0, sep);
+            std::string flags = e.name.substr(sep + 1);
+            if (flags.find('r') == std::string::npos ||
+                flags.find('g') != std::string::npos)
+                return false;
+            if (e.right) return false;                       /* interp pattern */
+            if (repl.find('$') != std::string::npos ||
+                repl.find('@') != std::string::npos)
+                return false;                                /* interp repl   */
+            return e.left ? exprOk(*e.left, false) : true;   /* bare s///r on $_ */
+        }
         default:
             return false;
         }
@@ -18271,6 +18301,16 @@ Value *CodeGen::emitExpr(const Node &n) {
         Value *sv = builder_.CreateGlobalStringPtr(search, "tr_s");
         Value *rv = builder_.CreateGlobalStringPtr(repl,   "tr_r");
         Value *fv = builder_.CreateGlobalStringPtr(flags,  "tr_f");
+        if (flags.find('r') != std::string::npos) {
+            /* /r returns a modified COPY and leaves the original untouched
+               (matches real Perl: `my $c = $s =~ tr/a/b/r` is the new
+               string, not the count). perl_tr mutates its operand, so clone
+               first and discard the count. perlc previously returned the
+               count and mutated in place — a bug. */
+            Value *copy = callRT("perl_clone", {str});
+            callRT("perl_tr", {copy, sv, rv, fv});
+            return copy;
+        }
         Value *cnt = callRT("perl_tr", {str, sv, rv, fv});
         return callRT("perl_alloc_int", {cnt});
     }

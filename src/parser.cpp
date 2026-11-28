@@ -911,7 +911,17 @@ NodePtr Parser::parseStmt() {
                  + "\x01" + txt.substr(s2 + 1);             /* flags */
         if (NodePtr interp = interpRegexPattern(n->sval, line))
             n->right = std::move(interp);
-        return parseModifier(std::move(n), line);
+        /* D235 / opt_strat 18: wrap the bareword s/// in an ExprStmt, just
+           like the general expression-statement fallback at line 1061 (and
+           like the bareword m// and tr// that fall through it). Leaving it
+           as a bare RegexSubst would make the map/grep body emission fall
+           through to emitStmt(), which discards the value — so `map {
+           s/a/X/r }` yielded nothing while the identical `map { tr///r }`
+           worked. Statement-level s/// is unaffected: emitStmt's ExprStmt
+           case also just does `freeIfOwned(emitExpr(...))`. */
+        auto es = std::make_unique<Node>();
+        es->kind = NK::ExprStmt; es->left = std::move(n); es->line = line;
+        return parseModifier(std::move(es), line);
     }
     if (check(TK::KW_UNTIL)) {
         advance();
