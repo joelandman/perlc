@@ -19,7 +19,17 @@ src/*.a
 *.so
 *.dylib
 /tmp/
-lib/
+# Top-level generated module-install tree (the -pm option installs here).
+# Rooted at /lib/: a bare `lib/` also matched tests/lib/ and silently
+# dropped the E/*.pm fixture modules the Exporter/import tests depend on
+# (git never saw them, so those tests failed on a fresh clone).
+/lib/
+# Generated Module::Build/cpanm artifacts that sometimes land in tests/lib:
+tests/lib/MYMETA.json
+tests/lib/MYMETA.yml
+tests/lib/pm_to_blib
+tests/lib/Makefile
+tests/lib/Makefile.old
 arith_bin
 test_*.pl
 tests/mbs
