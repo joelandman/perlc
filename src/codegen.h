@@ -631,6 +631,13 @@ private:
     llvm::Value *ifValueSlot_ = nullptr;
     bool realReturnInBlockValue_ = false;
     bool swallowBlockReturn_ = false;
+    /* Sort comparator (i64-returning LLVM function): a `return` in a
+        non-trailing if-arm goes through emitStmt's real-return path, which
+        otherwise emits `ret ptr` (a boxed PerlValue) — wrong for an i64
+        return type (LLVM verify error). While this is set, the real-return
+        path wraps the value in perl_to_int() so it emits ret i64, matching
+        the trailing-return path. Tests: d215_sortcmp_nonlast_return. */
+    bool comparatorI64Return_ = false;
     llvm::Value *emitBinOp(const Node &n);
     llvm::Value *emitI64OverflowCheckedBinOp(const Node &n); /* D103: plus/minus/mul only */
     /* D132: emitBinOp's F64 fast path guard for + - * with a scalar-variable

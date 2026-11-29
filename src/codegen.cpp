@@ -1741,6 +1741,64 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         Value *hi = emitExpr(*n.right);
         return callRT("perl_range", {lo, hi});
     }
+    /* D215 1b: a `do { BLOCK }` in a list-producing position must expand
+       to the whole list (like a sub body in list context), not just its
+       last element. emitArrayPtr() is the list-context entry point, so
+       force list context and emit the block's list. The block's list path
+       produces a PERL_LIST_RESULT wrapper; perl_unwrap_list_return()
+       extracts the PerlArray* perl_array_extend/perl_print_array expect
+       (and wraps a non-list last value into a one-element array, matching
+       `push @a, do { 5 }`). */
+    if (n.kind == NK::Block) {
+         /* `scalar do { ... }` — the scalar keyword forces scalar context,
+            so this block yields its scalar (last) value, never spreads.
+            emitArrayPtr is only ever called from list positions, so a
+            scalar_ctx block reaching here is defensive; emit scalar and
+            wrap the single value. */
+         if (n.sval == "scalar_ctx") {
+             int savedCtx = callCtx_;
+             bool savedWA = currentSubNeedsWantarray_;
+             callCtx_ = 0;
+             currentSubNeedsWantarray_ = false;
+             Value *sv = emitBlockLast(n);
+             callCtx_ = savedCtx;
+             currentSubNeedsWantarray_ = savedWA;
+             Value *av = callRT("perl_array_new", {});
+             callRT("perl_array_push_list_or_scalar", {av, sv});
+             freeIfOwned(sv);
+             return av;
+         }
+         /* D215 1b: a `do { BLOCK }` in a list-producing position must expand
+           to the whole list (like a sub body in list context), not just its
+           last element. emitArrayPtr() is the list-context entry point, so
+           force list context and emit the block's list. The block's list path
+           produces a PERL_LIST_RESULT wrapper; perl_unwrap_list_return()
+           extracts the PerlArray* perl_array_extend/perl_print_array expect
+           (and wraps a non-list last value into a one-element array, matching
+           `push @a, do { 5 }`). */
+        int savedCtx = callCtx_;
+        bool savedWA = currentSubNeedsWantarray_;
+        currentSubNeedsWantarray_ = true;
+        callCtx_ = 1;  /* emitArrayPtr() is always a list position */
+        int pushCtx = 1;
+        if (pushCtx >= 0)
+            callRT("perl_push_wantarray",
+                   {ConstantInt::get(Type::getInt32Ty(ctx_), pushCtx)});
+        Value *wrap = emitBlockLast(n);
+        /* Only pop on the fall-through path: a terminating last statement
+           (return/next/last/die) has already exited the block and popped its
+           wantarray frame itself. Emitting the pop after a terminator would
+           be code past a block terminator — an LLVM verify error. */
+        if (pushCtx >= 0 && !builder_.GetInsertBlock()->getTerminator())
+            callRT("perl_pop_wantarray", {});
+        callCtx_ = savedCtx;
+        currentSubNeedsWantarray_ = savedWA;
+        /* Past a terminator the block has no fall-through value to spread;
+           leave a clean empty array rather than code after the terminator. */
+        if (builder_.GetInsertBlock()->getTerminator())
+            return callRT("perl_array_new", {});
+        return callRT("perl_unwrap_list_return", {wrap});
+    }
     /* x in array/list context (D95):
        Real Perl only does *list* repetition when the left operand is
        syntactically a parenthesized list or qw// (both parse as ArrayLit).
@@ -2110,10 +2168,19 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
 
             currentSubBody_ = n.body.get();
             /* D215: this function returns i64. A `return` in the comparator,
-               including one inside a trailing if, is the comparison result. */
+               including one inside a trailing if, is the comparison result.
+               `comparatorI64Return_` is set so a `return` in a NON-trailing
+               if-arm (which emits via emitStmt's real-return path, not
+               emitBlockLast's last-statement capture) wraps its boxed value
+               in perl_to_int() instead of emitting `ret ptr` — which would
+               be a "return type does not match operand type" LLVM verify
+               error on the i64-returning comparator. */
             bool savedSwallow = swallowBlockReturn_;
             swallowBlockReturn_ = true;
+            bool savedCmpInt = comparatorI64Return_;
+            comparatorI64Return_ = true;
             Value *cmpResult = emitBlockLast(*n.body);
+            comparatorI64Return_ = savedCmpInt;
             swallowBlockReturn_ = savedSwallow;
             currentSubBody_ = savedBody;
 
@@ -13867,12 +13934,32 @@ void CodeGen::emitStmt(const Node &n) {
              auto *i32Ty = Type::getInt32Ty(ctx_);
              Value *fileStr = builder_.CreateGlobalStringPtr(sourceFile_, "die.file");
              Value *lineVal = ConstantInt::get(i32Ty, n.line);
-             callRT("perl_die", {v, fileStr, lineVal});
-        } else {
-            builder_.CreateRet(v);
-        }
-        break;
-    }
+             /* Item 1a: a `return` at the top level is Perl's runtime
+                die "Can't return outside a subroutine" (exit 255), not a
+                die with the return value (perlc used to print "5 at ...").
+                The value was already evaluated above for its side effects,
+                so drop the boxed value and die with the fixed message.
+                Covers both `return EXPR` and bare `return;` (identical).
+                */
+             freeIfOwned(v);
+             Value *fixedMsg = perlStr("Can't return outside a subroutine");
+             callRT("perl_die", {fixedMsg, fileStr, lineVal});
+          } else if (comparatorI64Return_) {
+              /* D215 1e: a `return` in a non-trailing if-arm of a sort
+                 comparator reaches this real-return path (emitStmt, not
+                 emitBlockLast's last-statement capture). The comparator is
+                 an i64-returning LLVM function, so wrap the boxed value in
+                 perl_to_int() and emit ret i64 — matching the trailing
+                 return path above and avoiding the "return type does not
+                 match operand type" verify error on the i64 return. */
+              Value *rv = callRT("perl_to_int", {v});
+              freeIfOwned(v);
+              builder_.CreateRet(rv);
+          } else {
+              builder_.CreateRet(v);
+          }
+          break;
+      }
 
     case NK::LocalGlob: {
         /* W29: `local *_ = ...` / `local $_ = ...` — localize the GLOBAL
@@ -14228,7 +14315,38 @@ Value *CodeGen::emitExpr(const Node &n) {
         builder_.SetCurrentDebugLocation(getDebugLoc(n.line, currentSP_));
     }
     switch (n.kind) {
-    case NK::Block:     return emitBlockLast(n);   /* do { BLOCK } in expr ctx */
+    case NK::Block: {
+         /* D215 1b: `do { BLOCK }` is an expression whose value is the
+            block's last value, evaluated in the CALLER's context — same as
+            a sub body. Set currentSubNeedsWantarray_ so a list-producing
+            last statement (e.g. `do { 1, 2, 3 }`) goes through
+            perl_array_to_list_return (wantarray-aware list) instead of the
+            scalar last-element path. Push a runtime wantarray frame
+            mirroring the EvalBlock path so perl_array_to_list_return reads
+            the right context (1=list / 0=scalar / 2=void); -1 inherits the
+            caller's already-pushed frame. */
+         int savedCtx = callCtx_;
+         bool savedWA = currentSubNeedsWantarray_;
+         currentSubNeedsWantarray_ = true;
+         int pushCtx = -1;
+         if (callCtx_ == 1)      pushCtx = 1;
+         else if (callCtx_ == 2) pushCtx = 2;
+         else if (callCtx_ != -1) pushCtx = 0;
+         if (pushCtx >= 0)
+             callRT("perl_push_wantarray",
+                    {ConstantInt::get(Type::getInt32Ty(ctx_), pushCtx)});
+         Value *r = emitBlockLast(n);
+         /* Only pop on the fall-through path: a terminating last statement
+            (return/next/last/die) has already exited the block, and the
+            return/next paths pop the wantarray frame themselves. Emitting the
+            pop after a terminator would be code past a block terminator — an
+            LLVM verify error (D215 1b regression). */
+         if (pushCtx >= 0 && !builder_.GetInsertBlock()->getTerminator())
+             callRT("perl_pop_wantarray", {});
+         callCtx_ = savedCtx;
+         currentSubNeedsWantarray_ = savedWA;
+         return r;
+     }
     case NK::UndefLit:  return perlUndef();
     case NK::IntLit:    return perlInt(n.ival);
     case NK::FloatLit:  return perlFloat(n.fval);
@@ -19610,7 +19728,8 @@ bool CodeGen::isExplicitListKind(const Node &n) {
            k == NK::KeysFunc       || k == NK::ValuesFunc     ||
            k == NK::SpliceFunc     ||
            k == NK::HashVar        ||
-           (k == NK::ReverseFunc   && n.sval != "scalar_ctx");
+           (k == NK::Block       && n.sval != "scalar_ctx") ||
+           (k == NK::ReverseFunc && n.sval != "scalar_ctx");
 }
 
  Value *CodeGen::emitShortCircuitRhs(const Node &rhsNode) {
