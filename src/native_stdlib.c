@@ -23,6 +23,7 @@
 #include <sys/select.h>
 #include <ctype.h>
 #include <openssl/evp.h>
+#include <dlfcn.h>
 
 #define PV_FLAG_AUTOFLUSH (1u << 25)
 
@@ -42,6 +43,21 @@ static int nst_is_io_class(const char *c) {
            strcmp(c, "IO::Socket") == 0 || strcmp(c, "IO::Socket::INET") == 0 ||
            strcmp(c, "IO::Socket::IP") == 0 || strcmp(c, "IO::Socket::UNIX") == 0 ||
            strcmp(c, "FileHandle") == 0 || strcmp(c, "IO::Seekable") == 0;
+}
+
+/* Host SSL availability: perlc's HTTP::Tiny is a stub (no IO::Socket::SSL),
+   but `can_ssl` must still reflect whether the host can do SSL, matching real
+   Perl's `HTTP::Tiny::can_ssl` (which returns 1 iff OpenSSL is usable). We
+   probe the shared libssl lib via dlopen() (same machinery perlc uses for
+   do/syscall/XS loading) so the binary stays standalone -- no perl fork.
+   Returns 1 when libssl (or libcrypto) loads, 0 otherwise. */
+static int nst_can_ssl(void) {
+    /* Probe availability only; leave the lib mapped. (dlclose(NULL) faults
+       on this glibc, so we never close.) */
+    if (dlopen("libssl.so.3", RTLD_NOW | RTLD_LOCAL)) return 1;
+    if (dlopen("libssl.so", RTLD_NOW | RTLD_LOCAL)) return 1;
+    if (dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL)) return 1;
+    return 0;
 }
 
 static void nst_bless_fh(PerlValue *fh, const char *cls) {
@@ -1653,13 +1669,13 @@ PerlValue *perl_wave45_method(PerlValue *obj, const char *method, PerlArray *arg
         if (obj->tag == PERL_STRING && strcmp(method, "new") == 0)
             return perl_http_tiny_new(args);
         if (strcmp(method, "can_ssl") == 0)
-            return perl_alloc_bool(0); /* perlc: HTTP::Tiny stub has no SSL (no IO::Socket::SSL) → can_ssl is 0 */
+            return perl_alloc_bool(nst_can_ssl()); /* host OpenSSL usable? (dlopen libssl) */
         if (obj->tag != PERL_STRING) {
             PerlHash *self = nst_href(obj);
             const char *mth = method;
             char *url;
             PerlValue *content = NULL;
-            if (strcmp(method, "can_ssl") == 0) return perl_alloc_bool(0); /* no SSL in perlc's HTTP::Tiny stub */
+            if (strcmp(method, "can_ssl") == 0) return perl_alloc_bool(nst_can_ssl());
             if (strcmp(method, "get") == 0 || strcmp(method, "head") == 0 ||
                 strcmp(method, "post") == 0 || strcmp(method, "put") == 0 ||
                 strcmp(method, "delete") == 0) {

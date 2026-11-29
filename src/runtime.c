@@ -18848,7 +18848,13 @@ PerlValue *perl_list_moreutils(const char *name, PerlArray *args) {
         else if (!strcmp(bare, "none")) ok = ntrue == 0;
         else if (!strcmp(bare, "notall")) ok = ntrue < n;
         else ok = ntrue == 1;
-        return perl_alloc_int(ok); /* numeric 0/1 (stringifies "0"/"1"), matching perl's List::MoreUtils any/all/none/notall/one — not the "" used by boolean-in-string ops */
+        /* scalar/bool context: false -> "" (empty, defined), true -> 1,
+           matching perl's List::MoreUtils any/all/none/notall/one. Returning
+           perl_alloc_int(0) for false was wrong: it stringified "0" instead of
+           the empty string perl produces ("print any=", (false)) -> "any=" vs
+           "any=0"). Only the scalar/bool value is handled here; list-context
+           list-return for these is left as before (not exercised by the suite). */
+        return ok ? perl_alloc_int(1) : perl_alloc_string("");
     }
     if (!strcmp(bare, "pairwise")) {
         /* block, then two lists already flattened is wrong; treat remaining as two halves if even? */

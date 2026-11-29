@@ -63,6 +63,17 @@ declare -A STDIN_INPUTS=(
     [dash_open_leading_ws_deep.pl]="hello world"
 )
 
+# Per-test environment variables applied to BOTH the perl and perlc runs via
+# run_sandboxed, as space-separated "VAR=val" pairs (KEYED BY TEST FILENAME).
+# Used to normalize host-state-dependent behavior so perl and perlc can be
+# compared byte-for-byte in a portable way — e.g. forcing Perl's Term::ReadLine
+# onto its Stub backend (matching perlc's native Stub, which does not bundle
+# Gnu/Perl/EditLine backends) via the official PERL_RL selector.
+declare -A ENV_DEFAULTS=(
+    [term_readline_smoke.pl]="PERL_RL=Stub"
+    [term_readline_deep.pl]="PERL_RL=Stub"
+)
+
 # Numeric-heavy tests where we allow FP tolerance instead of exact match.
 NUMERIC_TESTS=(
     nb.pl nbody.pl mbs.pl fibn.pl arith.pl
@@ -155,7 +166,9 @@ PY
 }
 
 # Per-test /tmp isolation via bubblewrap.
-#   run_sandboxed <command...>
+#   run_sandboxed [extra_env...] <command...>
+# extra_env is an optional space-separated "VAR=val ..." string (from
+# ENV_DEFAULTS) applied to the sandboxed process.
 # When bwrap is available (and not disabled via PERLC_BWRAP=0), runs the command
 # inside a sandbox with a FRESH, private tmpfs mounted at /tmp, so that tests
 # which write to fixed /tmp paths (e.g. fileio.pl, file_copy_smoke.pl) run
@@ -175,8 +188,9 @@ PY
 #     tests (e.g. File::Find traversal order) match perl, which still runs
 #     against the real /tmp.
 run_sandboxed() {
+    local extra_env="${1:-}"; shift
     if [[ $USE_BWRAP -eq 1 ]]; then
-        env TMPDIR=/tmp bwrap --ro-bind / / \
+        env TMPDIR=/tmp $extra_env bwrap --ro-bind / / \
               --bind "$PROJECT_DIR" "$PROJECT_DIR" \
               --tmpfs /tmp \
               --tmpfs /dev/shm \
@@ -193,6 +207,9 @@ run_one() {
     local testfile="$1"
     local base
     base=$(basename "$testfile")
+    # Per-test env overrides (from ENV_DEFAULTS), applied to the sandboxed runs.
+    local env_extra=""
+    env_extra="${ENV_DEFAULTS[$base]:-}"
 
     if [[ ! -f "$testfile" ]]; then
         log "SKIP $base (not found)"
@@ -235,9 +252,9 @@ run_one() {
     # read the negated status and always see 0).
     perl_rc=0
     if [[ $stdin_set -eq 1 ]]; then
-        printf '%s' "$stdin_src" | run_sandboxed timeout "$test_timeout" "$PERL_CMD" "$testfile" $args >"$p_out" 2>&1 || perl_rc=$?
+        printf '%s' "$stdin_src" | run_sandboxed "$env_extra" timeout "$test_timeout" "$PERL_CMD" "$testfile" $args >"$p_out" 2>&1 || perl_rc=$?
     else
-        run_sandboxed timeout "$test_timeout" "$PERL_CMD" "$testfile" $args >"$p_out" 2>&1 || perl_rc=$?
+        run_sandboxed "$env_extra" timeout "$test_timeout" "$PERL_CMD" "$testfile" $args >"$p_out" 2>&1 || perl_rc=$?
     fi
 
     # Compile with perlc (if binary exists)
@@ -281,9 +298,9 @@ run_one() {
     fi
 
     if [[ $stdin_set -eq 1 ]]; then
-        printf '%s' "$stdin_src" | run_sandboxed timeout "$test_timeout" "$c_bin" $args >"$c_out" 2>&1 || true
+        printf '%s' "$stdin_src" | run_sandboxed "$env_extra" timeout "$test_timeout" "$c_bin" $args >"$c_out" 2>&1 || true
     else
-        run_sandboxed timeout "$test_timeout" "$c_bin" $args >"$c_out" 2>&1 || true
+        run_sandboxed "$env_extra" timeout "$test_timeout" "$c_bin" $args >"$c_out" 2>&1 || true
     fi
 
     if compare_outputs "$p_out" "$c_out" "$base"; then

@@ -17366,12 +17366,12 @@ Value *CodeGen::emitExpr(const Node &n) {
         }
 
         /* result slot — heap PV so perl_assign works. any/all/none/
-           notall/one return numeric 0/1 (stringifies "0"/"1") on
+           notall/one return "" (empty) on false and 1 on true in scalar/bool context —
            false/true — matching real Perl's List::MoreUtils behaviour:
            all/none start at 1; any/one start at 0. */
         Value *resultPv = isFirst  ? perlUndef()
                         : (isAll || isNone) ? perlInt(1)
-                        :                     perlInt(0); /* any/one starts at 0 (perl returns "0"/"1") */
+                        :                     perlStr(""); /* any/one start false -> "" (perl returns empty, not "0") */
 
         Value *lenPv = callRT("perl_array_len", {inputArr});
         Value *len   = callRT("perl_to_int", {lenPv});
@@ -17413,7 +17413,7 @@ Value *CodeGen::emitExpr(const Node &n) {
         } else if (isAll) {
             builder_.CreateBr(nextBB);             /* all: true element → continue */
         } else if (isNone) {
-            callRT("perl_assign", {resultPv, perlInt(0)});
+            callRT("perl_assign", {resultPv, perlStr("")});
             builder_.CreateBr(exitBB);             /* none: one true → fail */
         } else {
             callRT("perl_assign", {resultPv, perlInt(1)});
@@ -17423,7 +17423,7 @@ Value *CodeGen::emitExpr(const Node &n) {
         /* false branch */
         builder_.SetInsertPoint(falseBB);
         if (isAll) {
-            callRT("perl_assign", {resultPv, perlInt(0)});
+            callRT("perl_assign", {resultPv, perlStr("")});
             builder_.CreateBr(exitBB);             /* all: one false → fail */
         } else {
             builder_.CreateBr(nextBB);             /* first/any/none: false → continue */
