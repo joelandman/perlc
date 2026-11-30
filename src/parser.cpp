@@ -2946,6 +2946,7 @@ NodePtr Parser::parseUnary() {
         std::string varName = cur().text; advance();
         auto n = std::make_unique<Node>(); n->kind = NK::CallCodeRef;
         n->left = makeScalar(varName, line);
+        n->sval = "amp";   /* &$name(...) may hold a sub NAME (no strict refs) */
         n->line = line;
         /* Optional parenthesized args: `&$scalar(args)` */
         if (check(TK::LPAREN)) {
@@ -2969,6 +2970,7 @@ NodePtr Parser::parseUnary() {
         consume(TK::RBRACE, "}");
         auto n = std::make_unique<Node>(); n->kind = NK::CallCodeRef;
         n->left = std::move(inner); n->line = line;
+        n->sval = "amp";
         if (check(TK::LPAREN)) {
             advance();
             while (!check(TK::RPAREN) && !check(TK::EOF_TOK)) {
@@ -4005,6 +4007,15 @@ NodePtr Parser::parsePrimary() {
                 n->left = std::move(inner); n->line = line;
                 return n;
             }
+            /* \&$name — a code ref looked up by the name in $name (same
+               runtime lookup as \&{$name}). Reading cur().text took
+               the `$` as the sub name and left `name` behind. */
+            if (check(TK::SCALAR)) {
+                auto inner = parsePrimary();
+                auto n = std::make_unique<Node>(); n->kind = NK::RefSub;
+                n->left = std::move(inner); n->line = line;
+                return n;
+            }
             std::string nm = cur().text; advance();
             auto n = std::make_unique<Node>(); n->kind = NK::RefSub;
             n->name = nm; n->line = line;
@@ -4359,6 +4370,22 @@ NodePtr Parser::parsePrimary() {
         }
         /* scalar EXPR — evaluate EXPR in scalar context; just parse it */
         auto inner = parsePrimary();
+        /* scalar(f()) parses as a one-element paren list around the call */
+        while (inner && inner->kind == NK::ArrayLit && inner->args.size() == 1 &&
+               inner->args[0] &&
+               (inner->args[0]->kind == NK::Call || inner->args[0]->kind == NK::MethodCall ||
+                inner->args[0]->kind == NK::CallCodeRef))
+            inner = std::move(inner->args[0]);
+        /* A call keeps its own sval (the prototype) and gets an explicit
+           scalar-context wrapper: stamping "scalar_ctx" on it was ignored
+           in list position, so `(k => scalar(f()))` called f in list
+           context. Builtins that read the stamp keep it. */
+        if (inner && (inner->kind == NK::Call || inner->kind == NK::MethodCall ||
+                      inner->kind == NK::CallCodeRef)) {
+            auto sc = std::make_unique<Node>(); sc->kind = NK::ScalarFunc;
+            sc->sval = "expr"; sc->left = std::move(inner); sc->line = line;
+            return sc;
+        }
         if (inner) inner->sval = "scalar_ctx";
         return inner;
     }

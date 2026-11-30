@@ -6718,6 +6718,15 @@ void perl_threads_yield(void) {
 }
 
 PerlValue *perl_call_code_ref(PerlValue *ref, PerlArray *args) {
+    /* &$name(...) with a sub NAME in $name (no strict refs): look the
+       sub up by name, as \&{$name} does. */
+    if (ref && ref->tag == PERL_STRING && ref->sval && ref->slen > 0) {
+        PerlValue *code = perl_code_ref_by_name(ref);
+        PerlValue *r = (code && code->tag == PERL_CODE_REF && code->pval)
+                           ? perl_call_code_ref(code, args) : perl_alloc_undef();
+        perl_free(code);
+        return r;
+    }
     if (!ref || ref->tag != PERL_CODE_REF || !ref->pval)
         return perl_alloc_undef();
     PerlClosure *cl = (PerlClosure*)ref->pval;

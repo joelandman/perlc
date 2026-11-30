@@ -674,6 +674,7 @@ private:
        extendFromList appends src to dst and frees src when it is fresh
        (moving its elements instead of cloning them). */
     bool isFreshArrayValue(llvm::Value *v) const;
+    llvm::Value *listScalarValue(const Node &e, llvm::Value *av);
     llvm::Value *ownListArray(llvm::Value *av);
     void extendFromList(llvm::Value *dst, llvm::Value *src);
     void pushExprValue(llvm::Value *arr, const Node &e);

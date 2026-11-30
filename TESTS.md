@@ -255,6 +255,28 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D281 (2026-11-30): call context and sub lookup by name.** Four
+divergences, all present before this session:
+- `\&$name` parsed the `$` as the sub name and dropped `name` (the ref
+  was undef). It is now the same runtime lookup as `\&{$name}`.
+- `&$name(...)` / `&{EXPR}(...)` with a sub NAME (not a code ref) in the
+  value returned undef. `perl_call_code_ref` now resolves a string
+  through `perl_code_ref_by_name`, as perl does without `strict refs`.
+  These call forms mark the node (`sval "amp"`) so `scanDynamicGlobs`
+  registers subs by bare name; a plain `$f->()` keeps today's lookup.
+- `scalar(f())` / `scalar $o->m` / `scalar $cr->()` inside a list (e.g.
+  `(k => scalar(f()))`) still called the sub in list context: the parser
+  stamped `sval "scalar_ctx"` on the call node, which list consumers
+  ignore (and which overwrote the call's prototype). A call is wrapped in
+  `ScalarFunc` with `sval "expr"` instead, evaluated with `callCtx_ = 0`;
+  a one-element paren list around the call is unwrapped first. Builtins
+  that read the stamp (`reverse`, `localtime`, `gmtime`, `do {}`) keep it.
+- `return reverse LIST` (and a last-statement `reverse`) in scalar
+  context returned the last element; perl returns the reversed
+  concatenation (`listScalarValue`). `return scalar reverse "abc"`
+  returned an empty value: the return paths took it for a list reverse.
+Tests: `tests/context_calls_{smoke,deep}.pl`.
+
 **D280 (2026-11-30): list result ownership, list-context temporaries.**
 Two defects, the first a silent-wrong-data bug present before this
 session:
@@ -637,12 +659,10 @@ Still open:
   `FETCH`/`STORE`.
 - Method-call argument leak: closed by D279 (2026-11-30).
 - List-context temporaries leak: closed by D280 (2026-11-30).
-- Context bugs found while testing D280 (not fixed; all also on the
-  pre-D280 tree): `return reverse @a` in scalar context returns the last
-  element (perl: the reversed concatenation); `\&$name` (symbolic code
-  ref) called in list context returns an empty list; `scalar(f())` used
-  inside a list (`(k => scalar(f()))`) still calls `f` in list context.
-  Small runtime leaks: `perl_reverse_array` clones each element twice,
+- Context bugs found while testing D280: closed by D281 (2026-11-30).
+- `sub m { ... }` (a sub named `m`, `s`, `y`, `q`...) is a parse error in
+  perlc (`m` starts a match); perl accepts it. Logged, not fixed.
+- Small runtime leaks: `perl_reverse_array` clones each element twice,
   `perl_range` never frees the value it pushes.
 - `Encode` stays on the pragma skip list in both `src/main.cpp` sets.
   Do not execute `Encode.pm`. `Encode::encode` and `Encode->getEncoding`

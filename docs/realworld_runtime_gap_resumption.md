@@ -208,8 +208,8 @@ file once via `--do-lib` and dies when the file is missing or false.
 package global (D278). `src/config_data.h` was regenerated on this host.
 
 Still open, and written out in TESTS.md ("Open"): tied arrays/hashes;
-the context bugs logged after D280 (`return reverse` in scalar context,
-`\&$name` in list context, `scalar(f())` in a list); the D215
+a sub named `m`/`s`/`y`/`q` (parse error; the D280 context bugs are
+closed by D281); the D215
 `unless (my)` leak and value-position `do { return }`; Encode's own subs
 and `find_mime_encoding` (`Encode` stays a pragma; do not execute
 `Encode.pm`); `parent` stays skipped. Do not start the logged survey

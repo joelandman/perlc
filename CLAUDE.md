@@ -18,12 +18,12 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
 `return @arr` corrupting `@arr` plus the list-context temporaries leak
-(D280), and a stale `src/config_data.h` (regenerated on this host). Still open:
+(D280), call context / sub lookup by name (D281), and a stale
+`src/config_data.h` (regenerated on this host). Still open:
 
 - Tied arrays and hashes: no element `FETCH`/`STORE`. Scalar tie uses
   flag bit 31 (`PV_FLAG_TIED`), so every `flags` bit is now taken.
-- Context bugs (logged, pre-existing): `return reverse @a` in scalar
-  context, `\&$name` called in list context, `scalar(f())` inside a list.
+- A sub named `m`/`s`/`y`/`q` (`sub m { }`) is a parse error in perlc.
 - Not open, a design note for new code (D280): a call whose argument is a call
   result defers its argument array to `perl_mortal_defer_args`; every
   statement frees back to its start mark. List results own their array

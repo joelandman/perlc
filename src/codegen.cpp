@@ -7253,6 +7253,9 @@ static void scanDynamicGlobs(const Node &n, bool &dynAssign, bool &dynCodeRef) {
         dynAssign = true;
     if (n.kind == NK::RefSub && n.left)
         dynCodeRef = true;
+    /* &$name(...) / &{EXPR}(...): the value may be a sub name */
+    if (n.kind == NK::CallCodeRef && n.sval == "amp")
+        dynCodeRef = true;
     if (n.left)  scanDynamicGlobs(*n.left,  dynAssign, dynCodeRef);
     if (n.right) scanDynamicGlobs(*n.right, dynAssign, dynCodeRef);
     if (n.cond)  scanDynamicGlobs(*n.cond,  dynAssign, dynCodeRef);
@@ -11938,7 +11941,8 @@ Value *CodeGen::emitBlockLast(const Node &n) {
             NK lk = le.kind;
             bool isListProducer = (lk == NK::MapFunc || lk == NK::GrepFunc ||
                                    lk == NK::SortFunc || lk == NK::DerefArray ||
-                                   lk == NK::ReverseFunc || lk == NK::ArrayLit ||
+                                   (lk == NK::ReverseFunc && le.sval != "scalar_ctx") ||
+                                   lk == NK::ArrayLit ||
                                    lk == NK::ArrayVar);
             if (isListProducer && currentSubNeedsWantarray_) {
                 Value *av = emitArrayPtr(le);
@@ -11947,14 +11951,13 @@ Value *CodeGen::emitBlockLast(const Node &n) {
                 /* grep/map return COUNT in scalar context (not last element);
                    sort returns undef in scalar context (D29). */
                 if (lk == NK::GrepFunc || lk == NK::MapFunc || lk == NK::SortFunc ||
-                    returnsArrayCount(le)) {
+                    lk == NK::ReverseFunc || returnsArrayCount(le)) {
                     auto *i32Ty = Type::getInt32Ty(ctx_);
                     Value *ctx = callRT("perl_current_wantarray_ctx", {});
                     /* D87: only ctx==1 is list; void(2) and scalar(0) are not */
                     Value *isList = builder_.CreateICmpEQ(ctx, ConstantInt::get(i32Ty, 1));
                     /* the count first: in scalar context perl_array_to_list_return frees av */
-                    Value *scalarResult = (lk == NK::SortFunc) ? perlUndef()
-                                         : callRT("perl_array_len", {av});
+                    Value *scalarResult = listScalarValue(le, av);
                     Value *listResult = callRT("perl_array_to_list_return", {av});
                     result = builder_.CreateSelect(isList, listResult, scalarResult);
                 } else {
@@ -11996,20 +11999,21 @@ Value *CodeGen::emitBlockLast(const Node &n) {
             if (work->left && (work->left->kind == NK::ArrayLit || work->left->kind == NK::ArrayVar ||
                                 work->left->kind == NK::MapFunc  || work->left->kind == NK::GrepFunc ||
                                 work->left->kind == NK::SortFunc || work->left->kind == NK::DerefArray ||
-                                work->left->kind == NK::ReverseFunc)) {
+                                (work->left->kind == NK::ReverseFunc &&
+                                 work->left->sval != "scalar_ctx"))) {
                 Value *av = emitArrayPtr(*work->left);
                 if (!av) av = callRT("perl_array_new", {});
                 av = ownListArray(av);   /* a list result owns its array */
                 /* grep/map return COUNT in scalar context (not last element);
                    sort returns undef in scalar context (D29). */
                 if (work->left->kind == NK::GrepFunc || work->left->kind == NK::MapFunc ||
-                    work->left->kind == NK::SortFunc || returnsArrayCount(*work->left)) {
+                    work->left->kind == NK::SortFunc || work->left->kind == NK::ReverseFunc ||
+                    returnsArrayCount(*work->left)) {
                     auto *i32Ty = Type::getInt32Ty(ctx_);
                     Value *ctx = callRT("perl_current_wantarray_ctx", {});
                     Value *isList = builder_.CreateICmpEQ(ctx, ConstantInt::get(i32Ty, 1));
                     /* the count first: in scalar context perl_array_to_list_return frees av */
-                    Value *scalarResult = (work->left->kind == NK::SortFunc) ? perlUndef()
-                                         : callRT("perl_array_len", {av});
+                    Value *scalarResult = listScalarValue(*work->left, av);
                     Value *listResult = callRT("perl_array_to_list_return", {av});
                     result = builder_.CreateSelect(isList, listResult, scalarResult);
                 } else {
@@ -14092,7 +14096,8 @@ void CodeGen::emitStmtInner(const Node &n) {
         if (n.left && (n.left->kind == NK::ArrayLit || n.left->kind == NK::ArrayVar ||
                        n.left->kind == NK::MapFunc  || n.left->kind == NK::GrepFunc ||
                         n.left->kind == NK::SortFunc || n.left->kind == NK::DerefArray ||
-                        n.left->kind == NK::ReverseFunc)) {
+                        (n.left->kind == NK::ReverseFunc &&
+                         n.left->sval != "scalar_ctx"))) {
             /* return list-producing expr — wrap for list/scalar context at runtime */
             Value *av = emitArrayPtr(*n.left);
             if (!av) av = callRT("perl_array_new", {});
@@ -14100,13 +14105,13 @@ void CodeGen::emitStmtInner(const Node &n) {
             /* grep/map return COUNT in scalar context (not last element);
                sort returns undef in scalar context (D29). */
             if (n.left->kind == NK::GrepFunc || n.left->kind == NK::MapFunc ||
-                n.left->kind == NK::SortFunc || returnsArrayCount(*n.left)) {
+                n.left->kind == NK::SortFunc || n.left->kind == NK::ReverseFunc ||
+                returnsArrayCount(*n.left)) {
                 auto *i32Ty = Type::getInt32Ty(ctx_);
                 Value *ctx = callRT("perl_current_wantarray_ctx", {});
                 Value *isList = builder_.CreateICmpEQ(ctx, ConstantInt::get(i32Ty, 1));
                 /* the count first: in scalar context perl_array_to_list_return frees av */
-                Value *scalarResult = (n.left->kind == NK::SortFunc) ? perlUndef()
-                                     : callRT("perl_array_len", {av});
+                Value *scalarResult = listScalarValue(*n.left, av);
                 Value *listResult = callRT("perl_array_to_list_return", {av});
                 v = builder_.CreateSelect(isList, listResult, scalarResult);
             } else {
@@ -14574,6 +14579,22 @@ const Node *CodeGen::tieRmwTarget(const Node &n) const {
         t = n.left.get();
     if (!t || t->kind != NK::ScalarVar) return nullptr;
     return t;
+}
+
+/* The scalar-context value of a returned list expression, from its list
+   array av: sort is undef, reverse is the reversed concatenation of the
+   original list, grep/map/arrays are the count. */
+Value *CodeGen::listScalarValue(const Node &e, Value *av) {
+    if (e.kind == NK::SortFunc) return perlUndef();
+    if (e.kind == NK::ReverseFunc) {
+        Value *orig = callRT("perl_reverse_array", {av});
+        Value *cat = callRT("perl_join", {perlStr(""), orig});
+        callRT("perl_array_free", {orig});
+        Value *r = callRT("perl_reverse_str", {cat});
+        callRT("perl_free", {cat});
+        return r;
+    }
+    return callRT("perl_array_len", {av});
 }
 
 bool CodeGen::isFreshArrayValue(Value *v) const {
@@ -17029,6 +17050,14 @@ Value *CodeGen::emitExpr(const Node &n) {
     }
 
     case NK::ScalarFunc: {
+        /* scalar(CALL): the call in scalar context */
+        if (n.sval == "expr" && n.left) {
+            int saved = callCtx_;
+            callCtx_ = 0;
+            Value *v = emitExpr(*n.left);
+            callCtx_ = saved;
+            return v;
+        }
         if (n.left) {
             /* scalar @{expr} or scalar @$ref — deref then take length */
             Value *av = emitArrayPtr(*n.left);
