@@ -223,6 +223,14 @@ static void collectClosureCapturedNames(const Node &n, std::unordered_set<std::s
     if (n.kind == NK::RefScalar && n.left && n.left->kind == NK::ScalarVar) {
         names.insert(n.left->name);
     }
+    /* A tied scalar's reads and writes must reach its PerlValue cell
+       (FETCH/STORE hooks), so it never takes the unboxed int/float path. */
+    if (n.kind == NK::TieStmt && n.ival == 0 && n.left) {
+        if (n.left->kind == NK::ScalarVar) names.insert(n.left->name);
+        else if (n.left->kind == NK::My && n.left->name.size() > 1 &&
+                 n.left->name[0] == '$')
+            names.insert(n.left->name.substr(1));
+    }
     if (n.left)  collectClosureCapturedNames(*n.left,  names);
     if (n.right) collectClosureCapturedNames(*n.right, names);
     if (n.cond)  collectClosureCapturedNames(*n.cond,  names);
@@ -234,6 +242,27 @@ static void collectClosureCapturedNames(const Node &n, std::unordered_set<std::s
         if (b.body) collectClosureCapturedNames(*b.body, names);
     }
     for (auto &a : n.args) collectClosureCapturedNames(*a, names);
+}
+
+/* True if the program ties a scalar (`tie $s, ...` / `tie my $s, ...`). */
+static bool hasScalarTieStmt(const Node &n) {
+    if (n.kind == NK::TieStmt && n.ival == 0 && n.left &&
+        (n.left->kind == NK::ScalarVar ||
+         (n.left->kind == NK::My && !n.left->name.empty() && n.left->name[0] == '$')))
+        return true;
+    if (n.left && hasScalarTieStmt(*n.left)) return true;
+    if (n.right && hasScalarTieStmt(*n.right)) return true;
+    if (n.cond && hasScalarTieStmt(*n.cond)) return true;
+    if (n.body && hasScalarTieStmt(*n.body)) return true;
+    if (n.init && hasScalarTieStmt(*n.init)) return true;
+    if (n.step && hasScalarTieStmt(*n.step)) return true;
+    if (n.contBlock && hasScalarTieStmt(*n.contBlock)) return true;
+    for (auto &b : n.branches) {
+        if (b.cond && hasScalarTieStmt(*b.cond)) return true;
+        if (b.body && hasScalarTieStmt(*b.body)) return true;
+    }
+    for (auto &a : n.args) if (a && hasScalarTieStmt(*a)) return true;
+    return false;
 }
 
 /* True if this subtree contains `eval EXPR` (NK::Call named eval). Named
@@ -970,6 +999,12 @@ void CodeGen::declareRuntime() {
     RT("perl_glob_get_scalar", pv, i8p);
     RT("perl_glob_get_array",  av, i8p);
     RT("perl_glob_get_hash",   av, i8p); /* returns PerlHash* as ptr */
+    RT("perl_glob_array_slot", i8p, i8p); /* PerlArray** */
+    RT("perl_tied_fetch",      pv, pv);
+    RT("perl_tied_rmw_begin",  pv, pv);
+    RT("perl_tied_rmw_end",    voidTy, pv, pv);
+    RT("perl_tied",            pv, pv);
+    RT("perl_glob_hash_slot",  i8p, i8p); /* PerlHash** */
     RT("perl_glob_copy",       voidTy, i8p, i8p);
     RT("perl_dispatch_method",         pv,     pv, i8p, av);
     RT("perl_dispatch_method_sv",      pv,     pv, pv,  av);
@@ -1628,7 +1663,74 @@ Value *CodeGen::lookupArray(const std::string &nm) {
         Value *key = builder_.CreateGlobalStringPtr(globBareName(nm));
         return callRT("perl_glob_get_array", {key});
     }
-    return nullptr;
+    return undeclaredPackageContainer(nm, false);
+}
+
+/* An undeclared bare @name / %name (no `my`/`our`, no strict) is the
+   package global @Pkg::name. Resolve it through the runtime glob registry
+   so element stores, reads, and whole-container ops all see one array or
+   hash across scopes and subs. The registry lookup is a linear scan, so
+   the address of the glob's own array/hash slot (stable: the glob table
+   is static) is cached in a per-module global. Every access loads the
+   container through that slot, so `local @name` and glob assignment,
+   which both rewrite the slot, are always seen. Names with their own
+   special handling (or a caller that relies on nullptr) keep returning
+   nullptr. */
+Value *CodeGen::undeclaredPackageSlot(const std::string &nm, bool isHash) {
+    if (nm.empty() || isQualifiedName(nm)) return nullptr;
+    if (!(isalpha((unsigned char)nm[0]) || nm[0] == '_')) return nullptr;
+    for (char c : nm)
+        if (!(isalnum((unsigned char)c) || c == '_')) return nullptr;
+    static const std::unordered_set<std::string> kSpecial = {
+        "_", "ARGV", "ENV", "INC", "SIG", "Config", "ISA",
+        "EXPORT", "EXPORT_OK", "EXPORT_TAGS", "STDIN", "STDOUT", "STDERR",
+    };
+    if (kSpecial.count(nm)) return nullptr;
+    if (!builder_.GetInsertBlock()) return nullptr;
+    std::string pkg = currentPackage_.empty() ? "main" : currentPackage_;
+    std::string qual = (pkg == "main") ? nm : pkg + "::" + nm;
+    auto &cache = isHash ? undeclHashCache_ : undeclArrayCache_;
+    GlobalVariable *&cacheGv = cache[qual];
+    if (!cacheGv) {
+        cacheGv = new GlobalVariable(*mod_, perlPtrTy_, false,
+                                     GlobalValue::InternalLinkage,
+                                     ConstantPointerNull::get(perlPtrTy_),
+                                     std::string(isHash ? "undecl.h." : "undecl.a.") + qual);
+    }
+    Value *cached = builder_.CreateLoad(perlPtrTy_, cacheGv, nm + ".slot");
+    Function *fn = builder_.GetInsertBlock()->getParent();
+    BasicBlock *fromBB = builder_.GetInsertBlock();
+    BasicBlock *missBB = BasicBlock::Create(ctx_, "undecl.miss", fn);
+    BasicBlock *joinBB = BasicBlock::Create(ctx_, "undecl.join", fn);
+    builder_.CreateCondBr(builder_.CreateIsNull(cached), missBB, joinBB);
+    builder_.SetInsertPoint(missBB);
+    Value *key = builder_.CreateGlobalStringPtr(qual);
+    Value *fresh = callRT(isHash ? "perl_glob_hash_slot" : "perl_glob_array_slot", {key});
+    builder_.CreateStore(fresh, cacheGv);
+    builder_.CreateBr(joinBB);
+    builder_.SetInsertPoint(joinBB);
+    PHINode *phi = builder_.CreatePHI(perlPtrTy_, 2, nm + ".slot");
+    phi->addIncoming(cached, fromBB);
+    phi->addIncoming(fresh, missBB);
+    return phi;
+}
+
+bool CodeGen::lookupArrayScoped(const std::string &nm) const {
+    for (auto &sc : arrayScopes_)
+        if (sc.count(nm)) return true;
+    return false;
+}
+
+bool CodeGen::lookupHashScoped(const std::string &nm) const {
+    for (auto &sc : hashScopes_)
+        if (sc.count(nm)) return true;
+    return false;
+}
+
+Value *CodeGen::undeclaredPackageContainer(const std::string &nm, bool isHash) {
+    Value *slot = undeclaredPackageSlot(nm, isHash);
+    if (!slot) return nullptr;
+    return builder_.CreateLoad(perlPtrTy_, slot, nm);
 }
 
 void CodeGen::declareArray(const std::string &nm, Value *ptr) {
@@ -1665,7 +1767,7 @@ Value *CodeGen::lookupHash(const std::string &nm) {
         Value *key = builder_.CreateGlobalStringPtr(globBareName(nm));
         return callRT("perl_glob_get_hash", {key});
     }
-    return nullptr;
+    return undeclaredPackageContainer(nm, true);
 }
 
 void CodeGen::declareHash(const std::string &nm, Value *ptr) {
@@ -3422,6 +3524,7 @@ bool CodeGen::isOwnedTemp(llvm::Value *v) {
         "perl_regex_match", "perl_regex_match_g", "perl_regex_match_sv",
         "perl_alloc_bool",
         "perl_open_fh", "perl_open2_fh", "perl_closedir_fh",  /* 1 / undef */
+        "perl_tie", "perl_tied",   /* the TIE* object: fresh, caller owns */
         /* single-arg math/string builtins */
         "perl_alloc_flat_array", "perl_alloc_float_pair", "perl_repeat_flat_array", "perl_flat_fill_pair",
         "perl_abs_val", "perl_int_trunc", "perl_sqrt_val",
@@ -4885,6 +4988,13 @@ bool CodeGen::emitUnboxedNumericVoid(const Node &n) {
             Value *pv = builder_.CreateLoad(perlPtrTy_, slot, nm + ".incpv");
             if (sharedScalarNames_.count(nm)) {
                 callRT(isInc ? "perl_atomic_inc" : "perl_atomic_dec", {pv});
+                return true;
+            }
+            if (hasScalarTie_) {
+                /* a tied scalar: one FETCH, the in-place op, one STORE */
+                Value *prev = callRT("perl_tied_rmw_begin", {pv});
+                callRT(isInc ? "perl_inc" : "perl_dec", {pv});
+                callRT("perl_tied_rmw_end", {pv, prev});
                 return true;
             }
             callRT(isInc ? "perl_inc" : "perl_dec", {pv});
@@ -6619,6 +6729,7 @@ Value *CodeGen::emitExprF64(const Node &nRaw) {
                 auto git = fileScalarGlobals_.find(nm);
                 if (git != fileScalarGlobals_.end()) {
                     Value *pv = builder_.CreateLoad(perlPtrTy_, git->second, nm + ".gpv");
+                    if (hasScalarTie_) pv = callRT("perl_tied_fetch", {pv});
                     return callRT("perl_to_float", {pv});
                 }
             }
@@ -7266,6 +7377,9 @@ void CodeGen::compile(const Node &program, const std::string &modName,
     subCaptures_.clear();
     pendingEvalBodies_.clear();
     globNames_.clear();
+    undeclArrayCache_.clear();
+    undeclHashCache_.clear();
+    hasScalarTie_ = hasScalarTieStmt(program);
     dynamicGlobAssign_ = false;
     dynamicCodeRef_ = false;
     collectSubDefs(program, subs_);
@@ -14345,9 +14459,45 @@ Value *CodeGen::emitSymbolicDeref(const Node &n) {
     return cell;
 }
 
+/* ++/--/op= whose target is a boxed scalar variable (scalar tie only). */
+const Node *CodeGen::tieRmwTarget(const Node &n) const {
+    const Node *t = nullptr;
+    if (n.kind == NK::CompoundAssign) t = n.left.get();
+    else if (n.kind == NK::UnaryOp &&
+             (n.sval == "++" || n.sval == "--" || n.sval == "post++" ||
+              n.sval == "post--" || n.sval == "pre++" || n.sval == "pre--"))
+        t = n.left.get();
+    if (!t || t->kind != NK::ScalarVar) return nullptr;
+    return t;
+}
+
+/* The live PerlValue cell of a scalar variable, without the FETCH hook. */
+Value *CodeGen::emitTieRawCell(const Node &n) {
+    bool saved = noTieFetch_;
+    noTieFetch_ = true;
+    Value *v = emitExpr(n);
+    noTieFetch_ = saved;
+    return v;
+}
+
 Value *CodeGen::emitExpr(const Node &n) {
     if (debug_ && n.line > 0) {
         builder_.SetCurrentDebugLocation(getDebugLoc(n.line, currentSP_));
+    }
+    if (hasScalarTie_ && !inTieRmw_) {
+        if (const Node *t = tieRmwTarget(n)) {
+            std::string nm = t->name;
+            if (!nm.empty() && nm[0] == '$') nm = nm.substr(1);
+            if (!lookupIntVar(nm) && !lookupFloatVar(nm) && lookupVar(t->name)) {
+                Value *cell = builder_.CreateLoad(perlPtrTy_, lookupVar(t->name), nm);
+                Value *prev = callRT("perl_tied_rmw_begin", {cell});
+                inTieRmw_ = true;
+                Value *r = emitExpr(n);
+                inTieRmw_ = false;
+                callRT("perl_tied_rmw_end", {cell, prev});
+                return r;
+            }
+        }
     }
     switch (n.kind) {
     case NK::Block: {
@@ -14523,6 +14673,8 @@ Value *CodeGen::emitExpr(const Node &n) {
                (e.g. tests/d96_flat_row_op_assign.pl, tests/d98_flat_row_2d.pl)
                is unaffected — see perl_promote_ref_array. */
             Value *pv = builder_.CreateLoad(perlPtrTy_, slot, n.name);
+            if (hasScalarTie_ && !noTieFetch_)
+                pv = callRT("perl_tied_fetch", {pv});
             emitPromoteInline(pv);
             return pv;
         }
@@ -14808,6 +14960,16 @@ Value *CodeGen::emitExpr(const Node &n) {
                 }
             }
             builder_.CreateStore(newAV, git->second);
+        } else if (!lookupArrayScoped(n.name)) {
+            /* undeclared package @name: localize the glob registry slot */
+            if (Value *slot = undeclaredPackageSlot(n.name, false)) {
+                Value *src = n.left ? emitArrayPtr(*n.left) : nullptr;
+                Value *newAV = callRT("perl_array_new", {});
+                if (src) callRT("perl_array_extend", {newAV, src});
+                else if (n.left) callRT("perl_array_push", {newAV, emitExpr(*n.left)});
+                callRT("perl_local_save_array", {slot});
+                builder_.CreateStore(newAV, slot);
+            }
         }
         /* function-scope arrays have no stable slot; no-op for now */
         return perlUndef();
@@ -14825,6 +14987,19 @@ Value *CodeGen::emitExpr(const Node &n) {
                 callRT("perl_hash_from_list", {newHV, listArr});
             }
             builder_.CreateStore(newHV, git->second);
+        } else if (!lookupHashScoped(n.name)) {
+            /* undeclared package %name: localize the glob registry slot */
+            if (Value *slot = undeclaredPackageSlot(n.name, true)) {
+                Value *newHV = callRT("perl_hash_new", {});
+                if (n.left) {
+                    Value *listArr = callRT("perl_array_new", {});
+                    for (auto &e : n.left->args)
+                        callRT("perl_array_push", {listArr, emitExpr(*e)});
+                    callRT("perl_hash_from_list", {newHV, listArr});
+                }
+                callRT("perl_local_save_hash", {slot});
+                builder_.CreateStore(newHV, slot);
+            }
         }
         return perlUndef();
     }
@@ -14998,7 +15173,7 @@ Value *CodeGen::emitExpr(const Node &n) {
             Value *inner = emitExpr(*n.left->left);
             var = callRT("perl_resolve_glob_io", {inner});
         } else if (n.left) {
-            var = emitExpr(*n.left);
+            var = emitTieRawCell(*n.left);
         }
         callRT("perl_array_push_nc", {av, var});
         for (auto &a : n.args)
@@ -15008,7 +15183,7 @@ Value *CodeGen::emitExpr(const Node &n) {
     }
 
     case NK::UntieStmt: {
-        if (n.left) callRT("perl_untie", {emitExpr(*n.left)});
+        if (n.left) callRT("perl_untie", {emitTieRawCell(*n.left)});
         return perlUndef();
     }
 
@@ -17886,7 +18061,9 @@ Value *CodeGen::emitExpr(const Node &n) {
 
     case NK::RefFunc: {
         Value *v = emitExpr(*n.left);
-        return callRT("perl_ref_type", {v});
+        Value *r = callRT("perl_ref_type", {v});
+        freeIfOwned(v);   /* ref(f()) / ref(tied $s): the temp's ref share */
+        return r;
     }
 
     case NK::RegexMatch: {
@@ -20325,6 +20502,11 @@ Value *CodeGen::emitBinOp(const Node &n) {
     int savedCallCtx = callCtx_;
     callCtx_ = 0; /* D88: force scalar on both operands */
     Value *lv = emitExpr(*n.left);
+    /* Scalar tie: a variable read returns its cell, refreshed by FETCH.
+       Snapshot the left operand so `$t + $t` adds two FETCH results
+       instead of reading the cell after the right operand's FETCH. */
+    if (hasScalarTie_ && n.left->kind == NK::ScalarVar)
+        lv = callRT("perl_clone", {lv});
     callCtx_ = 0;
     Value *rv = emitExpr(*n.right);
     callCtx_ = savedCallCtx;
@@ -20371,6 +20553,10 @@ Value *CodeGen::emitBinOp(const Node &n) {
    Safety: args are stored directly (no clone). FLOAT_PAIR fast path avoids
    deref_array mutation; _ro norm path is pure and LLVM-hoistable. */
  Value *CodeGen::tryEmitInline(const Node &n) {
+     /* The inliner may evaluate an argument twice (boxed and unboxed);
+        a tied scalar argument would FETCH twice. Inlining is a speed
+        path only, so programs with a scalar tie call the sub. */
+     if (hasScalarTie_) return nullptr;
      auto it = inlineSubs_.find(n.name);
      if (it == inlineSubs_.end()) return nullptr;
      const auto &is = it->second;
@@ -20463,6 +20649,18 @@ Value *CodeGen::emitCall(const Node &n) {
        represented as a plain Call and intercepted here, first, so it
        never falls through to the generic "undefined sub" die (D113). */
     if (n.name == "__FILE__") return perlStr(sourceFile_);
+
+    /* tied VARIABLE — the tie object (scalar or handle), else undef. The
+       operand is the raw cell: reading it must not call FETCH. A user
+       sub named `tied` wins. */
+    if (n.name == "tied" && n.args.size() == 1 && n.args[0]) {
+        bool userSub = false;
+        for (auto *s : subs_)
+            if (s && s->body && (s->name == "tied" || s->name == "main::tied"))
+                userSub = true;
+        if (!userSub)
+            return callRT("perl_tied", {emitTieRawCell(*n.args[0])});
+    }
 
     /* D124: __SUB__ — reference to the currently-executing sub.
        - Inside an emitted closure body (AnonSub / sort comparator), the
@@ -21392,8 +21590,18 @@ Value *CodeGen::emitCall(const Node &n) {
        vars $Text::Wrap::columns / $separator / $separator2 / $huge read
        at call time through the glob registry. */
     {
+        /* A bare wrap/fill is Text::Wrap's only when this package does
+           not define its own sub of that name (a user `sub fill` wins). */
         auto isWrapCall = [&](const char *bare, const char *qual) {
-            return n.name == qual || n.name == bare;
+            if (n.name == qual) return true;
+            if (n.name != bare) return false;
+            std::string pkg = currentPackage_.empty() ? "main" : currentPackage_;
+            for (auto *s : subs_) {
+                if (!s || !s->body) continue;
+                if (s->name == pkg + "::" + bare) return false;
+                if (pkg == "main" && s->name == bare) return false;
+            }
+            return true;
         };
         if (isWrapCall("wrap", "Text::Wrap::wrap") ||
             isWrapCall("fill", "Text::Wrap::fill")) {

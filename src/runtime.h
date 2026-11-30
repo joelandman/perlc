@@ -98,6 +98,11 @@ typedef struct PerlCplxRow {
    over", so `while (/( [^\n\r]* )( \r?\n? )/g)` never finished
    (Pod::Simple::parse_string_document). */
 #define PV_FLAG_G_BUMP            (1u << 30)
+/* Scalar tie: the cell is tied. _pad_reserved holds the TIESCALAR
+   object (an owned clone), the same field a tied FILEHANDLE uses. A
+   read refreshes the cell from FETCH; perl_assign writes the cell and
+   then calls STORE. perl_clone drops the bit, so copies are untied. */
+#define PV_FLAG_TIED              (1u << 31)
 
 typedef struct PerlValue {
     PerlTag      tag;
@@ -271,6 +276,13 @@ typedef struct PerlArray {
 /* kind: 0 TIESCALAR, 1 TIEARRAY, 2 TIEHASH, 3 TIEHANDLE.
    args is (var, class, LIST...). Returns CLASS->TIExxx(LIST). */
 PerlValue *perl_tie(PerlArray *args, int kind);
+/* Scalar tie (PV_FLAG_TIED). fetch refreshes the cell from FETCH and
+   returns it; rmw_begin/end bracket ++/--/op= so the op sees one FETCH
+   and ends with one STORE; perl_tied returns the tie object or undef. */
+PerlValue *perl_tied_fetch(PerlValue *cell);
+PerlValue *perl_tied_rmw_begin(PerlValue *cell);
+void       perl_tied_rmw_end(PerlValue *cell, PerlValue *prev);
+PerlValue *perl_tied(PerlValue *cell);
 
 /* list-context return helpers for wantarray */
 PerlValue *perl_array_to_list_return(PerlArray *av); /* list ctx→LIST_RESULT; scalar→last elem */
@@ -1196,6 +1208,8 @@ void       perl_glob_set_hash(const char *name, PerlHash *hv);
 PerlValue *perl_glob_get_scalar(const char *name);
 PerlArray *perl_glob_get_array(const char *name);
 PerlHash  *perl_glob_get_hash(const char *name);
+PerlArray **perl_glob_array_slot(const char *name);
+PerlHash  **perl_glob_hash_slot(const char *name);
 void       perl_glob_copy(const char *dst, const char *src);
 void       perl_glob_set_io(const char *name, PerlValue *cell);
 PerlValue *perl_glob_get_io(const char *name);

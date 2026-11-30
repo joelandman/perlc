@@ -1484,8 +1484,9 @@ static PerlValue *perl_exec_compiled_file(const char *resolved) {
    (LIST) and returns that object. kind is chosen by the parser from the
    variable shape (a glob is TIEHANDLE — Pod::Simple::TiedOutFH's
    `tie *$new, $class, $x`). D257: a handle remembers the object and
-   print/say/printf dispatch to PRINT/PRINTF. Scalar FETCH/STORE is
-   still not installed. */
+   print/say/printf dispatch to PRINT/PRINTF. A tied scalar carries
+   PV_FLAG_TIED and the object in _pad_reserved: reads go through
+   perl_tied_fetch and perl_assign calls STORE. */
 static PerlSubFnCtx perl_find_method(const char *class_name, const char *method);
 
 PerlValue *perl_tie(PerlArray *arr, int kind) {
@@ -1514,6 +1515,14 @@ PerlValue *perl_tie(PerlArray *arr, int kind) {
     /* D257: keep a clone on the handle. The caller's return value can
        be freed; the clone shares a blessed hash/scalar referent, so
        PRINT and `$o->{log}` see the same object. */
+    if (kind == 0 && arr->elems[0]) {
+        /* Scalar tie: arr->elems[0] is the live cell (pushed _nc). */
+        PerlValue *cell = arr->elems[0];
+        if ((cell->flags & PV_FLAG_TIED) && cell->_pad_reserved)
+            perl_free((PerlValue *)(uintptr_t)cell->_pad_reserved);
+        cell->_pad_reserved = (long long)(uintptr_t)perl_clone(result);
+        cell->flags |= PV_FLAG_TIED;
+    }
     if (kind == 3) {
         PerlValue *cell = tie_handle_cell(arr->elems[0]);
         /* A fresh glob scalar is still UNDEF. It is the handle. */
@@ -1528,7 +1537,109 @@ PerlValue *perl_tie(PerlArray *arr, int kind) {
     return result;
 }
 
+static __thread PerlValue *s_tie_rmw_cell;
+static PerlValue *dyn_find_method(const char *class_name, const char *method, int depth);
+
+static PerlValue *tie_scalar_obj(const PerlValue *cell) {
+    if (!cell || !(cell->flags & PV_FLAG_TIED)) return NULL;
+    return (PerlValue *)(uintptr_t)cell->_pad_reserved;
+}
+
+/* Write v into a tied cell without calling STORE: the bit and the object
+   are put back after perl_assign's struct copy. */
+static void tie_scalar_raw_assign(PerlValue *cell, const PerlValue *v) {
+    long long obj = cell->_pad_reserved;
+    cell->flags &= ~PV_FLAG_TIED;
+    perl_assign(cell, v);
+    cell->flags |= PV_FLAG_TIED;
+    cell->_pad_reserved = obj;
+}
+
+/* Call a tie method (obj->meth(arg)) and return an owned result.
+   perl_dispatch_method keeps its argument array (a callee may return
+   $_[0]), which holds a clone of obj: the tie object would never reach
+   DESTROY after untie. A compiled method is called here directly and
+   its arguments are freed once the result is cloned out. A dyn closure
+   or AUTOLOAD still goes through perl_dispatch_method. */
+static PerlValue *tie_call(PerlValue *obj, const char *meth, PerlValue *arg) {
+    PerlSubFnCtx fn = obj->blessed_class ? perl_find_method(obj->blessed_class, meth) : NULL;
+    if (!fn || dyn_find_method(obj->blessed_class, meth, 0)) {
+        PerlArray *a = perl_array_new();
+        if (arg) perl_array_push(a, arg);
+        PerlValue *r = perl_dispatch_method(obj, meth, a);
+        return r ? r : perl_alloc_undef();
+    }
+    PerlArray *args = perl_array_new();
+    perl_array_push(args, obj);
+    if (arg) perl_array_push(args, arg);
+    PerlValue *r = fn(args, perl_push_wantarray(0));
+    perl_pop_wantarray();
+    PerlValue *own = perl_clone(r);
+    int aliased = 0;
+    for (long long i = 0; i < args->len; i++)
+        if (args->elems[i] == r) aliased = 1;
+    if (!aliased) perl_free(r);
+    perl_array_free(args);
+    return own;
+}
+
+static void tie_scalar_store(PerlValue *cell) {
+    PerlValue *obj = tie_scalar_obj(cell);
+    if (!obj) return;
+    perl_free(tie_call(obj, "STORE", cell));
+}
+
+PerlValue *perl_tied_fetch(PerlValue *cell) {
+    PerlValue *obj = tie_scalar_obj(cell);
+    if (!obj || cell == s_tie_rmw_cell) return cell;
+    PerlValue *r = tie_call(obj, "FETCH", NULL);
+    tie_scalar_raw_assign(cell, r);
+    perl_free(r);
+    return cell;
+}
+
+PerlValue *perl_tied_rmw_begin(PerlValue *cell) {
+    PerlValue *prev = s_tie_rmw_cell;
+    if (!tie_scalar_obj(cell)) return prev;
+    perl_tied_fetch(cell);
+    s_tie_rmw_cell = cell;
+    return prev;
+}
+
+void perl_tied_rmw_end(PerlValue *cell, PerlValue *prev) {
+    if (!tie_scalar_obj(cell)) { s_tie_rmw_cell = prev; return; }
+    s_tie_rmw_cell = prev;
+    tie_scalar_store(cell);
+}
+
+PerlValue *perl_tied(PerlValue *cell) {
+    PerlValue *obj = tie_scalar_obj(cell);
+    if (!obj) {
+        PerlValue *h = tie_handle_cell(cell);
+        if (h && h->_pad_reserved)
+            obj = (PerlValue *)(uintptr_t)h->_pad_reserved;
+    }
+    return obj ? perl_clone(obj) : perl_alloc_undef();
+}
+
+/* perl_free of a tied cell drops its share of the tie object. */
+static void tie_scalar_release(PerlValue *cell) {
+    PerlValue *obj = tie_scalar_obj(cell);
+    cell->flags &= ~PV_FLAG_TIED;
+    cell->_pad_reserved = 0;
+    if (obj) perl_free(obj);
+}
+
 void perl_untie(PerlValue *var_pv) {
+    if (tie_scalar_obj(var_pv)) {
+        PerlValue *obj = tie_scalar_obj(var_pv);
+        var_pv->flags &= ~PV_FLAG_TIED;
+        var_pv->_pad_reserved = 0;
+        if (obj->blessed_class && perl_find_method(obj->blessed_class, "UNTIE"))
+            perl_free(tie_call(obj, "UNTIE", NULL));
+        perl_free(obj);
+        return;
+    }
     PerlValue *cell = tie_handle_cell(var_pv);
     if (cell && cell->_pad_reserved) {
         PerlValue *obj = (PerlValue *)(uintptr_t)cell->_pad_reserved;
@@ -2391,7 +2502,10 @@ HOTX void perl_free(PerlValue *v) {
        itself, so we no longer skip a PerlSharedVar wrapper — but we still
        must not pool the cell, because shared scalars live for the entire
        program and the pool assumes the contents have been torn down.) */
-    if (v->flags & (PV_FLAG_SHARED | PV_FLAG_IMMORTAL)) return;
+    if (v->flags & (PV_FLAG_SHARED | PV_FLAG_IMMORTAL | PV_FLAG_TIED)) {
+        if (v->flags & (PV_FLAG_SHARED | PV_FLAG_IMMORTAL)) return;
+        if (pv_capture_count(v) == 0) tie_scalar_release(v);
+    }
     /* D62: still captured by a live closure/sort-comparator? Defer the
        real free — record that this release happened, and let whichever
        capture-holder's own release brings the count to 0 perform the
@@ -3192,7 +3306,8 @@ HOTX void perl_assign(PerlValue *dst, const PerlValue *src) {
        belong to the STABLE POINTER's identity (which closures may still
        hold), not to whatever value currently lives in it, and must
        survive any number of perl_assign calls on that same pointer. */
-    unsigned int preserved_flags = dst->flags & (PV_FLAG_SHARED | PV_CAPTURE_MASK | PV_FLAG_CAPTURE_RELEASED);
+    unsigned int preserved_flags = dst->flags & (PV_FLAG_SHARED | PV_CAPTURE_MASK | PV_FLAG_CAPTURE_RELEASED | PV_FLAG_TIED);
+    long long tie_obj = (dst->flags & PV_FLAG_TIED) ? dst->_pad_reserved : 0;
     unsigned int src_utf8 = (src && src->tag == PERL_STRING) ? (src->flags & PV_FLAG_UTF8) : 0;
     /* D154: FLAT_ARRAY / FLOAT_PAIR "built from ints" is a value bit;
        D208: PK_LAYOUT rides along (packed rows keep per-half IV-ness) */
@@ -3333,9 +3448,14 @@ HOTX void perl_assign(PerlValue *dst, const PerlValue *src) {
     if (dst->tag == PERL_XS_PTR)
         perl_digest_free_pv(dst);
     if (dst->blessed_class) { free(dst->blessed_class); dst->blessed_class = NULL; }
-    if (!src) { dst->tag = PERL_UNDEF; dst->ival = 0; dst->matchpos = 0; return; }
+    if (!src) {
+        dst->tag = PERL_UNDEF; dst->ival = 0; dst->matchpos = 0;
+        if (tie_obj && dst != s_tie_rmw_cell) tie_scalar_store(dst);
+        return;
+    }
     *dst = *src;
     dst->flags = preserved_flags | src_utf8;  /* identity bits + D90 UTF8 value bit */
+    if (tie_obj) dst->_pad_reserved = tie_obj;
     if (dst->tag == PERL_FLAT_ARRAY && dst->pval)
         flat_register(dst);   /* D208: dst is now a sharer of src's backing */
     if (src->tag == PERL_STRING) {
@@ -3369,6 +3489,7 @@ HOTX void perl_assign(PerlValue *dst, const PerlValue *src) {
     dst->blessed_class = src->blessed_class ? strdup(src->blessed_class) : NULL;
     /* Note: the refcount increment above already accounts for dst's ownership of pval */
     perl_sig_sync_if_slot(dst);
+    if (tie_obj && dst != s_tie_rmw_cell) tie_scalar_store(dst);
 }
 
 /* ── helpers ─────────────────────────────────────────────────────────────── */
@@ -7260,6 +7381,22 @@ PerlHash *perl_glob_get_hash(const char *name) {
     PerlGlob *g = glob_get_or_create(name);
     if (!g->hash) g->hash = perl_hash_new();
     return g->hash;
+}
+
+/* The glob's own array/hash slot. s_glob_table is static, so the address
+   is stable for the life of the process: codegen caches it per module
+   for undeclared package @name/%name, and `local @name` saves/restores
+   it in place. A glob assignment rewrites the same slot. */
+PerlArray **perl_glob_array_slot(const char *name) {
+    PerlGlob *g = glob_get_or_create(name);
+    if (!g->array) g->array = perl_array_new();
+    return &g->array;
+}
+
+PerlHash **perl_glob_hash_slot(const char *name) {
+    PerlGlob *g = glob_get_or_create(name);
+    if (!g->hash) g->hash = perl_hash_new();
+    return &g->hash;
 }
 
 void perl_glob_copy(const char *dst, const char *src) {

@@ -6,28 +6,36 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
 `eval { BLOCK }` both work (outer `my` is visible to eval STRING).
 
 ```
-.pl → lexer → parser → AST (128 NK) → LLVM IR → clang-22 link → binary
+.pl → lexer → parser → AST (176 NK) → LLVM IR → clang-22 link → binary
                                            ↑
                                        runtime.c
 ```
 
-## Open after `904ba0b` (2026-11-11)
+## Open (2026-11-30)
 
-`make test-all` is 754/754, then `D271_OK`, `D276_OK`, and `D259_OK`.
-The full list is TESTS.md, "Open after D276". Still open:
+`make test-all` is 823/823, then `D271_OK`, `D276_OK`, and `D259_OK`
+(eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
+"Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
+package `@name`/`%name` (D278), and a stale `src/config_data.h`
+(regenerated on this host). Still open:
 
-- Scalar `FETCH`/`STORE`. `perl_tie` does not attach the object to a
-  scalar. Tied handles already call `PRINT`/`PRINTF`/`CLOSE`/`UNTIE`.
-  Flag bits 24–30 are taken. Hook boxed reads and `perl_assign` only.
-- D215 leftovers: an `unless (my)` leak, and a non-last `return`
-  inside a `sort` comparator `if` (LLVM verify). Do not regress D215.
-  (Fixed in prior/this session: file-scope `do { return }` now dies
-  "Can't return outside a subroutine", list-context `do` yields its
-  whole list, and `do { print }` yields its return value `1`.)
+- Tied arrays and hashes: no element `FETCH`/`STORE`. Scalar tie uses
+  flag bit 31 (`PV_FLAG_TIED`), so every `flags` bit is now taken.
+- Method-call argument leak: `perl_dispatch_method` never frees the
+  argument array (it holds an invocant clone), so `undef $o` after any
+  `$o->meth` does not reach `DESTROY`. `tie_call` in `runtime.c` shows
+  the safe pattern (clone the result out, then free).
+- D215 leftovers: an `unless (my)` leak at file scope, and a
+  `do { return }` in a value position inside a sub or `eval {}` captures
+  instead of returning. Do not regress D215.
 - `Encode` and `parent` stay on the pragma skip list. Do not execute
   `Encode.pm`. Encode's own subs and `find_mime_encoding` are open.
 - Survey-only divergences and the perf follow-ups are listed in
   TESTS.md. Do not start them unless a survey script prints them.
+
+**Decided, not open:** a dynamic `do FILE` / `eval EXPR` / runtime
+`require` launches `perlc` + `clang-22` through `/bin/sh` and `dlopen`s
+the result. That is the final design (`docs/mvp_blockers.md` #1/#6).
 
 ## Current state (2026-11-06)
 
@@ -1478,8 +1486,9 @@ code. See `TESTS.md` → "Real-world module survey" for full detail.
  | `*$x{IO}` not parsed | **FIXED** — `*{EXPR}{IO}` now works. | `perl_resolve_glob_io` updated to use `perl_glob_get_io` which handles STDOUT/STDERR/STDIN specially. `ref()` returns "GLOB" instead of "IO::File" (cosmetic). |
  | Full XS (perlguts XSUBs) | **Low** — DynaLoader FFI works; only real perlguts XSUBs blocked. | DynaLoader-compatible FFI (`dl_load_file`/`dl_find_symbol`/`dl_install_xsub`/`bootstrap`/`XSLoader::load`) implemented. Loading genuine perlguts XSUB modules compiled against real perl headers requires SV-ABI emulation layer. See `docs/xs_ffi_design.md` for details. |
  | Complex CPAN OO / advanced `our` | **FIXED** — basic OO and chained `our` work. | `our ($a, $b)`, `our $x; our $y`, chained `our` expressions all work. Niche patterns (Dh_Lib.pm) untested. |
- | `eval`/`do` at runtime | **FIXED** — string eval works via `--eval-lib`. | `eval "42"` returns 42. `do FILE` works via `--do-lib` (re-invokes perlc+clang on target). |
-| Auto-parallel `map`/`foreach` | **Deferred** — no dependence analyzer. | Pthreads + known `map` length exist; gated pure-`$_` map is the only safe slice. |
+ | `eval`/`do` at runtime | **Final design** — dynamic `do FILE` / `eval EXPR` / runtime `require` launch `perlc --do-lib`/`--eval-lib` + `clang-22` through `/bin/sh` and `dlopen` the result. | Decided; not open. Constant evals compile in-process (`docs/do-eval-options.md`). A binary that hits a dynamic `do`/`eval` needs perlc + clang-22 + `/bin/sh` + a writable `/tmp` on the target. |
+| Auto-parallel `map`/`foreach` | **Landed** — closed-body Stage 45/46 (`autopar`, `mappar`, `sortpar`, …). | `docs/opt_strat.md`. Arbitrary blocks stay sequential by design. |
+| Tied arrays / hashes | **Not implemented** — `tie @a`/`tie %h` call `TIEARRAY`/`TIEHASH` and return the object, but element access never calls `FETCH`/`STORE`. | Scalar tie and tied handles work. |
 | `pidigits.pl` vs perl | **PASS** — was `undef $s` not clearing accumulator, not mini-gmp. | No remaining gap. |
 
 ## Build & test
@@ -1530,8 +1539,9 @@ Every fix ships a **smoke + deep** test compared against real Perl.
   Dynamic / sub-defining strings compile via `--eval-lib`; the caller dumps
   in-scope `my` cells into an eval pad so the compiled string aliases them.
 
-Source: `lexer.cpp` (785), `parser.cpp` (3.8k), `codegen.cpp` (~9k),
-`runtime.c` (~8.8k), `native_stdlib.c`, `mini-gmp.c`, `main.cpp`.
+Source (2026-11-30): `lexer.cpp` (1.5k), `parser.cpp` (7.6k),
+`codegen.cpp` (23k), `runtime.c` (22k), `native_stdlib.c` (2.6k),
+`main.cpp` (2.6k), `mini-gmp.c`.
 
 ## Implemented (summary)
 
@@ -1546,8 +1556,10 @@ string `eval EXPR` (outer `my` via eval pad); `use v5.xx` / `use feature
 UTF-8 `:utf8`/`:encoding(UTF-8)` open/binmode layers and `use utf8` source
 encoding; diamond `<>` / `<ARGV>` / `$ARGV`; `__DATA__`/`__END__` + `<DATA>`;
 `unshift @{EXPR}`; `exists $h{a}{b}`; POD skip; OOP (`bless`, `SUPER::`,
-`AUTOLOAD`, `DESTROY`, `use overload`); `local`/`state`/`our`; `tie`/`untie`
-with FETCH/STORE; file I/O, file tests, `stat`/`glob`; List::Util, POSIX
+`AUTOLOAD`, `DESTROY`, `use overload`); `local`/`state`/`our`; scalar
+`tie`/`untie`/`tied` (FETCH/STORE/UNTIE) and tied handles
+(PRINT/PRINTF/CLOSE/UNTIE) — tied arrays/hashes are not implemented;
+undeclared package `@name`/`%name` (no strict); file I/O, file tests, `stat`/`glob`; List::Util, POSIX
 floor/ceil/fmod/strftime, Scalar::Util, Carp, Time::HiRes, `pack`/`unpack`;
 Getopt::Long, Data::Dumper, File::Basename (2026-09-09 — see TESTS.md's
 "Real-world module survey"); File::Copy, File::Find, File::Path,

@@ -20,7 +20,7 @@ The current open list is TESTS.md, "Open after D276", HEAD `904ba0b`
 (2026-11-11). `make test-all` is 754/754, then `D271_OK`, `D276_OK`,
 and `D259_OK`. Curated `pod2text`, `pod2man`, and `pod2html` match
 perl. Runtime `require` runs the file (D273). Scalar `FETCH`/`STORE`
-is still open. `Encode` and `parent` stay on the pragma skip list.
+landed 2026-11-30 (D277). `Encode` and `parent` stay on the pragma skip list.
 Do not execute `Encode.pm`.
 
 The paragraphs below this one are the 2026-11-08 snapshot (HEAD
@@ -202,14 +202,14 @@ file once via `--do-lib` and dies when the file is missing or false.
 256. `./perlc -g` verifies. `make test-all` is 754/754, then
 `D271_OK`, `D276_OK`, and `D259_OK`.
 
-Next: scalar `FETCH`/`STORE`. `perl_tie` returns the object and does
-not attach it to a scalar. Tied handles already store the object in
-`_pad_reserved` and call `PRINT`/`PRINTF`/`CLOSE`/`UNTIE` (D257).
-Flag bits 24–30 are taken. Hook the boxed scalar read and
-`perl_assign`; leave the unboxed i64/f64 paths alone.
+**D277/D278 (2026-11-30).** Scalar `FETCH`/`STORE` landed (D277:
+`PV_FLAG_TIED`, object in `_pad_reserved`, read refresh +
+`perl_assign` STORE). Undeclared package `@name`/`%name` resolve to the
+package global (D278). `src/config_data.h` was regenerated on this host.
 
-Still open beside that, and written out in TESTS.md ("Open after
-D276"): the D215 file-scope `do`/`sort` leftovers; Encode's own subs
+Still open, and written out in TESTS.md ("Open"): tied arrays/hashes;
+the method-call argument leak that delays `DESTROY`; the D215
+`unless (my)` leak and value-position `do { return }`; Encode's own subs
 and `find_mime_encoding` (`Encode` stays a pragma; do not execute
 `Encode.pm`); `parent` stays skipped. Do not start the logged survey
 divergences (hash-slice `delete`, Getopt bundling, unqualified

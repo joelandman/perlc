@@ -17,7 +17,7 @@ deep test, verified byte-for-byte against real Perl.
 | `make` / `make all` | `./perlc` | nothing | no | `./perlc` exists. Current tree prints `Nothing to be done for 'all'.` |
 | `make clean` | nothing (deletes `./perlc`, `./perlc_tsan`, `src/*.o`) | nothing | no | those files are gone |
 | `make test` | `./perlc` | `test_do_filename.pl`, `test_require_simple.pl`, `dbi_sqlite.pl`, `xs_ffi.pl` | no, exit code only | each process exits 0 and prints `name=ok` |
-| `make test-all` | `./perlc` | every `tests/*.pl` except the skip list | yes | `FAIL: 0` and exit 0. 2026-10-16 was `PASS: 599` |
+| `make test-all` | `./perlc` | every `tests/*.pl` except the skip list | yes | `FAIL: 0` and exit 0, then `D271_OK`, `D276_OK`, `D259_OK`. 2026-11-30 was `PASS: 823` |
 | `make test-full` | same as `make test-all` | same | yes | same |
 | `make test-smoke` | `./perlc` | only `tests/*_smoke.pl`, still honoring the skip list | yes | `FAIL: 0` |
 | `make test-assertion` | `./perlc` | the same four files as `make test` | yes | `Total compared: 4`, `PASS: 4` |
@@ -192,6 +192,68 @@ in a `do { BLOCK }`.** Two more of D215's block-value leftovers:
   `tests/d215_do_block_printvalue_{smoke,deep}.pl`.
 
 `make test-all`: 818 compared, 818 PASS, 0 FAIL.
+
+**D215 sort comparator (2026-11-30 note).** The non-last `return` inside a
+`sort` comparator's `if` (an i64 return against a pointer return, LLVM
+verify) was fixed in `e34e139` (`comparatorI64Return_`), with
+`tests/d215_sortcmp_nonlast_return{,_smoke}.pl`. The open list below no
+longer carries it.
+
+**D277 (2026-11-30): scalar `tie`.** `tie $s, CLASS, LIST` (and
+`tie my $s`) now attaches the `TIESCALAR` object to the scalar. The cell
+carries `PV_FLAG_TIED` (bit 31, the last free flag bit) and the object
+in `_pad_reserved`, the field a tied filehandle already uses.
+- A boxed read calls `perl_tied_fetch`, which writes the `FETCH` result
+  into the cell and returns the cell (consumers' ownership is unchanged).
+  `perl_assign` writes the cell and then calls `STORE`. So after `untie`
+  the variable holds the last value it fetched or stored, as in perl.
+- `++`/`--`/`op=` on a tied scalar is bracketed by
+  `perl_tied_rmw_begin`/`end`: one `FETCH`, the op, one `STORE`.
+- `untie` calls `UNTIE` and drops the object (DESTROY fires when that
+  was the last reference). `tied VAR` is a named unary routed as
+  `Call "tied"` → `perl_tied`.
+- Codegen hooks are emitted only when the program contains a scalar tie
+  (`hasScalarTie_`); other programs get the same IR. Tie targets are kept
+  off the unboxed i64/f64 paths, the AST inliner is off in tie programs
+  (it can evaluate an argument twice), and the left operand of a boxed
+  binary op is snapshotted so `$t + $t` adds two `FETCH` results.
+- Tie method calls go through `tie_call`, which frees its arguments.
+  `perl_dispatch_method` keeps its argument array (see the logged item
+  below), which would have kept the tie object alive past `untie`.
+- Two leaks found on the way: a statement-level `tie` was a bare
+  `TieStmt` (its returned object was never freed; it is an `ExprStmt`
+  now), and `ref(EXPR)` did not free an owned operand.
+Tied arrays and hashes are still not implemented (no element
+`FETCH`/`STORE`). Tests: `tests/tie_scalar_{smoke,deep}.pl`.
+
+**D278 (2026-11-30): undeclared package `@name` / `%name`.** Without
+`my`/`our` (no strict), `$dd[2] = ...`, `$h{k} = ...`, `$m{"a","b"}`,
+`delete`, `exists`, slices, and `local @name` were silently dropped:
+`lookupArray`/`lookupHash` returned nullptr and about 80 call sites did
+nothing. Only `push`/`unshift` worked, by declaring a scope-local array.
+Both lookups now fall back to the package global in the runtime glob
+registry (`main` keys the bare name, as D110/D231 already do). The
+registry is a linear scan, so codegen caches the address of the glob's
+own array/hash slot (`perl_glob_array_slot`/`perl_glob_hash_slot`; the
+glob table is static) in a per-module global and loads the container
+through it on each access. `local @name` saves and restores that slot,
+and glob assignment rewrites it, so neither can leave a stale pointer.
+`_`, `ARGV`, `ENV`, `INC`, `SIG`, `Config`, `ISA`, `EXPORT*`, and the
+standard handles keep their own handling. Found on the way: a user
+`sub fill` (or `sub wrap`) was routed to native `Text::Wrap::fill` even
+without `use Text::Wrap`; a bare name now goes native only when the
+package defines no sub of that name. Tests:
+`tests/dynamic_containers_{smoke,deep}.pl`,
+`tests/undeclared_containers_deep.pl`.
+
+**Config snapshot (2026-11-30).** `tests/config_deep.pl` failed on
+`$Config{perlpath}`: `src/config_data.h` was generated on another
+machine (marvin, gcc 15, prefix `/home/joe/local`), while the host perl
+is now built on hermes (gcc 13, prefix `/nvme/home/joe/local`).
+`/home` is a symlink to `/nvme/home` and the two perl paths are the same
+binary (same `readlink -f` and md5), so this was a stale snapshot, not a
+code bug. `tools/gen_config_data.pl` regenerated the header from this
+host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
 **D216 (2026-11-08): file-scope `my` across a `do`/`require` function boundary.**
 A `--do-lib` compile (what `do FILE` and runtime `require` use) stored the
@@ -485,6 +547,8 @@ because they need `-I`.
 - **Config snapshot** (2026-11-11) `tools/gen_config_data.pl` regenerated
   `src/config_data.h` from this host. `perladmin` is `joe@marvin.(none)`.
   The curated `pod2html` page's mailto matches perl because of that.
+  (Regenerated again 2026-11-30 on hermes; see the Config snapshot note
+  near the top.)
 
 `make test-all` after D257: 718 compared, 718 PASS, 0 FAIL.
 `make test-all` after D258: 720 compared, 720 PASS, 0 FAIL.
@@ -505,16 +569,16 @@ returns true without executing is the pre-D273 behavior),
 
 Still open:
 
-- Scalar `FETCH` / `STORE` are not installed. `perl_tie` returns the
-  `TIE*` object and does not attach it to a scalar. A tied handle is
-  different: D257 stores the `TIEHANDLE` object in `_pad_reserved` and
-  `PRINT` / `PRINTF` / `CLOSE` / `UNTIE` run. `TiedOutFH` does not need
-  scalar `FETCH`/`STORE` (`$$$it` is an ordinary deref). A tied hash
-  or array element's `++` does not call `FETCH`/`STORE`. Flag bits
-  24–30 are taken (`IMMORTAL`, `AUTOFLUSH`, `PK_LAYOUT`, `INT_ELEMS`,
-  `INT_ELEM2`, `IV_HINT`, `G_BUMP`). A scalar hook belongs on the boxed
-  read (`emitExpr` of a scalar) and on `perl_assign`. The unboxed i64
-  and f64 paths stay as they are.
+- Scalar `FETCH` / `STORE`: closed by D277 (2026-11-30). Tied arrays
+  and hashes are still not implemented: `tie @a`/`tie %h` return the
+  object, but element reads and writes (including `++`) never call
+  `FETCH`/`STORE`.
+- Method-call argument leak (found 2026-11-30, not fixed).
+  `perl_dispatch_method` never frees the argument array it builds,
+  which holds a clone of the invocant. So after any `$o->meth`,
+  `undef $o` does not reach `DESTROY` (perl calls it at once). The
+  array is kept because a callee may return `$_[0]`; a fix has to clone
+  the result out before freeing, as `tie_call` (D277) does.
 - `Encode` stays on the pragma skip list in both `src/main.cpp` sets.
   Do not execute `Encode.pm`. `Encode::encode` and `Encode->getEncoding`
   are native (D260). Loading Encode's own subs, and a MIME-correct
@@ -531,9 +595,8 @@ Still open:
   sub/eval — it compiles (a real `ret`/`br` there would land
   mid-expression), but the return does not exit the sub/eval, so this
   diverges from perl (out of scope). An `unless (my $y)` can still
-  leak at file scope. A non-last `return` inside a `sort` comparator's
-  `if` still fails LLVM verify (an i64 return against a pointer return).
-  return against a pointer return).
+  leak at file scope. (The non-last `return` inside a `sort`
+  comparator's `if` was fixed in `e34e139`.)
 - Logged, and left until a survey script prints them: hash-slice
   `delete @options{...}`; `Getopt::Long` bundling (Configure state is
   still a no-op); an unqualified `$VERSION = '1.07'` is not visible as
@@ -545,11 +608,15 @@ Still open:
   `\$a[-1]` on an empty array returns a fresh undef; aliases outside
   the D260 table.
 - Perf follow-ups: map/grep auto-parallel, outerpar, range `$a[$i]`,
-  concat, die slots, append-only foreach, i64 reductions, and the
-  row-element alias PV (`PERL_PAIR_ELEM`) have landed (see Stage 46 and
-  `docs/opt_strat.md`). Remaining: regex residual, closed sort, boxed
-  closed counted `for`. Aliased pair and empty-row copies stay
+  concat, die slots, append-only foreach, i64 reductions, the
+  row-element alias PV (`PERL_PAIR_ELEM`), closed sort (`sortpar`), and
+  boxed closed counted `for` (`cforpar`) have landed (see Stage 46 and
+  `docs/opt_strat.md`). Remaining: the regex match engine (pcre2-bound;
+  `docs/opt_strat.md` item 20). Aliased pair and empty-row copies stay
   value-copies. Tests: `tests/pairelem_{smoke,deep}.pl`.
+- Runtime `do`/`eval`/`require` launching `perlc` + `clang-22` is the
+  final design (2026-11-30), not an open item; see
+  `docs/mvp_blockers.md`.
   `docs/optimization_findings_2026-11-05_landing.md`.
 
 Do not refresh `tests/realworld/baseline-compare.txt` unless

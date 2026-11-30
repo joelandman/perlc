@@ -76,8 +76,8 @@ A passing run ends with:
 
 ```text
 === Summary ===
-Total compared: 599
-PASS: 599
+Total compared: 823
+PASS: 823
 FAIL: 0
 All compared tests match perl output (within tolerance where applicable).
 ```
@@ -364,10 +364,6 @@ regresses >10% against its committed baseline (`bench/regress.sh`).
 Run it yourself: `make bench`, or compile a benchmark directly with an
 explicit level, e.g. `./perlc bench/nb.pl -O3 -o nb_opt3`.
 
-Run it yourself: `make bench` (see `bench/bench.sh`), or compile a
-benchmark directly with an explicit level, e.g.
-`./perlc bench/nb.pl -O3 -o nb_opt3`.
-
 ## Implemented Features
 
 ### Core Language Features (Nearly Complete)
@@ -436,9 +432,9 @@ benchmark directly with an explicit level, e.g.
 
 **Data::Dumper** (2026-09-09): `Dumper(...)` reproduces the default `Indent=2` style byte-for-byte, including blessed objects, scalar refs, and the IV-unquoted/NV-and-string-quoted distinction real Dumper makes. `$Data::Dumper::Sortkeys` is honored within the scope it's set in (see Known Limitations). Not supported: circular-reference detection, code refs/globs, other `$Data::Dumper::*` config knobs.
 
-**File::Basename** (2026-09-09): `basename`, `dirname`, `fileparse` (both list- and scalar-context forms). Suffix arguments must be plain strings, not `qr//` (not implemented as a value type at all yet).
+**File::Basename** (2026-09-09): `basename`, `dirname`, `fileparse` (both list- and scalar-context forms), including `qr//` suffix patterns.
 
-**Note**: Many simple CPAN modules work, but complex modules with advanced OO patterns or `our` variables may cause parser errors. POD (`=pod`/`=head1`…`=cut`) is skipped by the lexer.
+**Note**: Many pure-Perl CPAN modules work (Exporter `@EXPORT`/`@EXPORT_OK`/`%EXPORT_TAGS`, `use if`, `no Module` are implemented); complex modules can still hit parser gaps. POD (`=pod`/`=head1`…`=cut`) is skipped by the lexer.
 
 **eval/exceptions**: `eval { BLOCK }` — catches `die`, sets `$@`; uses `jmp_buf` alloca + `setjmp` in calling frame; `$@` is stable PerlValue* from runtime. String `eval EXPR`: constant strings without new subs are inlined (outer `my` visible); dynamic strings and strings that define subs compile via `--eval-lib`/`dlopen` with an eval pad so the caller's `my` cells are aliased.
 
@@ -482,66 +478,26 @@ benchmark directly with an explicit level, e.g.
 
 ## Known Limitations
 
-- **(2026-09-13, no open generated-code defects remain — see `TESTS.md`
-  for the fixed-defect write-ups and `MVP_ROADMAP.md` for the current
-  priority plan)**
-  There is no `Exporter`/`@EXPORT` mechanism yet, so arbitrary pure-Perl
-  CPAN modules can't export subs into a caller's namespace — arguably
-  the remaining ceiling on "arbitrary module just works."
-  (Fixed 2026-09-13: fully-qualified `$Pkg::var`/`@Pkg::arr`/`%Pkg::hash`
-  are now true cross-scope globals, D110; `$$aref[0]`-style subscripted
-  dereference inside plain `"..."` strings now interpolates correctly,
-  D120; `__SUB__` works — anonymous recursion keeps the closure's own
-  captures, D124. Fixed 2026-09-14/15: bareword `all => 1` auto-quote +
-  `@h{qw(a b)}` slice keys, D136/D137; `%EXPORT_TAGS`/`:tag`/`:all`
-  Exporter imports; DynaLoader-compatible FFI; Cwd, Sys::Hostname,
-  File::Spec(+::Functions), Time::Local native modules; mixed-sigil
-  `my (%h)`/`our (%a, $b)` lists; multi-token `use constant` values;
-  `q!`/`tr|/|_` arbitrary delimiters; `1<<5` heredoc mis-lex.
-  Fixed 2026-09-16: native `Config` module (`$Config{...}` + the 4
-  functions, host-exact values), Fcntl/POSIX/Errno native constants
-  (`use Fcntl qw(:seek :flock)`, SEEK_SET/O_CREAT/LC_ALL/ENOENT ...),
-  `sysseek`, `$s =~ $var` dynamic match patterns, `${"opt_$x"}`
-  symbolic deref, `sub f { return (32); }` returning the element,
-  `$h{lc $k}` computed keys, `use constant B => A + 1` chains.
-  Fixed 2026-09-16 (cont.): `qr//` as a compiled-pattern value
-  (`ref()` → Regexp, stringification, =~/!~ dispatch), `/$var/`
-  regex-pattern interpolation (also in `s///` and `qr/$var/`), and
-  list-context match captures (`my @m = ($s =~ /pat/)`).
-  (Fixed 2026-09-12: `use`/`no` pragmas now parse inside any nested
-  scope, D125; `split` patterns with capturing groups now interleave
-  the captured delimiter text, D126; a BigInt-tagged variable operand
-  no longer bypasses overflow-aware arithmetic through the F64 fast
-  path, D132; a double-free in the int/float-variable assignment
-  fallback — `my $x = 0; { $x = "s" + 0; }` — no longer corrupts the
-  allocator, D133; `syscall()` buffer arguments now receive kernel
-  writes, D134. Fixed 2026-09-11: D103/D104/D106/D108. Fixed
-  2026-09-09/10: `my @b = @a;` used to alias `@a`'s storage (D99); an
-  aliased FLAT_ARRAY anon-arrayref silently forked into two arrays
-  (D105, D106); a list assignment used as a boolean condition never ran
-  its body (D100); `s/\\/\\\\/g` doubled the inserted backslash (D107);
-  hash-to-hash copy produced wrong contents (D111); module file-lexical
-  `my` collided with the main script's (D112); undefined-sub calls and
-  unresolvable `use`s were silent no-ops (D113); non-literal array
-  slices returned one element (D114); bare `return;` yielded a 1-element
-  list (D115); `s///` replacement text didn't interpolate variables
-  (D109); `$::name` shorthand was a parse error (D121); `use vars`
-  export declarations were missed (D122); `&`-sigil export names were
-  missed (D127); `local($var) = EXPR` was a parse error (D129); `die
-  REF` lost the reference (D102); string→number coercion used a
-  hand-rolled float parser (D117); `split` had no LIMIT (D118).)
-- `while (...) { } continue { }` is not supported (parse error)
-- `q[...]`/`qq[...]`/`qw[...]` don't balance nested `[`/`]` (unlike `qq{...}`, which balances nested `{`/`}`) — a `[` inside the string body causes a parse error
-- `qr/PATTERN/` is not implemented as a value type at all
-- `\my $var` / `\my %var` (reference to an inline lexical declaration) is not supported (parse error)
-- Typeglob `{IO}`/`{FORMAT}` slots are not implemented (`*alias = \&sub`, stringify, `*a = \$x`/`\@a`/`\%h`, and bare `open LOG`/`print LOG` work)
-- XS: DynaLoader-compatible FFI (`dl_load_file`/`dl_find_symbol`/
-  `dl_install_xsub`/`bootstrap`/`XSLoader::load`) for perlc-compiled
-  modules and hand-built C libraries (via `XS::call`); real perlguts
-  XSUB `.so`s (SV* ABI) can't load
-- DBI is the SQLite subset in the contract tests
-- Complex CPAN (advanced OO / `our`) may fail to parse; POD is skipped
-- String `eval` / `do FILE` at runtime re-invoke `perlc` + `clang-22`
+Current as of 2026-11-30. The open-item ledger is TESTS.md ("Open"); the
+fixed-defect write-ups live there too.
+
+- Tied arrays and hashes: `tie @a`/`tie %h` call `TIEARRAY`/`TIEHASH`
+  and return the object, but element access does not call
+  `FETCH`/`STORE`. Scalar `tie` (FETCH/STORE/UNTIE, `tied`) and tied
+  filehandles (PRINT/PRINTF/CLOSE/UNTIE) work.
+- A dynamic `do FILE`, `eval EXPR`, or runtime `require` re-invokes
+  `perlc` + `clang-22` through `/bin/sh` and `dlopen`s the result. That
+  is the design, not a gap to close: a binary that reaches one needs
+  perlc, clang-22, `/bin/sh`, and a writable `/tmp` on the target.
+  Constant-string evals compile into the binary.
+- `format`/`write` is supported only for formats declared in the source.
+  A format declared inside an `eval` string is not.
+- XS: the DynaLoader-compatible FFI loads perlc-compiled modules and
+  hand-built C libraries (`XS::call`). Real perlguts XSUB `.so`s (SV* ABI)
+  cannot load.
+- DBI is the SQLite subset.
+- Complex CPAN modules can still hit parser gaps; `make test-realworld`
+  is the standing survey. POD is skipped, not introspectable.
 
 **Debugging**: `-g` flag now produces binaries with debugging symbols + Perl source line information (via LLVM debug metadata). Use with `gdb` to see original `.pl` lines.
 

@@ -9,6 +9,11 @@ survives a session reset — do not duplicate it elsewhere; cross-reference
 _Captured 2026-11-16. This document is a design discussion; implementation is
 deferred (see "Status")._
 
+**Decision (2026-11-30, final):** the runtime path for a dynamic
+`do`/`eval`/`require` is the `/bin/sh` launch of `perlc` + `clang-22`
+described in §1. The `--eval-mode`/`--do-mode` hatch in §5 is not
+planned. Constant evals keep compiling in-process (§6).
+
 ## 1. The blocker
 
 A perlc binary re-invokes the compiler at runtime for `do FILE`, string
@@ -23,7 +28,7 @@ handle = dlopen(soPath, RTLD_NOW);                           // load the .so
 entry = dlsym(handle, "__perlc_do_run");                     // run it
 ```
 
-This needs **perlc + clang-18 + `/bin/sh` + a writable `/tmp`** on the
+This needs **perlc + clang-22 + `/bin/sh` + a writable `/tmp`** on the
 target, which is exactly why the output is not a standalone native binary.
 See `src/runtime.c`: `perl_do_file()` (1347), `perl_exec_compiled_file()`
 (1366), `perl_eval_string()` (1652), `perl_runtime_require()` (1269).

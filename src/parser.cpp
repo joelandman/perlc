@@ -1010,8 +1010,11 @@ NodePtr Parser::parseStmt() {
     /* tie VAR, CLASS, LIST — also an expression (`my $o = tie $x, ...`).
        The statement form is Pod::Simple::TiedOutFH's `tie *$new, $class, $x`. */
     if (check(TK::KW_TIE)) {
-        auto n = parseTie(line);
-        return parseModifier(std::move(n), line);
+        /* An ExprStmt, so the void-context TIE* object is freed (a leaked
+           copy kept the tie object alive past untie: no DESTROY). */
+        auto es = std::make_unique<Node>();
+        es->kind = NK::ExprStmt; es->left = parseTie(line); es->line = line;
+        return parseModifier(std::move(es), line);
     }
     /* untie($var) / untie *$glob — optional parens, postfix modifier
        allowed (`untie *$self if $] >= 5.008`, IO::Compress::Base.pm
@@ -5386,6 +5389,20 @@ NodePtr Parser::parsePrimary() {
         n->left = std::move(sep); n->right = std::move(str); n->line = line;
         if (regexSplit) { n->ival = 1; n->sval = splitPat; n->name = splitFlags; }
         if (limitExpr) n->args.push_back(std::move(limitExpr));
+        return n;
+    }
+
+    /* `tied VARIABLE` is a named unary: `tied $s ? 1 : 0` is
+       `(tied $s) ? 1 : 0`. Codegen routes Call "tied" to perl_tied. */
+    if (check(TK::IDENT) && cur().text == "tied" &&
+        peek(1).kind != TK::FATARROW && peek(1).kind != TK::ARROW) {
+        advance();
+        bool hp = match(TK::LPAREN);
+        auto inner = parseNamedUnaryArg(hp, line);
+        if (hp) consume(TK::RPAREN, ")");
+        auto n = std::make_unique<Node>(); n->kind = NK::Call; n->name = "tied";
+        n->line = line;
+        n->args.push_back(std::move(inner));
         return n;
     }
 

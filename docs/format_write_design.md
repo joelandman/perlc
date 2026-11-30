@@ -4,7 +4,7 @@
 **Status:** Out of scope — see Scope Decision below. Static (compile-time)
 `format`/`write` support exists in codegen; dynamic formats declared in
 runtime `eval` strings are intentionally not supported.
-**Target:** perlc (Perl→LLVM AOT compiler, C++17 + LLVM 18)
+**Target:** perlc (Perl→LLVM AOT compiler, C++17 + LLVM 22)
 
 ---
 

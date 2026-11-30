@@ -8,18 +8,34 @@ elsewhere; cross-reference this file.
 _Source: captured 2026-11-15. Re-verified against the live tree at the
 bottom of this file._
 
+**Decision (2026-11-30, final): #1 and #6 are closed as "by design".**
+A dynamic `do FILE`, `eval EXPR`, or runtime `require` launches
+`perlc --do-lib`/`--eval-lib` and `clang-22` through `/bin/sh`, then
+`dlopen`s the result. That is the final word; do not reopen it. Constant
+evals and constant eval'd subs already compile in-process (a.1/a.2
+below). A binary that reaches a dynamic `do`/`eval` needs perlc,
+clang-22, `/bin/sh`, and a writable `/tmp` on the target. The table rows
+and the option analysis below are kept as the history of that decision.
+
 | # | Blocker | Category | Impact | Severity | Evidence | Recommended |
 |---|---------|----------|--------|----------|----------|-------------|
-| 1 | Generated binary is not self-contained | Portability | A perlc binary re-invokes the compiler at runtime for `do FILE`, string `eval EXPR`, and dynamic XS: it bakes `PERLC_SELF_PATH` into the linked binary (`main.cpp:1769`) and calls `system("$PERLC --do-lib …")` then `dlopen`s (`runtime.c:909`). Requires perlc + clang-18 + `/bin/sh` + writable `/tmp` on the target. | Critical | Central to "stand alone MVP" — the output is not a standalone native binary. | Decide scope. **Recommended (a): restrict runtime do/eval to compile-time-only** (error if not statically resolvable) — the only low-risk way to ship a self-contained binary (see #1/#6 decision note). (b) bundle a static eval path (embeds a compiler; biggest lift). (c) document "needs toolchain at runtime" + content-addressed `.so` cache — stopgap. Until decided, any do/eval script is not deployable. |
+| 1 | Generated binary is not self-contained (**closed: by design, 2026-11-30**) | Portability | A perlc binary re-invokes the compiler at runtime for `do FILE`, string `eval EXPR`, and dynamic XS: it bakes `PERLC_SELF_PATH` into the linked binary (`main.cpp:1769`) and calls `system("$PERLC --do-lib …")` then `dlopen`s (`runtime.c:909`). Requires perlc + clang-22 + `/bin/sh` + writable `/tmp` on the target. | Critical | Central to "stand alone MVP" — the output is not a standalone native binary. | Decide scope. **Recommended (a): restrict runtime do/eval to compile-time-only** (error if not statically resolvable) — the only low-risk way to ship a self-contained binary (see #1/#6 decision note). (b) bundle a static eval path (embeds a compiler; biggest lift). (c) document "needs toolchain at runtime" + content-addressed `.so` cache — stopgap. Until decided, any do/eval script is not deployable. |
 | 2 | 4 active correctness-gate failures | Defect | `test-all` is the mandatory pre-commit gate and must read 0 FAIL for MVP. Currently 605/609. | High | See table above. `any` and `can_ssl` are genuine divergences; Term::ReadLine is Stub-vs-host. | Fix `any` and `can_ssl` (real bugs); align `term_readline` test with the documented Stub behavior (or implement Gnu) so the gate is green. |
 | 3 | Module availability for offline/standalone use | Ecosystem | **Resolved (2026-11-16).** 0/31 real scripts fail on missing modules now — the high-frequency core modules are natively implemented and functional at runtime (see writeup below). Standalone MVP no longer needs host Pod::/Archive::/Encode:: modules present. | High | `tests/realworld/` live survey (compile-only) + dedicated runtime tests (`d227`/`d247`/`d257`/`d258`/`d260`/`d251`). | Native path adds opt-in override via `PERLC_NATIVE_OVERRIDE=0` — a user `.pm` in @INC then beats the built-in stub for `require` (see `docs/do-eval-options.md`). Remaining realworld failures are *parser-exporter fidelity* in a few complex host modules, not module availability. |
 | 4 | Exporter / `import()` full semantics | Missing feature | `%EXPORT_TAGS` / `:tag` / `:all` / `:OK` are implemented, but full `import()` lifecycle, default `@EXPORT`, and conditional imports are only partially there — the documented ceiling on "arbitrary pure-Perl modules just work." | High | README/CLAUDE.md "Known Limitations"; `MVP_ROADMAP.md` historically flagged as the real ceiling. | Audit `import()` in `main.cpp`; cover `@EXPORT` + caller-namespace injection end-to-end before claiming general-CPAN support. |
 | 5 | `format`/`write` runtime fidelity | Unverified | Now compiles (was an explicit non-goal), but the corpus is compile-only, so runtime output is unverified. | Med | `docs/format_write_design.md`; `perlbug`/`ucfq` now compile. | Run byte-for-byte vs perl before marking resolved; confirm it isn't a compile-only win with empty runtime output (the prior root cause was passing a raw LLVM string ptr to `perl_sprintf`). |
-| 6 | Runtime do/eval compiler-spawn cost | Perf/Portability | Even once #1 is scoped, every runtime `do`/`eval` currently launches a full perlc+clang compile (seconds each) into `/tmp`. | Med | `runtime.c` `perl_do_file`/`perl_eval_string` use `system()`. | Compile-time resolution / static lib (option (a) above). A content-addressed `.so` cache reduces cold start but still needs the toolchain — keep as a documented stopgap, not the MVP answer. |
+| 6 | Runtime do/eval compiler-spawn cost (**closed: by design, 2026-11-30**) | Perf/Portability | Even once #1 is scoped, every runtime `do`/`eval` currently launches a full perlc+clang compile (seconds each) into `/tmp`. | Med | `runtime.c` `perl_do_file`/`perl_eval_string` use `system()`. | Compile-time resolution / static lib (option (a) above). A content-addressed `.so` cache reduces cold start but still needs the toolchain — keep as a documented stopgap, not the MVP answer. |
 | 7 | Full XS/XSUB (SV\* ABI) loading | Non-goal/limitation | DynaLoader-compatible FFI works for perlc's own `.so` and hand-built C libs; genuine perlguts XSUB `.so`s cannot load. Explicit non-goal. | Low | `docs/xs_ffi_design.md`. | Leave as documented non-goal for MVP (sysadmin/CLI scope). |
-| 8 | Auto-parallel `map`/`foreach` | Deferred (perf) | No dependence analyzer; only pure-`$_` `map` is safely parallelizable. | Low (perf) | CLAUDE.md "Known remaining gaps." | Defer; not a correctness MVP gate. |
+| 8 | Auto-parallel `map`/`foreach` | **Landed** (perf) | Closed-body Stage 45/46 (`autopar`, `mappar`, `sortpar`, `outerpar`) landed 2026-11-06…11-22. | Low (perf) | `docs/opt_strat.md`. | Done; arbitrary blocks stay sequential by design. |
 | 9 | DBI beyond SQLite | Scope | Only the SQLite subset is implemented; non-SQLite drivers out of scope. | Low | README. | Keep SQLite-only for MVP. |
 | 10 | valgrind SIGILL on perlc binaries | Env issue | `make test-valgrind` can't run on this host (SIGILL, environmental, noted as D151). | Non-blocker | README/TESTS.md notes. | Track as host-specific, not a code defect. |
+
+## Gate (2026-11-30)
+
+`make test-all` = **823 PASS / 0 FAIL** (823 compared), then `D271_OK`,
+`D276_OK`, `D259_OK`. #1/#6 closed by design (see the decision at the
+top). #8 landed. Remaining MVP-relevant items: #5 (`format`/`write`
+runtime check) and the TESTS.md open list.
 
 ## Resolution and next set (2026-11-16, HEAD `45c3dca`)
 
@@ -314,7 +330,7 @@ current locations are noted so the blockers stay actionable.
     `src/runtime.c:1692`.
   - `--do-lib` / `--eval-lib` parsed in `src/main.cpp:1785-1786`;
     `PERLC_SELF_PATH` baked into the linked bitcode at `src/main.cpp:2029`.
-  - Both paths require `perlc` + `clang-18` + `/bin/sh` + a writable `/tmp`
+  - Both paths require `perlc` + `clang-22` + `/bin/sh` + a writable `/tmp`
     on the target — the self-contained-binary blocker is real.
 - **#2 — correctness gate.** `make test-all` is now **751 PASS / 0 FAIL**
   (751 compared) vs real perl — the mandatory pre-commit gate is green on

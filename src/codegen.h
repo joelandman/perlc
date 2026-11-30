@@ -586,6 +586,15 @@ private:
     void declareArray(const std::string &name, llvm::Value *ptr);
     llvm::Value *lookupHash(const std::string &name);
     void declareHash(const std::string &name, llvm::Value *ptr);
+    /* Undeclared bare @name / %name: the package global, via the runtime
+       glob registry with a per-module cached pointer. */
+    llvm::Value *undeclaredPackageContainer(const std::string &name, bool isHash);
+    llvm::Value *undeclaredPackageSlot(const std::string &name, bool isHash);
+    /* true when a `my`/`our`/file-scope/glob declaration already owns the name */
+    bool lookupArrayScoped(const std::string &name) const;
+    bool lookupHashScoped(const std::string &name) const;
+    std::unordered_map<std::string, llvm::GlobalVariable *> undeclArrayCache_;
+    std::unordered_map<std::string, llvm::GlobalVariable *> undeclHashCache_;
      void trackPv(llvm::Value *pv);
      void emitScopeCleanup();  /* free all tracked pvs in all active scopes */
      /* D196: allocate the backing PerlValue* for every fresh `my` decl found
@@ -638,6 +647,16 @@ private:
         path wraps the value in perl_to_int() so it emits ret i64, matching
         the trailing-return path. Tests: d215_sortcmp_nonlast_return. */
     bool comparatorI64Return_ = false;
+    /* Scalar tie: the program contains `tie $scalar, ...`. Only then do
+       boxed scalar reads call perl_tied_fetch and ++/--/op= on a scalar
+       get bracketed by perl_tied_rmw_begin/end. Programs without a scalar
+       tie emit the same IR as before. noTieFetch_ suppresses the read hook
+       while emitting a tie/untie/tied operand (those need the raw cell). */
+    bool hasScalarTie_ = false;
+    bool noTieFetch_ = false;
+    bool inTieRmw_ = false;
+    llvm::Value *emitTieRawCell(const Node &n);
+    const Node *tieRmwTarget(const Node &n) const;
     llvm::Value *emitBinOp(const Node &n);
     llvm::Value *emitI64OverflowCheckedBinOp(const Node &n); /* D103: plus/minus/mul only */
     /* D132: emitBinOp's F64 fast path guard for + - * with a scalar-variable
