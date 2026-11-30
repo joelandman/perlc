@@ -17,7 +17,7 @@ deep test, verified byte-for-byte against real Perl.
 | `make` / `make all` | `./perlc` | nothing | no | `./perlc` exists. Current tree prints `Nothing to be done for 'all'.` |
 | `make clean` | nothing (deletes `./perlc`, `./perlc_tsan`, `src/*.o`) | nothing | no | those files are gone |
 | `make test` | `./perlc` | `test_do_filename.pl`, `test_require_simple.pl`, `dbi_sqlite.pl`, `xs_ffi.pl` | no, exit code only | each process exits 0 and prints `name=ok` |
-| `make test-all` | `./perlc` | every `tests/*.pl` except the skip list | yes | `FAIL: 0` and exit 0, then `D271_OK`, `D276_OK`, `D259_OK`. 2026-11-30 was `PASS: 829` |
+| `make test-all` | `./perlc` | every `tests/*.pl` except the skip list | yes | `FAIL: 0` and exit 0, then `D271_OK`, `D276_OK`, `D259_OK`. 2026-11-30 was `PASS: 831` |
 | `make test-full` | same as `make test-all` | same | yes | same |
 | `make test-smoke` | `./perlc` | only `tests/*_smoke.pl`, still honoring the skip list | yes | `FAIL: 0` |
 | `make test-assertion` | `./perlc` | the same four files as `make test` | yes | `Total compared: 4`, `PASS: 4` |
@@ -275,7 +275,11 @@ divergences, all present before this session:
   context returned the last element; perl returns the reversed
   concatenation (`listScalarValue`). `return scalar reverse "abc"`
   returned an empty value: the return paths took it for a list reverse.
-Tests: `tests/context_calls_{smoke,deep}.pl`.
+Tests: `tests/context_calls_{smoke,deep}.pl`. With D279/D280:
+`make test-all` 831 compared, 831 PASS, 0 FAIL, then `D271_OK`,
+`D276_OK`, `D259_OK`; `make bench-regress` PASS; TSan threads tests clean
+(under `setarch -R`); `make test-opt2` 830/831, the one failure being the
+pre-existing `div_zero_paren_deep.pl` `-O2` item in the open list.
 
 **D280 (2026-11-30): list result ownership, list-context temporaries.**
 Two defects, the first a silent-wrong-data bug present before this
@@ -660,6 +664,14 @@ Still open:
 - Method-call argument leak: closed by D279 (2026-11-30).
 - List-context temporaries leak: closed by D280 (2026-11-30).
 - Context bugs found while testing D280: closed by D281 (2026-11-30).
+- `make test-opt2` (found 2026-11-30, present before this session, not
+  fixed): `tests/div_zero_paren_deep.pl` prints `sum3=0.0000` at `-O2`
+  (perl and `-O0`: `100.0000`). `$sum` is an unboxed float updated in a
+  loop inside `eval { }` that leaves through a catchable zero-divisor
+  `die` (longjmp). Likely the classic setjmp hazard: the optimized local
+  lives in a register, so its value after the longjmp is indeterminate.
+  Probable fix: keep locals written inside an eval body in memory
+  (volatile) or give the setjmp call `returns_twice`. Not verified.
 - `sub m { ... }` (a sub named `m`, `s`, `y`, `q`...) is a parse error in
   perlc (`m` starts a match); perl accepts it. Logged, not fixed.
 - Small runtime leaks: `perl_reverse_array` clones each element twice,
