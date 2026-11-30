@@ -17,7 +17,7 @@ deep test, verified byte-for-byte against real Perl.
 | `make` / `make all` | `./perlc` | nothing | no | `./perlc` exists. Current tree prints `Nothing to be done for 'all'.` |
 | `make clean` | nothing (deletes `./perlc`, `./perlc_tsan`, `src/*.o`) | nothing | no | those files are gone |
 | `make test` | `./perlc` | `test_do_filename.pl`, `test_require_simple.pl`, `dbi_sqlite.pl`, `xs_ffi.pl` | no, exit code only | each process exits 0 and prints `name=ok` |
-| `make test-all` | `./perlc` | every `tests/*.pl` except the skip list | yes | `FAIL: 0` and exit 0, then `D271_OK`, `D276_OK`, `D259_OK`. 2026-11-30 was `PASS: 823` |
+| `make test-all` | `./perlc` | every `tests/*.pl` except the skip list | yes | `FAIL: 0` and exit 0, then `D271_OK`, `D276_OK`, `D259_OK`. 2026-11-30 was `PASS: 829` |
 | `make test-full` | same as `make test-all` | same | yes | same |
 | `make test-smoke` | `./perlc` | only `tests/*_smoke.pl`, still honoring the skip list | yes | `FAIL: 0` |
 | `make test-assertion` | `./perlc` | the same four files as `make test` | yes | `Total compared: 4`, `PASS: 4` |
@@ -254,6 +254,68 @@ is now built on hermes (gcc 13, prefix `/nvme/home/joe/local`).
 binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
+
+**D280 (2026-11-30): list result ownership, list-context temporaries.**
+Two defects, the first a silent-wrong-data bug present before this
+session:
+- `return @arr` (also `return @_`, `return @$r`, a last-statement `@arr`)
+  wrapped the variable's own array in the list result. In scalar context
+  `perl_array_to_list_return` then freed it (`my @g = (1,2,3); sub f {
+  return @g } my $x = f();` left `@g` as garbage), and in list context a
+  later `push` on the caller's copy wrote into `@g`. `return @_` from a
+  plain sub returned freed cells. A list result now owns its array:
+  `ownListArray` copies anything not freshly built (`isFreshArrayValue`:
+  a call to a known array-building runtime function that is not a
+  declared variable). The scalar-context count is read before the list
+  wrapper can free the array, and `return @arr` / `return (@arr)` /
+  `return @$r` / a last-statement array give the element count in
+  scalar context, as in perl (they gave the last element).
+- A call result consumed as a list was copied out of a temporary that
+  was never freed, so the objects never reached `DESTROY`: `map {
+  N->new }`, `push @o, N->new`, `my @o = (N->new)`, list returns,
+  `(k => N->new)` hash init, `splice`, `map { ... } @a, @b`. Fixes:
+  `perl_unwrap_list_return_own` moves an owned scalar result instead of
+  cloning it; all 70 `perl_array_extend` sites go through
+  `extendFromList`, which moves and frees a fresh source
+  (`perl_array_extend_take`); 87 `perl_array_push(arr, emitExpr(...))`
+  sites go through `pushExprValue`, which frees the owned temp; hash
+  list-assignment staging arrays, `map`/`grep` built input lists, the
+  `map` per-element clone, `grep`'s block value, and `splice`'s
+  replacement list are freed; `perl_splice` moves the removed elements
+  (it cloned them and leaked the originals).
+- Statement-end temporaries: a call whose argument is itself a call
+  result (`print f(N->new)`) defers its argument array to a per-thread
+  stack (`perl_mortal_defer_args`) and each statement frees back to its
+  start mark (`perl_mortal_mark` / `perl_mortal_free_to`), so the
+  temporary is destroyed after the statement, as in perl, not when `f`
+  returns. The mark call is erased when the statement deferred nothing
+  (other statements emit the same IR); labelled statements take no mark.
+Tests: `tests/return_array_owned_{smoke,deep}.pl`,
+`tests/list_temp_destroy_{smoke,deep}.pl`. With D279: `make test-all`
+829 compared, 829 PASS, 0 FAIL, then `D271_OK`, `D276_OK`, `D259_OK`;
+`make bench-regress` PASS; the TSan threads tests are clean (run under
+`setarch -R`: this kernel's mmap layout makes TSan abort at startup).
+
+**D279 (2026-11-30): method-call argument leak.** `$o->meth; undef $o`
+never reached `DESTROY` (perl calls it at once). Three leaks, all fixed:
+- `perl_dispatch_method` built the invocant + arguments array
+  (`build_dispatch_args`, a clone of the invocant) and never freed it.
+  `call_method_fn` / `call_method_code` now free it after the call.
+- The caller's own argument array (codegen, every `MethodCall` and
+  scalar `CallCodeRef` path) was never freed either. It is freed after
+  the call now; the `read`/`sysread` method path, which pushes the
+  caller's buffer cell itself, is left alone.
+- A chained call's intermediate invocant (`$a->self->id`) was never
+  freed; an owned invocant temp is freed after the call.
+Each free goes through `perl_array_free_except` /
+`perl_free_unless_returned`, which skip a pointer the callee handed back
+(the result itself, or a slot of a returned list: `return @_` wraps the
+argument cells, which is what the first attempt broke). Compiled subs
+already return owned clones; plain sub calls rely on that when they free
+their arguments right after the call. Native methods were audited: they
+only borrow argument pointers (`threads->create` clones its code ref).
+The list-context temporaries leak (see the open list) is separate.
+Tests: `tests/method_arg_destroy_{smoke,deep}.pl`.
 
 **D216 (2026-11-08): file-scope `my` across a `do`/`require` function boundary.**
 A `--do-lib` compile (what `do FILE` and runtime `require` use) stored the
@@ -573,12 +635,15 @@ Still open:
   and hashes are still not implemented: `tie @a`/`tie %h` return the
   object, but element reads and writes (including `++`) never call
   `FETCH`/`STORE`.
-- Method-call argument leak (found 2026-11-30, not fixed).
-  `perl_dispatch_method` never frees the argument array it builds,
-  which holds a clone of the invocant. So after any `$o->meth`,
-  `undef $o` does not reach `DESTROY` (perl calls it at once). The
-  array is kept because a callee may return `$_[0]`; a fix has to clone
-  the result out before freeing, as `tie_call` (D277) does.
+- Method-call argument leak: closed by D279 (2026-11-30).
+- List-context temporaries leak: closed by D280 (2026-11-30).
+- Context bugs found while testing D280 (not fixed; all also on the
+  pre-D280 tree): `return reverse @a` in scalar context returns the last
+  element (perl: the reversed concatenation); `\&$name` (symbolic code
+  ref) called in list context returns an empty list; `scalar(f())` used
+  inside a list (`(k => scalar(f()))`) still calls `f` in list context.
+  Small runtime leaks: `perl_reverse_array` clones each element twice,
+  `perl_range` never frees the value it pushes.
 - `Encode` stays on the pragma skip list in both `src/main.cpp` sets.
   Do not execute `Encode.pm`. `Encode::encode` and `Encode->getEncoding`
   are native (D260). Loading Encode's own subs, and a MIME-correct

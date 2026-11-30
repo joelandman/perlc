@@ -988,6 +988,66 @@ PerlValue *perl_sort_list_return(PerlArray *av) {
    Only PERL_LIST_RESULT (from perl_array_to_list_return) is spread; plain
    PERL_REF_ARRAY scalar refs are passed as a single element so that e.g.
    cadd(cmul($z,$z), $c) does not incorrectly flatten the cmul return ref. */
+/* Statement-end temporaries (perl's FREETMPS at the next statement).
+   A call whose argument is itself a call result (`f(N->new)`) defers
+   its argument array here instead of freeing it on return, so the
+   temporary lives until the statement ends, as in perl. Each statement
+   frees back to the depth it started at; leftovers from a `return` or
+   `die` inside are freed by the next enclosing statement end. */
+static __thread PerlArray **s_mortal_av;
+static __thread int s_mortal_n, s_mortal_cap;
+
+int perl_mortal_mark(void) { return s_mortal_n; }
+
+void perl_mortal_defer_args(PerlArray *a, PerlValue *keep) {
+    if (!a) return;
+    /* Resolve aliasing with the result now: it may be freed before the
+       statement ends. Slots the result holds are dropped, not freed. */
+    PerlArray *lst = (keep && keep->tag == PERL_LIST_RESULT)
+                         ? (PerlArray *)keep->pval : NULL;
+    if (lst == a) { perl_array_free_nc(a); return; }
+    for (long long i = 0; i < a->len; i++) {
+        PerlValue *e = a->elems[i];
+        int held = (e == keep);
+        if (!held && lst)
+            for (long long j = 0; j < lst->len && !held; j++)
+                held = (lst->elems[j] == e);
+        if (held) a->elems[i] = NULL;
+    }
+    if (s_mortal_n == s_mortal_cap) {
+        s_mortal_cap = s_mortal_cap ? s_mortal_cap * 2 : 32;
+        s_mortal_av = realloc(s_mortal_av, (size_t)s_mortal_cap * sizeof *s_mortal_av);
+    }
+    s_mortal_av[s_mortal_n++] = a;
+}
+
+void perl_mortal_free_to(int mark) {
+    if (mark < 0) mark = 0;
+    while (s_mortal_n > mark)
+        perl_array_free(s_mortal_av[--s_mortal_n]);
+}
+
+/* Same, for an owned call result: a scalar result moves into the array
+   instead of being cloned (the clone left the result itself leaked). */
+PerlArray *perl_unwrap_list_return_own(PerlValue *pv) {
+    if (!pv) return perl_array_new();
+    if (pv->tag == PERL_LIST_RESULT && pv->pval) return perl_unwrap_list_return(pv);
+    PerlArray *av = perl_array_new();
+    perl_array_push_nc(av, pv);
+    return av;
+}
+
+/* Append a temporary array's elements to dst by moving them (src owns
+   clones nobody else holds), then free src's shell. */
+void perl_array_extend_take(PerlArray *dst, PerlArray *src) {
+    if (!src) return;
+    if (!dst) { perl_array_free(src); return; }
+    for (long long i = 0; i < src->len; i++)
+        perl_array_push_nc(dst, src->elems[i]);
+    src->len = 0;
+    perl_array_free(src);
+}
+
 PerlArray *perl_unwrap_list_return(PerlValue *pv) {
     if (!pv) return perl_array_new();
     if (pv->tag == PERL_LIST_RESULT && pv->pval) {
@@ -7660,6 +7720,64 @@ static PerlSubFnCtx perl_find_method(const char *class_name, const char *method)
     return perl_find_method_dfs(class_name, method, 0);
 }
 
+/* Free an argument array after a call, except an element the callee
+   handed back as its result (that pointer is now the caller's). A
+   compiled sub returns an owned clone, as plain sub calls already
+   assume when they free their args right after the call; the check
+   covers a native that returns one of its arguments. */
+static PerlArray *build_dispatch_args(PerlValue *obj, PerlArray *args);
+
+void perl_array_free_except(PerlArray *a, PerlValue *keep) {
+    if (!a) return;
+    /* A list return (`return @_`) wraps an array whose slots can be the
+       argument cells themselves: those now belong to the list. */
+    PerlArray *lst = (keep && keep->tag == PERL_LIST_RESULT)
+                         ? (PerlArray *)keep->pval : NULL;
+    if (lst == a) { perl_array_free_nc(a); return; }
+    for (long long i = a->len - 1; i >= 0; i--) {
+        PerlValue *e = a->elems[i];
+        int held = (e == keep);
+        if (!held && lst)
+            for (long long j = 0; j < lst->len && !held; j++)
+                held = (lst->elems[j] == e);
+        if (!held) perl_free(e);
+    }
+    a->len = 0;
+    perl_array_free(a);
+}
+
+/* Free an owned temporary unless the call handed it back (as the result
+   itself or inside a returned list). Used for a chained call's
+   intermediate invocant: `$a->self->id` frees self()'s result. */
+void perl_free_unless_returned(PerlValue *v, PerlValue *keep) {
+    if (!v || v == keep) return;
+    if (keep && keep->tag == PERL_LIST_RESULT && keep->pval) {
+        PerlArray *lst = (PerlArray *)keep->pval;
+        for (long long j = 0; j < lst->len; j++)
+            if (lst->elems[j] == v) return;
+    }
+    perl_free(v);
+}
+
+/* Run a compiled method with obj prepended to args, then free that
+   argument array. Before this, every method call leaked it, and its
+   clone of the invocant kept `undef $obj` from reaching DESTROY. */
+static PerlValue *call_method_fn(PerlSubFnCtx fn, PerlValue *obj, PerlArray *args) {
+    PerlArray *full = build_dispatch_args(obj, args);
+    int ctx = perl_current_wantarray_ctx();
+    PerlValue *result = fn(full, perl_push_wantarray(ctx));
+    perl_pop_wantarray();
+    perl_array_free_except(full, result);
+    return result;
+}
+
+static PerlValue *call_method_code(PerlValue *code, PerlValue *obj, PerlArray *args) {
+    PerlArray *full = build_dispatch_args(obj, args);
+    PerlValue *result = perl_call_code_ref(code, full);
+    perl_array_free_except(full, result);
+    return result;
+}
+
 static PerlArray *build_dispatch_args(PerlValue *obj, PerlArray *args) {
     PerlArray *full = perl_array_new();
     perl_array_push(full, obj);
@@ -8044,7 +8162,7 @@ PerlValue *perl_dispatch_method(PerlValue *obj, const char *method, PerlArray *a
         if (code) {
             /* Same leak as the static fn() call below. perl_array_free
                would free a callee that returns $_[0]. */
-            return perl_call_code_ref(code, build_dispatch_args(obj, args));
+            return call_method_code(code, obj, args);
         }
     }
     PerlSubFnCtx fn = perl_find_method(class_name, method);
@@ -8124,10 +8242,7 @@ PerlValue *perl_dispatch_method(PerlValue *obj, const char *method, PerlArray *a
     /* D255: the caller already pushed the real wantarray (list for
        `my @x = $obj->m`, scalar for `$obj->m`). Forcing 0 made
        `return()` inside a method a one-element (undef) list. */
-    int ctx = perl_current_wantarray_ctx();
-    PerlValue *result = fn(build_dispatch_args(obj, args), perl_push_wantarray(ctx));
-    perl_pop_wantarray();
-    return result;
+    return call_method_fn(fn, obj, args);
 }
 
 /* Hash-constructor pair flattening for list contexts (real Perl's
@@ -8159,7 +8274,7 @@ PerlValue *perl_dispatch_method_sv(PerlValue *obj, PerlValue *method_pv,
        invocant in front. Stringifying a code ref is "" and looks up
        a method with an empty name. A string still names a method. */
     if (method_pv && method_pv->tag == PERL_CODE_REF && method_pv->pval)
-        return perl_call_code_ref(method_pv, build_dispatch_args(obj, args));
+        return call_method_code(method_pv, obj, args);
     char *name = perl_to_string_dup(method_pv);
     PerlValue *r = perl_dispatch_method(obj, name ? name : "", args);
     free(name);
@@ -8189,10 +8304,7 @@ PerlValue *perl_dispatch_method_super(PerlValue *obj, const char *caller_pkg,
                 method, caller_pkg);
         exit(255);
     }
-    int ctx = perl_current_wantarray_ctx();
-    PerlValue *result = fn(build_dispatch_args(obj, args), perl_push_wantarray(ctx));
-    perl_pop_wantarray();
-    return result;
+    return call_method_fn(fn, obj, args);
 }
 
 /* ── file I/O ────────────────────────────────────────────────────────────── */
@@ -12750,8 +12862,8 @@ PerlArray *perl_splice(PerlArray *arr, PerlValue *off_pv, PerlValue *len_pv, Per
 
     /* collect removed elements */
     PerlArray *removed = perl_array_new();
-    for (long long i = 0; i < len; i++)
-        perl_array_push(removed, arr->elems[off + i]);
+    for (long long i = 0; i < len; i++)   /* moved out: no clone */
+        perl_array_push_nc(removed, arr->elems[off + i]);
 
     long long repl_len = repl ? repl->len : 0;
     long long new_len  = arr->len - len + repl_len;

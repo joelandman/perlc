@@ -13,18 +13,21 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
 
 ## Open (2026-11-30)
 
-`make test-all` is 823/823, then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 829/829, then `D271_OK`, `D276_OK`, and `D259_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
-package `@name`/`%name` (D278), and a stale `src/config_data.h`
-(regenerated on this host). Still open:
+package `@name`/`%name` (D278), the method-call argument leak (D279),
+`return @arr` corrupting `@arr` plus the list-context temporaries leak
+(D280), and a stale `src/config_data.h` (regenerated on this host). Still open:
 
 - Tied arrays and hashes: no element `FETCH`/`STORE`. Scalar tie uses
   flag bit 31 (`PV_FLAG_TIED`), so every `flags` bit is now taken.
-- Method-call argument leak: `perl_dispatch_method` never frees the
-  argument array (it holds an invocant clone), so `undef $o` after any
-  `$o->meth` does not reach `DESTROY`. `tie_call` in `runtime.c` shows
-  the safe pattern (clone the result out, then free).
+- Context bugs (logged, pre-existing): `return reverse @a` in scalar
+  context, `\&$name` called in list context, `scalar(f())` inside a list.
+- Not open, a design note for new code (D280): a call whose argument is a call
+  result defers its argument array to `perl_mortal_defer_args`; every
+  statement frees back to its start mark. List results own their array
+  (`ownListArray`); `extendFromList`/`pushExprValue` free fresh temps.
 - D215 leftovers: an `unless (my)` leak at file scope, and a
   `do { return }` in a value position inside a sub or `eval {}` captures
   instead of returning. Do not regress D215.

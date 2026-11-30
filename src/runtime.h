@@ -275,6 +275,14 @@ typedef struct PerlArray {
 
 /* kind: 0 TIESCALAR, 1 TIEARRAY, 2 TIEHASH, 3 TIEHANDLE.
    args is (var, class, LIST...). Returns CLASS->TIExxx(LIST). */
+/* Free a call's argument array except the element the callee returned. */
+void perl_array_free_except(PerlArray *a, PerlValue *keep);
+PerlArray *perl_unwrap_list_return_own(PerlValue *pv);
+void perl_array_extend_take(PerlArray *dst, PerlArray *src);
+int  perl_mortal_mark(void);
+void perl_mortal_defer_args(PerlArray *a, PerlValue *keep);
+void perl_mortal_free_to(int mark);
+void perl_free_unless_returned(PerlValue *v, PerlValue *keep);
 PerlValue *perl_tie(PerlArray *args, int kind);
 /* Scalar tie (PV_FLAG_TIED). fetch refreshes the cell from FETCH and
    returns it; rmw_begin/end bracket ++/--/op= so the op sees one FETCH

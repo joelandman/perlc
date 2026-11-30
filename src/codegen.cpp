@@ -244,6 +244,16 @@ static void collectClosureCapturedNames(const Node &n, std::unordered_set<std::s
     for (auto &a : n.args) collectClosureCapturedNames(*a, names);
 }
 
+/* `return @arr` / `return @$r` / `return (@arr)` / a last-statement
+   array: in scalar context the value is the element count. */
+static bool returnsArrayCount(const Node &e) {
+    if (e.kind == NK::ArrayVar || e.kind == NK::DerefArray ||
+        (e.kind == NK::PostfixDeref && e.sval == "all_array"))
+        return true;
+    return e.kind == NK::ArrayLit && e.args.size() == 1 && e.args[0] &&
+           (e.args[0]->kind == NK::ArrayVar || e.args[0]->kind == NK::DerefArray);
+}
+
 /* True if the program ties a scalar (`tie $s, ...` / `tie my $s, ...`). */
 static bool hasScalarTieStmt(const Node &n) {
     if (n.kind == NK::TieStmt && n.ival == 0 && n.left &&
@@ -1000,6 +1010,13 @@ void CodeGen::declareRuntime() {
     RT("perl_glob_get_array",  av, i8p);
     RT("perl_glob_get_hash",   av, i8p); /* returns PerlHash* as ptr */
     RT("perl_glob_array_slot", i8p, i8p); /* PerlArray** */
+    RT("perl_array_free_except", voidTy, av, pv);
+    RT("perl_array_extend_take", voidTy, av, av);
+    RT("perl_mortal_mark",       Type::getInt32Ty(ctx_));
+    RT("perl_mortal_defer_args", voidTy, av, pv);
+    RT("perl_mortal_free_to",    voidTy, Type::getInt32Ty(ctx_));
+    RT("perl_unwrap_list_return_own", av, pv);
+    RT("perl_free_unless_returned", voidTy, pv, pv);
     RT("perl_tied_fetch",      pv, pv);
     RT("perl_tied_rmw_begin",  pv, pv);
     RT("perl_tied_rmw_end",    voidTy, pv, pv);
@@ -1809,7 +1826,7 @@ Value *CodeGen::perlFloat(double v) {
 Value *CodeGen::collectTernListBranch(const Node &branch, llvm::BasicBlock *endBB) {
     Value *res = callRT("perl_array_new", {});
     if (Value *src = emitArrayPtr(branch)) {
-        callRT("perl_array_extend", {res, src});
+        extendFromList(res, src);
     } else {
         int savedCtx = callCtx_;
         callCtx_ = 1;
@@ -2085,8 +2102,8 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
             av = callRT("perl_array_new", {});
             for (auto &a : n.args) {
                 Value *sub = emitArrayPtr(*a);
-                if (sub) callRT("perl_array_extend", {av, sub});
-                else     callRT("perl_array_push",   {av, emitExpr(*a)});
+                if (sub) extendFromList(av, sub);
+                else     pushExprValue(av, *a);
             }
         }
         return callRT("perl_uniq_list", {av});
@@ -2102,7 +2119,7 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
                one-element list instead of silently sorting an empty
                array. */
             av = callRT("perl_array_new", {});
-            callRT("perl_array_push", {av, emitExpr(*n.left)});
+            pushExprValue(av, *n.left);
         }
         if (!av && !n.args.empty()) {
             if (n.args.size() == 1) {
@@ -2112,8 +2129,8 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
                 av = callRT("perl_array_new", {});
                 for (auto &a : n.args) {
                     Value *sub = emitArrayPtr(*a);
-                    if (sub) callRT("perl_array_extend", {av, sub});
-                    else     callRT("perl_array_push",   {av, emitExpr(*a)});
+                    if (sub) extendFromList(av, sub);
+                    else     pushExprValue(av, *a);
                 }
             }
         }
@@ -2481,8 +2498,8 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
             av = callRT("perl_array_new", {});
             for (auto &a : n.args) {
                 Value *sub = emitArrayPtr(*a);
-                if (sub) callRT("perl_array_extend", {av, sub});
-                else     callRT("perl_array_push",   {av, emitExpr(*a)});
+                if (sub) extendFromList(av, sub);
+                else     pushExprValue(av, *a);
             }
         }
         return callRT("perl_reverse_array", {av});
@@ -2499,14 +2516,14 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
             inputArr = emitArrayPtr(*n.args[0]);
             if (!inputArr) {
                 inputArr = callRT("perl_array_new", {});
-                callRT("perl_array_push", {inputArr, emitExpr(*n.args[0])});
+                pushExprValue(inputArr, *n.args[0]);
             }
         } else {
             inputArr = callRT("perl_array_new", {});
             for (auto &a : n.args) {
                 Value *sub = emitArrayPtr(*a);
-                if (sub) callRT("perl_array_extend", {inputArr, sub});
-                else     callRT("perl_array_push",   {inputArr, emitExpr(*a)});
+                if (sub) extendFromList(inputArr, sub);
+                else     pushExprValue(inputArr, *a);
             }
         }
 
@@ -2610,7 +2627,7 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
                 if (n.left->kind == NK::AnonHash && !n.ival) {
                     Value *hvPv = emitExpr(*n.left);
                     Value *pairs = callRT("perl_hash_pairs_array", {hvPv});
-                    callRT("perl_array_extend", {resultArr, pairs});
+                    extendFromList(resultArr, pairs);
                     mapPairsDone = true;
                 } else {
                     mapAv = emitArrayPtr(*n.left);
@@ -2619,16 +2636,22 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
             }
             /* Clone scalar result before popScope() frees scope variables it may
                reference (e.g. last expr is a ScalarVar whose alloca is being freed). */
+            bool mapPvCloned = false;
             if (mapPv && !llvm::isa<llvm::ConstantPointerNull>(mapPv)) {
                 Value *orig = mapPv;
                 mapPv = callRT("perl_clone", {mapPv});
                 freeIfOwned(orig);
+                mapPvCloned = true;
             }
             popScope();
             if (mapPairsDone)  /* pairs already extended */
                 ;
-            else if (mapAv)      callRT("perl_array_extend", {resultArr, mapAv});
-            else if (mapPv) callRT("perl_array_push",   {resultArr, mapPv});
+            else if (mapAv)      extendFromList(resultArr, mapAv);
+            else if (mapPv) {
+                /* the clone above is ours: hand it over, no second clone */
+                if (mapPvCloned) callRT("perl_array_push_nc", {resultArr, mapPv});
+                else             callRT("perl_array_push",    {resultArr, mapPv});
+            }
         } else {
             /* grep: push element if block result is true */
             Value *blockResult;
@@ -2637,6 +2660,7 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
             else              blockResult = perlUndef();
             popScope();
             Value *tv    = callRT("perl_is_true", {blockResult});
+            freeIfOwned(blockResult);
             Value *cond  = builder_.CreateICmpNE(tv, ConstantInt::get(i32, 0));
             auto *pushBB = BasicBlock::Create(ctx_, "grep.push", fn);
             auto *nextBB = BasicBlock::Create(ctx_, "grep.next", fn);
@@ -2657,6 +2681,10 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
             builder_.CreateBr(mapJoinBB);
             builder_.SetInsertPoint(mapJoinBB);
         }
+        /* a built input list (several lists, or a fresh one) holds
+           clones the result copied: free it */
+        if (isFreshArrayValue(inputArr))
+            callRT("perl_array_free", {inputArr});
         return resultArr;
     }
     if (n.kind == NK::RegexMatch && n.name.find('g') != std::string::npos) {
@@ -2773,13 +2801,17 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         for (size_t i = 2; i < n.args.size(); i++) {
             if (isExplicitListKind(*n.args[i])) {
                 if (Value *sub = emitArrayPtr(*n.args[i])) {
-                    callRT("perl_array_extend", {repl, sub});
+                    extendFromList(repl, sub);
                     continue;
                 }
             }
-            callRT("perl_array_push", {repl, emitExpr(*n.args[i])});
+            pushExprValue(repl, *n.args[i]);
         }
-        return callRT("perl_splice", {av, off, len, repl});
+        Value *removed = callRT("perl_splice", {av, off, len, repl});
+        callRT("perl_array_free", {repl});   /* perl_splice inserted clones */
+        freeIfOwned(off);
+        freeIfOwned(len);
+        return removed;
     }
     if (n.kind == NK::ArraySlice) {
         Value *av;
@@ -2810,7 +2842,7 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
             if (Value *idxAv = emitArrayPtr(idxNode)) {
                 Value *slice = av ? callRT("perl_array_slice", {av, idxAv})
                                    : callRT("perl_array_new", {});
-                callRT("perl_array_extend", {res, slice});
+                extendFromList(res, slice);
             } else {
                 Value *elem = av ? callRT("perl_array_get_ref", {av, emitIdx(idxNode)}) : perlUndef();
                 callRT("perl_array_push", {res, elem});
@@ -2839,7 +2871,7 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
                 /* dynamic array of keys: @h{@arr} */
                 Value *slice = hv ? callRT("perl_hash_slice", {hv, kav})
                                   : callRT("perl_array_new", {});
-                callRT("perl_array_extend", {res, slice});
+                extendFromList(res, slice);
             } else {
                 Value *elem = hv ? emitHashGetRef(hv, keyNode) : perlUndef();
                 callRT("perl_array_push", {res, elem});
@@ -2964,7 +2996,7 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         for (auto &elem : n.args) {
             Value *sub = emitArrayPtr(*elem);
             if (sub) {
-                callRT("perl_array_extend", {res, sub});
+                extendFromList(res, sub);
             } else {
                 /* Flatten LIST_RESULT (e.g. `(0 || listret())` inside parens —
                    D94 + D95: single-element parens are ArrayLit, not unwrapped).
@@ -3054,7 +3086,7 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
     if (n.kind == NK::Call &&
         (n.name == "shellwords" || n.name == "Text::ParseWords::shellwords")) {
         Value *texts = callRT("perl_array_new", {});
-        for (auto &a : n.args) callRT("perl_array_push", {texts, emitExpr(*a)});
+        for (auto &a : n.args) pushExprValue(texts, *a);
         return callRT("perl_parsewords", {perlStr(" "), perlInt(0), texts});
     }
     if (n.kind == NK::Call &&
@@ -3064,7 +3096,7 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         Value *k = n.args.size() > 1 ? emitExpr(*n.args[1]) : perlInt(0);
         Value *texts = callRT("perl_array_new", {});
         for (size_t i = 2; i < n.args.size(); i++)
-            callRT("perl_array_push", {texts, emitExpr(*n.args[i])});
+            pushExprValue(texts, *n.args[i]);
         return callRT("perl_parsewords", {d, k, texts});
     }
     /* Socket unpack_sockaddr_in/un and 1-arg sockaddr_in/un in list ctx. */
@@ -3090,7 +3122,7 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         Value *path = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
         Value *suf = callRT("perl_array_new", {});
         for (size_t k = 1; k < n.args.size(); k++)
-            callRT("perl_array_push", {suf, emitExpr(*n.args[k])});
+            pushExprValue(suf, *n.args[k]);
         return callRT("perl_fileparse", {path, suf});
     }
     /* File::Spec::splitpath in list context: (volume, directories, file).
@@ -3115,8 +3147,8 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         Value *av = callRT("perl_array_new", {});
         for (auto &a : n.args) {
             Value *sub = emitArrayPtr(*a);
-            if (sub) callRT("perl_array_extend", {av, sub});
-            else     callRT("perl_array_push",   {av, emitExpr(*a)});
+            if (sub) extendFromList(av, sub);
+            else     pushExprValue(av, *a);
         }
         return callRT("perl_fspec_no_upwards", {av});
     }
@@ -3200,7 +3232,7 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
     if (n.kind == NK::Call &&
         (n.name == "File::Temp::tempfile" || n.name == "tempfile")) {
         Value *av = callRT("perl_array_new", {});
-        for (auto &a : n.args) callRT("perl_array_push", {av, emitExpr(*a)});
+        for (auto &a : n.args) pushExprValue(av, *a);
         return callRT("perl_file_temp",
                       {av, ConstantInt::get(Type::getInt32Ty(ctx_), 1),
                        ConstantInt::get(Type::getInt32Ty(ctx_), 1)});
@@ -3208,7 +3240,7 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
     if (n.kind == NK::Call &&
         (n.name == "File::Temp::mkstemp" || n.name == "mkstemp")) {
         Value *av = callRT("perl_array_new", {});
-        for (auto &a : n.args) callRT("perl_array_push", {av, emitExpr(*a)});
+        for (auto &a : n.args) pushExprValue(av, *a);
         return callRT("perl_file_temp_template",
                       {av, ConstantInt::get(Type::getInt32Ty(ctx_), 0),
                        ConstantInt::get(Type::getInt32Ty(ctx_), 1)});
@@ -3230,8 +3262,8 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
             av = callRT("perl_array_new", {});
             for (auto &a : n.args) {
                 Value *sub = emitArrayPtr(*a);
-                if (sub) callRT("perl_array_extend", {av, sub});
-                else     callRT("perl_array_push",   {av, emitExpr(*a)});
+                if (sub) extendFromList(av, sub);
+                else     pushExprValue(av, *a);
             }
         }
         return callRT("perl_uniq_list", {av});
@@ -3276,8 +3308,8 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
             auto *i32Ty = Type::getInt32Ty(ctx_);
             Value *one = ConstantInt::get(i32Ty, 1);
             Value *pv = builder_.CreateCall(fn, {argsArr, one});
-            callRT("perl_array_free", {argsArr});
-            return callRT("perl_unwrap_list_return", {pv});
+            releaseCallArgs(argsArr, pv, n, false);
+            return callRT("perl_unwrap_list_return_own", {pv});
         }
     }
     /* code ref call in list context: unwrap LIST_RESULT */
@@ -3286,16 +3318,16 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         Value *av  = callRT("perl_array_new", {});
         for (auto &arg : n.args) {
             Value *src = emitArrayPtr(*arg);
-            if (src) callRT("perl_array_extend", {av, src});
-            else     callRT("perl_array_push",   {av, emitExpr(*arg)});
+            if (src) extendFromList(av, src);
+            else     pushExprValue(av, *arg);
         }
         auto *i32Ty = Type::getInt32Ty(ctx_);
         Value *one = ConstantInt::get(i32Ty, 1);
         callRT("perl_push_wantarray", {one});
         Value *result = callRT("perl_call_code_ref", {ref, av});
         callRT("perl_pop_wantarray", {});
-        callRT("perl_array_free", {av});
-        return callRT("perl_unwrap_list_return", {result});
+        releaseCallArgs(av, result, n, true);
+        return callRT("perl_unwrap_list_return_own", {result});
     }
     /* Generic method call in list context — found via Text::CSV testing:
        `join("|", $csv->fields)` (and any other builtin that flattens a
@@ -3333,9 +3365,11 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         for (auto &arg : n.args) {
             if (arg->kind == NK::ArrayVar) {
                 Value *avArg = lookupArray(arg->name);
-                if (avArg) { callRT("perl_array_extend", {argsArr, avArg}); continue; }
+                if (avArg) { extendFromList(argsArr, avArg); continue; }
             }
-            callRT("perl_array_push", {argsArr, emitExpr(*arg)});
+            Value *v = emitExpr(*arg);
+            callRT("perl_array_push", {argsArr, v});   /* pushes a clone */
+            freeIfOwned(v);
         }
         auto *i32Ty = Type::getInt32Ty(ctx_);
         Value *one = ConstantInt::get(i32Ty, 1);
@@ -3354,7 +3388,10 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         }
         callRT("perl_pop_wantarray", {});
         callRT("perl_pop_call_frame", {});
-        return callRT("perl_unwrap_list_return", {result});
+        releaseCallArgs(argsArr, result, n, true);
+        if (isOwnedTemp(obj))
+            callRT("perl_free_unless_returned", {obj, result});
+        return callRT("perl_unwrap_list_return_own", {result});
     }
     return nullptr;
 }
@@ -7977,14 +8014,14 @@ llvm::BasicBlock *CodeGen::labelBB(const std::string &name) {
 void CodeGen::flattenArgInto(Value *argsArr, const Node &arg) {
     if (arg.kind == NK::ArrayVar) {
         Value *av = lookupArray(arg.name);
-        if (av) { callRT("perl_array_extend", {argsArr, av}); return; }
+        if (av) { extendFromList(argsArr, av); return; }
     }
     if (arg.kind == NK::HashVar) {
         Value *hv = lookupHash(arg.name);
         if (hv) { callRT("perl_array_extend_hash", {argsArr, hv}); return; }
     }
     if (Value *av = emitArrayPtr(arg)) {
-        callRT("perl_array_extend", {argsArr, av});
+        extendFromList(argsArr, av);
         return;
     }
     Value *v = emitExpr(arg);
@@ -10364,21 +10401,27 @@ void CodeGen::emitMapGrepParIter(const Node &n, bool isMap, bool concat,
             mapAv = emitArrayPtr(*n.left);
             if (!mapAv) mapPv = emitExpr(*n.left);
         }
+        bool mapPvOwned = false;
         if (mapPv && !llvm::isa<llvm::ConstantPointerNull>(mapPv)) {
             Value *orig = mapPv;
             mapPv = callRT("perl_clone", {mapPv});
             freeIfOwned(orig);
+            mapPvOwned = true;
         }
         popScope();
         if (concat) {
-            if (mapAv) callRT("perl_array_extend", {outOrMask, mapAv});
+            if (mapAv) extendFromList(outOrMask, mapAv);
             else if (mapPv) callRT("perl_array_push", {outOrMask, mapPv});
         } else {
-            if (!mapPv && mapAv)
+            if (!mapPv && mapAv) {
                 mapPv = callRT("perl_array_get",
                     {mapAv, ConstantInt::get(Type::getInt64Ty(ctx_), 0)});
+                mapPvOwned = true;   /* perl_array_get returns a clone */
+            }
             if (mapPv) callRT("perl_array_set", {outOrMask, i, mapPv});
         }
+        /* push/set stored their own clone */
+        if (mapPv && mapPvOwned) callRT("perl_free", {mapPv});
     } else {
         Value *blockResult;
         if (n.body)       blockResult = emitBlockLast(*n.body);
@@ -11900,16 +11943,19 @@ Value *CodeGen::emitBlockLast(const Node &n) {
             if (isListProducer && currentSubNeedsWantarray_) {
                 Value *av = emitArrayPtr(le);
                 if (!av) av = callRT("perl_array_new", {});
+                av = ownListArray(av);   /* a list result owns its array */
                 /* grep/map return COUNT in scalar context (not last element);
                    sort returns undef in scalar context (D29). */
-                if (lk == NK::GrepFunc || lk == NK::MapFunc || lk == NK::SortFunc) {
+                if (lk == NK::GrepFunc || lk == NK::MapFunc || lk == NK::SortFunc ||
+                    returnsArrayCount(le)) {
                     auto *i32Ty = Type::getInt32Ty(ctx_);
                     Value *ctx = callRT("perl_current_wantarray_ctx", {});
                     /* D87: only ctx==1 is list; void(2) and scalar(0) are not */
                     Value *isList = builder_.CreateICmpEQ(ctx, ConstantInt::get(i32Ty, 1));
-                    Value *listResult = callRT("perl_array_to_list_return", {av});
+                    /* the count first: in scalar context perl_array_to_list_return frees av */
                     Value *scalarResult = (lk == NK::SortFunc) ? perlUndef()
                                          : callRT("perl_array_len", {av});
+                    Value *listResult = callRT("perl_array_to_list_return", {av});
                     result = builder_.CreateSelect(isList, listResult, scalarResult);
                 } else {
                     result = callRT("perl_array_to_list_return", {av});
@@ -11953,16 +11999,18 @@ Value *CodeGen::emitBlockLast(const Node &n) {
                                 work->left->kind == NK::ReverseFunc)) {
                 Value *av = emitArrayPtr(*work->left);
                 if (!av) av = callRT("perl_array_new", {});
+                av = ownListArray(av);   /* a list result owns its array */
                 /* grep/map return COUNT in scalar context (not last element);
                    sort returns undef in scalar context (D29). */
                 if (work->left->kind == NK::GrepFunc || work->left->kind == NK::MapFunc ||
-                    work->left->kind == NK::SortFunc) {
+                    work->left->kind == NK::SortFunc || returnsArrayCount(*work->left)) {
                     auto *i32Ty = Type::getInt32Ty(ctx_);
                     Value *ctx = callRT("perl_current_wantarray_ctx", {});
                     Value *isList = builder_.CreateICmpEQ(ctx, ConstantInt::get(i32Ty, 1));
-                    Value *listResult = callRT("perl_array_to_list_return", {av});
+                    /* the count first: in scalar context perl_array_to_list_return frees av */
                     Value *scalarResult = (work->left->kind == NK::SortFunc) ? perlUndef()
                                          : callRT("perl_array_len", {av});
+                    Value *listResult = callRT("perl_array_to_list_return", {av});
                     result = builder_.CreateSelect(isList, listResult, scalarResult);
                 } else {
                     result = callRT("perl_array_to_list_return", {av});
@@ -12079,7 +12127,7 @@ Value *CodeGen::emitPrintf(const Node &n) {
         Value *sub = isExplicitListKind(*a) ? emitArrayPtr(*a) : nullptr;
         if (sub) {
             callCtx_ = 0;
-            callRT("perl_array_extend", {av, sub});
+            extendFromList(av, sub);
         } else {
             Value *v = emitExpr(*a);
             callCtx_ = 0;
@@ -12112,7 +12160,59 @@ Value *CodeGen::emitPrintf(const Node &n) {
     return cnt ? cnt : perlUndef();
 }
 
+/* A top-level call result among the arguments: the argument array then
+   holds that temporary's only reference, which must live until the
+   statement ends (perl frees temporaries at the next statement). */
+static bool isTempProducer(const Node &a) {
+    return a.kind == NK::Call || a.kind == NK::MethodCall ||
+           a.kind == NK::CallCodeRef || a.kind == NK::BlessFunc;
+}
+
+bool CodeGen::callArgsHaveTemps(const Node &call) const {
+    for (auto &a : call.args) {
+        if (!a) continue;
+        if (isTempProducer(*a)) return true;
+        if (a->kind == NK::ArrayLit)
+            for (auto &e : a->args)
+                if (e && isTempProducer(*e)) return true;
+    }
+    return false;
+}
+
+void CodeGen::releaseCallArgs(Value *argsArr, Value *result,
+                              const Node &call, bool freeExcept) {
+    if (callArgsHaveTemps(call)) {
+        callRT("perl_mortal_defer_args", {argsArr, result});
+        mortalDefers_++;
+    } else if (freeExcept) {
+        callRT("perl_array_free_except", {argsArr, result});
+    } else {
+        callRT("perl_array_free", {argsArr});
+    }
+}
+
 void CodeGen::emitStmt(const Node &n) {
+    bool labelish = (n.kind == NK::LabelStmt) ||
+        (!n.sval.empty() && (n.kind == NK::While || n.kind == NK::For ||
+                             n.kind == NK::Foreach || n.kind == NK::DoWhile));
+    /* A label can be entered by goto, where a start mark would not
+       dominate the end: no mark there (inner statements keep theirs). */
+    CallInst *mark = nullptr;
+    if (!labelish && builder_.GetInsertBlock() &&
+        !builder_.GetInsertBlock()->getTerminator())
+        mark = llvm::cast<CallInst>(callRT("perl_mortal_mark", {}));
+    int before = mortalDefers_;
+    emitStmtInner(n);
+    if (!mark) return;
+    if (mortalDefers_ != before && builder_.GetInsertBlock() &&
+        !builder_.GetInsertBlock()->getTerminator()) {
+        callRT("perl_mortal_free_to", {mark});
+    } else if (mark->use_empty()) {
+        mark->eraseFromParent();
+    }
+}
+
+void CodeGen::emitStmtInner(const Node &n) {
     bool labelish = (n.kind == NK::LabelStmt) ||
         (!n.sval.empty() && (n.kind == NK::While || n.kind == NK::For ||
                              n.kind == NK::Foreach || n.kind == NK::DoWhile));
@@ -12224,9 +12324,12 @@ void CodeGen::emitStmt(const Node &n) {
                 Value *listArr = emitArrayPtr(*n.right);
                 if (!listArr) {
                     listArr = callRT("perl_array_new", {});
-                    callRT("perl_array_push", {listArr, emitExpr(*n.right)});
+                    pushExprValue(listArr, *n.right);
                 }
                 callRT("perl_hash_from_list", {hv, listArr});
+                /* the hash holds copies; a borrowed @arr stays */
+                if (isFreshArrayValue(listArr))
+                    callRT("perl_array_free", {listArr});
             }
         } else if (isArr) {
             std::string nm = n.name.substr(1);
@@ -12264,7 +12367,7 @@ void CodeGen::emitStmt(const Node &n) {
                            clone and every other alias end up sharing one
                            PerlArray instead of silently forking. */
                         callRT("perl_array_promote_refs", {rhsArr});
-                        callRT("perl_array_extend", {av, rhsArr});
+                        extendFromList(av, rhsArr);
                     } else {
                         av = rhsArr;
                     }
@@ -12927,7 +13030,7 @@ void CodeGen::emitStmt(const Node &n) {
                     Value *sub = isExplicitArray ? emitArrayPtr(*n.args[i]) : nullptr;
                     if (sub) {
                         callCtx_ = 0;
-                        callRT("perl_array_extend", {av, sub});
+                        extendFromList(av, sub);
                     } else {
                         Value *v = emitExpr(*n.args[i]);
                         callCtx_ = 0;
@@ -12984,7 +13087,7 @@ void CodeGen::emitStmt(const Node &n) {
                     Value *sub = isExplicitArray ? emitArrayPtr(*n.args[i]) : nullptr;
                     if (sub) {
                         callCtx_ = 0;
-                        callRT("perl_array_extend", {av, sub});
+                        extendFromList(av, sub);
                     } else {
                         Value *v = emitExpr(*n.args[i]);
                         callCtx_ = 0;
@@ -13993,16 +14096,18 @@ void CodeGen::emitStmt(const Node &n) {
             /* return list-producing expr — wrap for list/scalar context at runtime */
             Value *av = emitArrayPtr(*n.left);
             if (!av) av = callRT("perl_array_new", {});
+            av = ownListArray(av);   /* a list result owns its array */
             /* grep/map return COUNT in scalar context (not last element);
                sort returns undef in scalar context (D29). */
             if (n.left->kind == NK::GrepFunc || n.left->kind == NK::MapFunc ||
-                n.left->kind == NK::SortFunc) {
+                n.left->kind == NK::SortFunc || returnsArrayCount(*n.left)) {
                 auto *i32Ty = Type::getInt32Ty(ctx_);
                 Value *ctx = callRT("perl_current_wantarray_ctx", {});
                 Value *isList = builder_.CreateICmpEQ(ctx, ConstantInt::get(i32Ty, 1));
-                Value *listResult = callRT("perl_array_to_list_return", {av});
+                /* the count first: in scalar context perl_array_to_list_return frees av */
                 Value *scalarResult = (n.left->kind == NK::SortFunc) ? perlUndef()
                                      : callRT("perl_array_len", {av});
+                Value *listResult = callRT("perl_array_to_list_return", {av});
                 v = builder_.CreateSelect(isList, listResult, scalarResult);
             } else {
                 v = callRT("perl_array_to_list_return", {av});
@@ -14344,8 +14449,8 @@ void CodeGen::emitStmt(const Node &n) {
         }
         for (auto &arg : n.args) {
             Value *src = emitArrayPtr(*arg);
-            if (src) callRT("perl_array_extend", {av, src});
-            else     callRT("perl_array_push",   {av, emitExpr(*arg)});
+            if (src) extendFromList(av, src);
+            else     pushExprValue(av, *arg);
         }
         break;
     }
@@ -14377,8 +14482,8 @@ void CodeGen::emitStmt(const Node &n) {
         Value *tmp = callRT("perl_array_new", {});
         for (auto &arg : n.args) {
             Value *src = emitArrayPtr(*arg);
-            if (src) callRT("perl_array_extend", {tmp, src});
-            else     callRT("perl_array_push",   {tmp, emitExpr(*arg)});
+            if (src) extendFromList(tmp, src);
+            else     pushExprValue(tmp, *arg);
         }
         /* unshift tmp elements into av in reverse order */
         Value *tmpLen = callRT("perl_to_int", {callRT("perl_array_len", {tmp})});
@@ -14469,6 +14574,44 @@ const Node *CodeGen::tieRmwTarget(const Node &n) const {
         t = n.left.get();
     if (!t || t->kind != NK::ScalarVar) return nullptr;
     return t;
+}
+
+bool CodeGen::isFreshArrayValue(Value *v) const {
+    auto *ci = llvm::dyn_cast_or_null<CallInst>(v);
+    if (!ci || !ci->getCalledFunction()) return false;
+    llvm::StringRef nm = ci->getCalledFunction()->getName();
+    static const std::unordered_set<std::string> fresh = {
+        "perl_array_new", "perl_unwrap_list_return", "perl_unwrap_list_return_own",
+        "perl_reverse_array", "perl_range", "perl_array_slice",
+        "perl_hash_keys", "perl_hash_values", "perl_splice",
+    };
+    if (!fresh.count(nm.str()) && !nm.starts_with("perl_sort_")) return false;
+    /* a perl_array_new that backs a declared array is a variable */
+    for (auto &sc : arrayScopes_)
+        for (auto &kv : sc)
+            if (kv.second == v) return false;
+    return true;
+}
+
+Value *CodeGen::ownListArray(Value *av) {
+    if (isFreshArrayValue(av)) return av;
+    Value *own = callRT("perl_array_new", {});
+    callRT("perl_array_extend", {own, av});
+    return own;
+}
+
+/* Push an expression's value (perl_array_push clones it) and free the
+   value when it was an owned temp: pushing a call result left the
+   original leaked, so `(k => N->new)` never reached DESTROY. */
+void CodeGen::pushExprValue(Value *arr, const Node &e) {
+    Value *v = emitExpr(e);
+    callRT("perl_array_push", {arr, v});
+    freeIfOwned(v);
+}
+
+void CodeGen::extendFromList(Value *dst, Value *src) {
+    if (isFreshArrayValue(src)) callRT("perl_array_extend_take", {dst, src});
+    else                        callRT("perl_array_extend", {dst, src});
 }
 
 /* The live PerlValue cell of a scalar variable, without the FETCH hook. */
@@ -14953,7 +15096,7 @@ Value *CodeGen::emitExpr(const Node &n) {
             if (n.left) {
                 /* local @arr = LIST — extend newAV with rhs */
                 Value *src = emitArrayPtr(*n.left);
-                if (src) callRT("perl_array_extend", {newAV, src});
+                if (src) extendFromList(newAV, src);
                 else {
                     Value *v = emitExpr(*n.left);
                     callRT("perl_array_push", {newAV, v});
@@ -14965,8 +15108,8 @@ Value *CodeGen::emitExpr(const Node &n) {
             if (Value *slot = undeclaredPackageSlot(n.name, false)) {
                 Value *src = n.left ? emitArrayPtr(*n.left) : nullptr;
                 Value *newAV = callRT("perl_array_new", {});
-                if (src) callRT("perl_array_extend", {newAV, src});
-                else if (n.left) callRT("perl_array_push", {newAV, emitExpr(*n.left)});
+                if (src) extendFromList(newAV, src);
+                else if (n.left) pushExprValue(newAV, *n.left);
                 callRT("perl_local_save_array", {slot});
                 builder_.CreateStore(newAV, slot);
             }
@@ -14983,8 +15126,9 @@ Value *CodeGen::emitExpr(const Node &n) {
             if (n.left) {
                 Value *listArr = callRT("perl_array_new", {});
                 for (auto &e : n.left->args)
-                    callRT("perl_array_push", {listArr, emitExpr(*e)});
+                    pushExprValue(listArr, *e);
                 callRT("perl_hash_from_list", {newHV, listArr});
+                callRT("perl_array_free", {listArr});
             }
             builder_.CreateStore(newHV, git->second);
         } else if (!lookupHashScoped(n.name)) {
@@ -14994,8 +15138,9 @@ Value *CodeGen::emitExpr(const Node &n) {
                 if (n.left) {
                     Value *listArr = callRT("perl_array_new", {});
                     for (auto &e : n.left->args)
-                        callRT("perl_array_push", {listArr, emitExpr(*e)});
+                        pushExprValue(listArr, *e);
                     callRT("perl_hash_from_list", {newHV, listArr});
+                    callRT("perl_array_free", {listArr});
                 }
                 callRT("perl_local_save_hash", {slot});
                 builder_.CreateStore(newHV, slot);
@@ -15177,7 +15322,7 @@ Value *CodeGen::emitExpr(const Node &n) {
         }
         callRT("perl_array_push_nc", {av, var});
         for (auto &a : n.args)
-            if (a) callRT("perl_array_push", {av, emitExpr(*a)});
+            if (a) pushExprValue(av, *a);
         Value *kind = ConstantInt::get(Type::getInt32Ty(ctx_), (unsigned)n.ival);
         return callRT("perl_tie", {av, kind});
     }
@@ -15233,8 +15378,8 @@ Value *CodeGen::emitExpr(const Node &n) {
            used by sort/die/warn's own LIST-argument handling. */
         Value *av = callRT("perl_array_new", {});
         for (auto &a : n.args) {
-            if (Value *sub = emitArrayPtr(*a)) callRT("perl_array_extend", {av, sub});
-            else callRT("perl_array_push", {av, emitExpr(*a)});
+            if (Value *sub = emitArrayPtr(*a)) extendFromList(av, sub);
+            else pushExprValue(av, *a);
         }
         return callRT("perl_unlink_files", {av});
     }
@@ -15737,7 +15882,7 @@ Value *CodeGen::emitExpr(const Node &n) {
                       Value *tmp = callRT("perl_array_new", {});
                       if (n.right->kind == NK::ArrayLit) {
                           for (auto &e : n.right->args)
-                              callRT("perl_array_push", {tmp, emitExpr(*e)});
+                              pushExprValue(tmp, *e);
                       } else {
                           callCtx_ = 1;
                           Value *rhsVal = emitExpr(*n.right);
@@ -15761,16 +15906,18 @@ Value *CodeGen::emitExpr(const Node &n) {
             Value *listArr = callRT("perl_array_new", {});
             if (n.right->kind == NK::ArrayLit) {
                 for (auto &elem : n.right->args)
-                    callRT("perl_array_push", {listArr, emitExpr(*elem)});
+                    pushExprValue(listArr, *elem);
             } else {
                 Value *src = emitArrayPtr(*n.right);
-                if (src) callRT("perl_array_extend", {listArr, src});
-                else     callRT("perl_array_push", {listArr, emitExpr(*n.right)});
+                if (src) extendFromList(listArr, src);
+                else     pushExprValue(listArr, *n.right);
             }
             callRT("perl_hash_from_list", {hv, listArr});
             /* D150: scalar value is the RHS element count (pairs * 2,
                duplicates included), as in perl. */
-            return callRT("perl_array_len", {listArr});
+            Value *cnt = callRT("perl_array_len", {listArr});
+            callRT("perl_array_free", {listArr});   /* the hash holds copies */
+            return cnt;
         }
         /* D253: %$ref = LIST. Pod::Man does `%$self = (%$self, @opts)`.
            Snapshot the RHS before clearing, and flatten hashes and
@@ -15784,21 +15931,23 @@ Value *CodeGen::emitExpr(const Node &n) {
             if (n.right && n.right->kind == NK::ArrayLit) {
                 for (auto &elem : n.right->args) {
                     if (Value *sub = emitArrayPtr(*elem))
-                        callRT("perl_array_extend", {listArr, sub});
+                        extendFromList(listArr, sub);
                     else
-                        callRT("perl_array_push", {listArr, emitExpr(*elem)});
+                        pushExprValue(listArr, *elem);
                 }
             } else if (n.right) {
                 if (Value *src = emitArrayPtr(*n.right))
-                    callRT("perl_array_extend", {listArr, src});
+                    extendFromList(listArr, src);
                 else
-                    callRT("perl_array_push", {listArr, emitExpr(*n.right)});
+                    pushExprValue(listArr, *n.right);
             }
             if (hv) {
                 callRT("perl_hash_clear", {hv});
                 callRT("perl_hash_from_list", {hv, listArr});
             }
-            return callRT("perl_array_len", {listArr});
+            Value *cnt = callRT("perl_array_len", {listArr});
+            callRT("perl_array_free", {listArr});
+            return cnt;
         }
         /* D258: @$ref = LIST and $ref->@* = LIST. Pod::Simple replaces an
            L-node's children with `@$ell = (@$ell[0,1], splice @$link_text)`.
@@ -16148,7 +16297,7 @@ Value *CodeGen::emitExpr(const Node &n) {
             if (!av) return perlUndef();
             Value *idxArr = callRT("perl_array_new", {});
             for (auto &idxNode : n.left->args)
-                callRT("perl_array_push", {idxArr, emitExpr(*idxNode)});
+                pushExprValue(idxArr, *idxNode);
             callCtx_ = 1;
             Value *rhsArr = emitArrayPtr(*n.right);
             callCtx_ = 0;
@@ -16156,9 +16305,9 @@ Value *CodeGen::emitExpr(const Node &n) {
                 rhsArr = callRT("perl_array_new", {});
                 if (n.right->kind == NK::ArrayLit)
                     for (auto &e : n.right->args)
-                        callRT("perl_array_push", {rhsArr, emitExpr(*e)});
+                        pushExprValue(rhsArr, *e);
                 else
-                    callRT("perl_array_push", {rhsArr, emitExpr(*n.right)});
+                    pushExprValue(rhsArr, *n.right);
             }
             callRT("perl_array_assign_slice", {av, idxArr, rhsArr});
             return perlUndef();
@@ -16171,11 +16320,11 @@ Value *CodeGen::emitExpr(const Node &n) {
             for (auto &keyNode : n.left->args) {
                 if (keyNode->kind == NK::ArrayLit)
                     for (auto &k : keyNode->args)
-                        callRT("perl_array_push", {keyArr, emitExpr(*k)});
+                        pushExprValue(keyArr, *k);
                 else if (Value *kav = emitArrayPtr(*keyNode))
-                    callRT("perl_array_extend", {keyArr, kav});
+                    extendFromList(keyArr, kav);
                 else
-                    callRT("perl_array_push", {keyArr, emitExpr(*keyNode)});
+                    pushExprValue(keyArr, *keyNode);
             }
             callCtx_ = 1;
             Value *rhsArr = emitArrayPtr(*n.right);
@@ -16184,9 +16333,9 @@ Value *CodeGen::emitExpr(const Node &n) {
                 rhsArr = callRT("perl_array_new", {});
                 if (n.right->kind == NK::ArrayLit)
                     for (auto &e : n.right->args)
-                        callRT("perl_array_push", {rhsArr, emitExpr(*e)});
+                        pushExprValue(rhsArr, *e);
                 else
-                    callRT("perl_array_push", {rhsArr, emitExpr(*n.right)});
+                    pushExprValue(rhsArr, *n.right);
             }
             callRT("perl_hash_assign_slice", {hv, keyArr, rhsArr});
             return perlUndef();
@@ -16990,8 +17139,8 @@ Value *CodeGen::emitExpr(const Node &n) {
         Value *tmp = callRT("perl_array_new", {});
         for (auto &arg : n.args) {
             Value *src = emitArrayPtr(*arg);
-            if (src) callRT("perl_array_extend", {tmp, src});
-            else     callRT("perl_array_push",   {tmp, emitExpr(*arg)});
+            if (src) extendFromList(tmp, src);
+            else     pushExprValue(tmp, *arg);
         }
         Value *tmpLen = callRT("perl_to_int", {callRT("perl_array_len", {tmp})});
         auto *fn    = builder_.GetInsertBlock()->getParent();
@@ -17079,7 +17228,7 @@ Value *CodeGen::emitExpr(const Node &n) {
             if (isExplicitArray) {
                 Value *sub = emitArrayPtr(*a);
                 callCtx_ = 0;
-                callRT("perl_array_extend", {av, sub});
+                extendFromList(av, sub);
             } else {
                 Value *v = emitExpr(*a);
                 callCtx_ = 0;
@@ -17103,7 +17252,7 @@ Value *CodeGen::emitExpr(const Node &n) {
             Value *src = emitArrayPtr(*a);
             if (src) {
                 callCtx_ = 0;
-                callRT("perl_array_extend", {av, src});
+                extendFromList(av, src);
             } else {
                 Value *v = emitExpr(*a);
                 callCtx_ = 0;
@@ -17134,8 +17283,8 @@ Value *CodeGen::emitExpr(const Node &n) {
             av = callRT("perl_array_new", {});
             for (auto &a : n.args) {
                 Value *src = emitArrayPtr(*a);
-                if (src) callRT("perl_array_extend", {av, src});
-                else     callRT("perl_array_push",   {av, emitExpr(*a)});
+                if (src) extendFromList(av, src);
+                else     pushExprValue(av, *a);
             }
         }
         return callRT("perl_join", {sep, av});
@@ -17423,8 +17572,8 @@ Value *CodeGen::emitExpr(const Node &n) {
             Value *av = callRT("perl_array_new", {});
             for (auto &a : n.args) {
                 Value *sub = emitArrayPtr(*a);
-                if (sub) callRT("perl_array_extend", {av, sub});
-                else     callRT("perl_array_push",   {av, emitExpr(*a)});
+                if (sub) extendFromList(av, sub);
+                else     pushExprValue(av, *a);
             }
             Value *cat = callRT("perl_join", {perlStr(""), av});
             return callRT("perl_reverse_str", {cat});
@@ -17520,8 +17669,8 @@ Value *CodeGen::emitExpr(const Node &n) {
             av = callRT("perl_array_new", {});
             for (auto &a : n.args) {
                 Value *sub = emitArrayPtr(*a);
-                if (sub) callRT("perl_array_extend", {av, sub});
-                else     callRT("perl_array_push",   {av, emitExpr(*a)});
+                if (sub) extendFromList(av, sub);
+                else     pushExprValue(av, *a);
             }
         }
         /* opt_strat 19: provably-all-int fold — single Range with
@@ -17570,8 +17719,8 @@ Value *CodeGen::emitExpr(const Node &n) {
             inputArr = callRT("perl_array_new", {});
             for (auto &a : n.args) {
                 Value *sub = emitArrayPtr(*a);
-                if (sub) callRT("perl_array_extend", {inputArr, sub});
-                else     callRT("perl_array_push",   {inputArr, emitExpr(*a)});
+                if (sub) extendFromList(inputArr, sub);
+                else     pushExprValue(inputArr, *a);
             }
         }
 
@@ -17660,8 +17809,8 @@ Value *CodeGen::emitExpr(const Node &n) {
             inputArr = callRT("perl_array_new", {});
             for (auto &a : n.args) {
                 Value *sub = emitArrayPtr(*a);
-                if (sub) callRT("perl_array_extend", {inputArr, sub});
-                else     callRT("perl_array_push",   {inputArr, emitExpr(*a)});
+                if (sub) extendFromList(inputArr, sub);
+                else     pushExprValue(inputArr, *a);
             }
         }
 
@@ -17865,7 +18014,7 @@ Value *CodeGen::emitExpr(const Node &n) {
             /* List-producing nodes (qw(), reverse, range, etc.) must be
                extended into av, not pushed as a single mistyped element. */
             if (Value *sub = emitArrayPtr(*elem)) {
-                callRT("perl_array_extend", {av, sub});
+                extendFromList(av, sub);
             } else {
                 /* D105: no promotion needed here — a ScalarVar `elem` (e.g.
                    `[$inner, [3,4]]`) already comes back promoted from
@@ -17895,7 +18044,7 @@ Value *CodeGen::emitExpr(const Node &n) {
                scalar context, i.e. its key count, as a single element).
                Mirrors NK::AnonArray's identical dispatch just above. */
             if (Value *sub = emitArrayPtr(*elem)) {
-                callRT("perl_array_extend", {listArr, sub});
+                extendFromList(listArr, sub);
             } else {
                 Value *pv = emitExpr(*elem);
                 callRT("perl_array_push", {listArr, pv});
@@ -18428,7 +18577,7 @@ Value *CodeGen::emitExpr(const Node &n) {
         Value *av = callRT("perl_array_new", {});
         auto pushSys = [&](const Node &e) {
             if (Value *sub = emitArrayPtr(e))
-                callRT("perl_array_extend", {av, sub});
+                extendFromList(av, sub);
             else {
                 Value *v = emitExpr(e);
                 callRT("perl_array_push_list_or_scalar", {av, v});
@@ -18495,7 +18644,7 @@ Value *CodeGen::emitExpr(const Node &n) {
             if (Value *idxAv = emitArrayPtr(idxNode)) {
                 Value *slice = av ? callRT("perl_array_slice", {av, idxAv})
                                    : callRT("perl_array_new", {});
-                callRT("perl_array_extend", {res, slice});
+                extendFromList(res, slice);
             } else {
                 Value *elem = av ? callRT("perl_array_get_ref", {av, emitIdx(idxNode)}) : perlUndef();
                 callRT("perl_array_push", {res, elem});
@@ -18527,7 +18676,7 @@ Value *CodeGen::emitExpr(const Node &n) {
             } else if (Value *kav = emitArrayPtr(keyNode)) {
                 Value *slice = hv ? callRT("perl_hash_slice", {hv, kav})
                                   : callRT("perl_array_new", {});
-                callRT("perl_array_extend", {res, slice});
+                extendFromList(res, slice);
             } else {
                 Value *elem = hv ? emitHashGetRef(hv, keyNode) : perlUndef();
                 callRT("perl_array_push", {res, elem});
@@ -18545,7 +18694,13 @@ Value *CodeGen::emitExpr(const Node &n) {
         Value *len = callRT("perl_array_len_i64", {av});
         auto *i64Ty = Type::getInt64Ty(ctx_);
         Value *last = builder_.CreateSub(len, ConstantInt::get(i64Ty, 1), "splice.last");
-        return callRT("perl_array_get", {av, last});
+        Value *r = callRT("perl_array_get", {av, last});   /* a clone */
+        /* the removed elements; free unless this is a borrowed array */
+        if (llvm::isa<CallInst>(av) &&
+            llvm::cast<CallInst>(av)->getCalledFunction() &&
+            llvm::cast<CallInst>(av)->getCalledFunction()->getName() == "perl_splice")
+            callRT("perl_array_free", {av});
+        return r;
     }
 
     case NK::DollarAt:
@@ -18590,7 +18745,7 @@ Value *CodeGen::emitExpr(const Node &n) {
     case NK::ChmodFunc: {
         Value *mode = n.left ? emitExpr(*n.left) : perlUndef();
         Value *av   = callRT("perl_array_new", {});
-        for (auto &a : n.args) callRT("perl_array_push", {av, emitExpr(*a)});
+        for (auto &a : n.args) pushExprValue(av, *a);
         return callRT("perl_chmod_op", {mode, av});
     }
 
@@ -19141,8 +19296,12 @@ Value *CodeGen::emitExpr(const Node &n) {
         Value *av  = callRT("perl_array_new", {});
         for (auto &arg : n.args) {
             Value *src = emitArrayPtr(*arg);
-            if (src) callRT("perl_array_extend", {av, src});
-            else     callRT("perl_array_push",   {av, emitExpr(*arg)});
+            if (src) extendFromList(av, src);
+            else {
+                Value *v = emitExpr(*arg);
+                callRT("perl_array_push", {av, v});   /* pushes a clone */
+                freeIfOwned(v);
+            }
         }
         /* Set wantarray context (D87: -1 inherit, 0 scalar, 1 list, 2 void) */
         auto *i32Ty = Type::getInt32Ty(ctx_);
@@ -19161,6 +19320,7 @@ Value *CodeGen::emitExpr(const Node &n) {
         callRT("perl_push_wantarray", {ctxVal});
         Value *result = callRT("perl_call_code_ref", {ref, av});
         callRT("perl_pop_wantarray", {});
+        releaseCallArgs(av, result, n, true);
         return result;
     }
 
@@ -19203,6 +19363,18 @@ Value *CodeGen::emitExpr(const Node &n) {
     case NK::MethodCall: {
         Value *obj = emitExpr(*n.left);
         Value *argsArr = callRT("perl_array_new", {});
+        /* The argument array is this call's own: free it after the call
+           (its elements are clones). read/sysread push the caller's
+           buffer cell itself, so that array is left alone. */
+        bool argsAliased = (n.sval == "read" || n.sval == "sysread");
+        bool objOwned = isOwnedTemp(obj);
+        auto freeArgs = [&](Value *result) {
+            if (!argsAliased)
+                releaseCallArgs(argsArr, result, n, true);
+            /* a chained call's intermediate invocant ($a->self->id) */
+            if (objOwned)
+                callRT("perl_free_unless_returned", {obj, result});
+        };
         for (auto &arg : n.args) {
             /* read/sysread mutate the buffer scalar in place. A list
                in that slot is not a buffer, so it still flattens. */
@@ -19252,8 +19424,8 @@ Value *CodeGen::emitExpr(const Node &n) {
                 Value *av = callRT("perl_array_new", {});
                 for (auto &arg : n.args) {
                     Value *sub = emitArrayPtr(*arg);
-                    if (sub) { callRT("perl_array_extend", {av, sub}); continue; }
-                    callRT("perl_array_push", {av, emitExpr(*arg)});
+                    if (sub) { extendFromList(av, sub); continue; }
+                    pushExprValue(av, *arg);
                 }
                 return av;
             };
@@ -19321,13 +19493,16 @@ Value *CodeGen::emitExpr(const Node &n) {
             Value *r = callRT("perl_dispatch_method_sv", {obj, methodStr, argsArr});
             callRT("perl_pop_call_frame", {});
             freeIfOwned(methodStr);
+            freeArgs(r);
             return r;
         }
         if (n.sval.size() > 7 && n.sval.substr(0, 7) == "SUPER::") {
             std::string realMethod = n.sval.substr(7);
             Value *callerPkg  = builder_.CreateGlobalStringPtr(n.name);
             Value *methodStr  = builder_.CreateGlobalStringPtr(realMethod);
-            return callRT("perl_dispatch_method_super", {obj, callerPkg, methodStr, argsArr});
+            Value *r = callRT("perl_dispatch_method_super", {obj, callerPkg, methodStr, argsArr});
+            freeArgs(r);
+            return r;
         }
         /* threads class methods — intercept before generic dispatch */
         if (n.left && n.left->kind == NK::StringLit && n.left->sval == "threads") {
@@ -19335,7 +19510,7 @@ Value *CodeGen::emitExpr(const Node &n) {
                 Value *code = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
                 Value *thArgs = callRT("perl_array_new", {});
                 for (size_t i = 1; i < n.args.size(); i++)
-                    callRT("perl_array_push", {thArgs, emitExpr(*n.args[i])});
+                    pushExprValue(thArgs, *n.args[i]);
                 return callRT("perl_threads_create", {code, thArgs});
             }
             if (n.sval == "self")  return callRT("perl_threads_self",  {});
@@ -19367,6 +19542,7 @@ Value *CodeGen::emitExpr(const Node &n) {
                      ConstantInt::get(Type::getInt32Ty(ctx_), n.line)});
                 Value *r = callRT("perl_dispatch_method", {obj, methodStr2, argsArr});
                 callRT("perl_pop_call_frame", {});
+                freeArgs(r);
                 return r;
             }
         }
@@ -19417,6 +19593,7 @@ Value *CodeGen::emitExpr(const Node &n) {
             Value *r = callRT("perl_dispatch_method", {obj, methodStr, argsArr});
             callRT("perl_pop_wantarray", {});
             callRT("perl_pop_call_frame", {});
+            freeArgs(r);
             return r;
         }
     }
@@ -20869,7 +21046,7 @@ Value *CodeGen::emitCall(const Node &n) {
     /* POSIX */
     auto buildArgArray = [&]() -> Value * {
         Value *av = callRT("perl_array_new", {});
-        for (auto &arg : n.args) callRT("perl_array_push", {av, emitExpr(*arg)});
+        for (auto &arg : n.args) pushExprValue(av, *arg);
         return av;
     };
     /* ── Test::More (native) — bare and Test::More::-qualified forms both
@@ -20930,8 +21107,8 @@ Value *CodeGen::emitCall(const Node &n) {
             Value *av = callRT("perl_array_new", {});
             for (auto &a : n.args) {
                 Value *sub = emitArrayPtr(*a);
-                if (sub) callRT("perl_array_extend", {av, sub});
-                else     callRT("perl_array_push",   {av, emitExpr(*a)});
+                if (sub) extendFromList(av, sub);
+                else     pushExprValue(av, *a);
             }
             callRT((n.name.find("note") != std::string::npos) ? "perl_tm_note" : "perl_tm_diag", {av});
             return perlInt(1);
@@ -21084,8 +21261,8 @@ Value *CodeGen::emitCall(const Node &n) {
             av = callRT("perl_array_new", {});
             for (auto &a : n.args) {
                 Value *sub = emitArrayPtr(*a);
-                if (sub) callRT("perl_array_extend", {av, sub});
-                else     callRT("perl_array_push",   {av, emitExpr(*a)});
+                if (sub) extendFromList(av, sub);
+                else     pushExprValue(av, *a);
             }
         }
         if (n.name == "List::Util::sum") return callRT("perl_sum_list", {av});
@@ -21192,8 +21369,8 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *av = callRT("perl_array_new", {});
         for (auto &a : n.args) {
             Value *sub = emitArrayPtr(*a);
-            if (sub) callRT("perl_array_extend", {av, sub});
-            else     callRT("perl_array_push",   {av, emitExpr(*a)});
+            if (sub) extendFromList(av, sub);
+            else     pushExprValue(av, *a);
         }
         /* $Data::Dumper::Sortkeys: a plain in-scope variable lookup, not
            a true cross-package global read (see perl_dumper's comment) —
@@ -21209,7 +21386,7 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *path = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
         Value *suf = callRT("perl_array_new", {});
         for (size_t k = 1; k < n.args.size(); k++)
-            callRT("perl_array_push", {suf, emitExpr(*n.args[k])});
+            pushExprValue(suf, *n.args[k]);
         return callRT("perl_basename", {path, suf});
     }
     if (n.name == "File::Basename::dirname" || n.name == "dirname") {
@@ -21223,7 +21400,7 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *path = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
         Value *suf = callRT("perl_array_new", {});
         for (size_t k = 1; k < n.args.size(); k++)
-            callRT("perl_array_push", {suf, emitExpr(*n.args[k])});
+            pushExprValue(suf, *n.args[k]);
         Value *arr = callRT("perl_fileparse", {path, suf});
         Value *elem = callRT("perl_array_get_ref", {arr, ConstantInt::get(Type::getInt64Ty(ctx_), 0)});
         Value *cloned = callRT("perl_clone", {elem});
@@ -21349,8 +21526,8 @@ Value *CodeGen::emitCall(const Node &n) {
                 Value *namesArr = callRT("perl_array_new", {});
                 for (size_t i = 1; i < n.args.size(); i++) {
                     Value *sub = emitArrayPtr(*n.args[i]);
-                    if (sub) callRT("perl_array_extend", {namesArr, sub});
-                    else     callRT("perl_array_push",   {namesArr, emitExpr(*n.args[i])});
+                    if (sub) extendFromList(namesArr, sub);
+                    else     pushExprValue(namesArr, *n.args[i]);
                 }
                 callRT(op == "lock_keys" ? "perl_hu_lock_keys" : "perl_hu_lock_keys_plus",
                       {hv, namesArr});
@@ -21385,7 +21562,7 @@ Value *CodeGen::emitCall(const Node &n) {
         int wa = (callCtx_ == 1) ? 1 : 0;
         if (n.name == "Try::Tiny::try") {
             Value *av = callRT("perl_array_new", {});
-            for (auto &a : n.args) callRT("perl_array_push", {av, emitExpr(*a)});
+            for (auto &a : n.args) pushExprValue(av, *a);
             Value *r = callRT("perl_try_tiny", {av, ConstantInt::get(i32Ty, wa)});
             callRT("perl_array_free", {av});
             return r;
@@ -21395,7 +21572,7 @@ Value *CodeGen::emitCall(const Node &n) {
                 Value *blk = emitExpr(*n.args[0]);
                 Value *rest = callRT("perl_array_new", {});
                 for (size_t i = 1; i < n.args.size(); i++)
-                    callRT("perl_array_push", {rest, emitExpr(*n.args[i])});
+                    pushExprValue(rest, *n.args[i]);
                 Value *r = callRT("perl_try_tiny_tag",
                     {blk, builder_.CreateGlobalStringPtr("Try::Tiny::Catch"),
                      rest, ConstantInt::get(i32Ty, wa)});
@@ -21407,7 +21584,7 @@ Value *CodeGen::emitCall(const Node &n) {
             Value *blk = emitExpr(*n.args[0]);
             Value *rest = callRT("perl_array_new", {});
             for (size_t i = 1; i < n.args.size(); i++)
-                callRT("perl_array_push", {rest, emitExpr(*n.args[i])});
+                pushExprValue(rest, *n.args[i]);
             Value *r = callRT("perl_try_tiny_tag",
                 {blk, builder_.CreateGlobalStringPtr("Try::Tiny::Finally"),
                  rest, ConstantInt::get(i32Ty, wa)});
@@ -21442,18 +21619,18 @@ Value *CodeGen::emitCall(const Node &n) {
                     n.args[i]->kind == NK::ArrayVar) {
                     Value *arr = lookupArray(n.args[i]->name);
                     if (arr) callRT("perl_array_push", {av, callRT("perl_ref_array", {arr})});
-                    else callRT("perl_array_push", {av, emitExpr(*n.args[i])});
+                    else pushExprValue(av, *n.args[i]);
                 } else if (bare == "natatime" && i > 0) {
                     Value *sub = emitArrayPtr(*n.args[i]);
-                    if (sub) callRT("perl_array_extend", {av, sub});
-                    else callRT("perl_array_push", {av, emitExpr(*n.args[i])});
+                    if (sub) extendFromList(av, sub);
+                    else pushExprValue(av, *n.args[i]);
                 } else if (bare != "mesh" && bare != "zip" && bare != "pairwise" &&
                            n.args[i]->kind != NK::AnonSub) {
                     Value *sub = emitArrayPtr(*n.args[i]);
-                    if (sub) callRT("perl_array_extend", {av, sub});
-                    else callRT("perl_array_push", {av, emitExpr(*n.args[i])});
+                    if (sub) extendFromList(av, sub);
+                    else pushExprValue(av, *n.args[i]);
                 } else {
-                    callRT("perl_array_push", {av, emitExpr(*n.args[i])});
+                    pushExprValue(av, *n.args[i]);
                 }
             }
             Value *r = callRT("perl_list_moreutils",
@@ -21473,8 +21650,8 @@ Value *CodeGen::emitCall(const Node &n) {
                 Value *av = callRT("perl_array_new", {});
                 for (auto &a : n.args) {
                     Value *sub = emitArrayPtr(*a);
-                    if (sub) callRT("perl_array_extend", {av, sub});
-                    else callRT("perl_array_push", {av, emitExpr(*a)});
+                    if (sub) extendFromList(av, sub);
+                    else pushExprValue(av, *a);
                 }
                 /* push the caller frame so color()/colored()'s
                    "Invalid attribute name" croak reports the call site */
@@ -21549,8 +21726,8 @@ Value *CodeGen::emitCall(const Node &n) {
             callRT("perl_push_wantarray", {ConstantInt::get(i32Ty, callCtx_ == 1 ? 1 : 0)});
             for (auto &a : n.args) {
                 Value *sub = emitArrayPtr(*a);
-                if (sub && bare == "encodings") callRT("perl_array_extend", {av, sub});
-                else callRT("perl_array_push", {av, emitExpr(*a)});
+                if (sub && bare == "encodings") extendFromList(av, sub);
+                else pushExprValue(av, *a);
             }
             Value *r = callRT("perl_encode_call", {builder_.CreateGlobalStringPtr(bare), av});
             callRT("perl_pop_wantarray", {});
@@ -21563,8 +21740,8 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *av = callRT("perl_array_new", {});
         for (auto &a : n.args) {
             Value *sub = emitArrayPtr(*a);
-            if (sub) callRT("perl_array_extend", {av, sub});
-            else callRT("perl_array_push", {av, emitExpr(*a)});
+            if (sub) extendFromList(av, sub);
+            else pushExprValue(av, *a);
         }
         Value *r = callRT("perl_csv_function", {av});
         callRT("perl_array_free", {av});
@@ -21611,8 +21788,8 @@ Value *CodeGen::emitCall(const Node &n) {
             Value *av = callRT("perl_array_new", {});
             for (size_t k = 2; k < n.args.size(); k++) {
                 Value *sub = emitArrayPtr(*n.args[k]);
-                if (sub) callRT("perl_array_extend", {av, sub});
-                else     callRT("perl_array_push",   {av, emitExpr(*n.args[k])});
+                if (sub) extendFromList(av, sub);
+                else     pushExprValue(av, *n.args[k]);
             }
             auto pkgVar = [&](const char *bare, const char *dflt) -> Value* {
                 std::string qn = std::string("Text::Wrap::") + bare;
@@ -21643,35 +21820,35 @@ Value *CodeGen::emitCall(const Node &n) {
        strings). */
     if (n.name == "File::Temp::tempdir" || n.name == "tempdir") {
         Value *av = callRT("perl_array_new", {});
-        for (auto &a : n.args) callRT("perl_array_push", {av, emitExpr(*a)});
+        for (auto &a : n.args) pushExprValue(av, *a);
         return callRT("perl_file_temp",
                       {av, ConstantInt::get(Type::getInt32Ty(ctx_), 0),
                        ConstantInt::get(Type::getInt32Ty(ctx_), 0)});
     }
     if (n.name == "File::Temp::tempfile" || n.name == "tempfile") {
         Value *av = callRT("perl_array_new", {});
-        for (auto &a : n.args) callRT("perl_array_push", {av, emitExpr(*a)});
+        for (auto &a : n.args) pushExprValue(av, *a);
         return callRT("perl_file_temp",
                       {av, ConstantInt::get(Type::getInt32Ty(ctx_), 1),
                        ConstantInt::get(Type::getInt32Ty(ctx_), 1)});
     }
     if (n.name == "File::Temp::mkstemp" || n.name == "mkstemp") {
         Value *av = callRT("perl_array_new", {});
-        for (auto &a : n.args) callRT("perl_array_push", {av, emitExpr(*a)});
+        for (auto &a : n.args) pushExprValue(av, *a);
         return callRT("perl_file_temp_template",
                       {av, ConstantInt::get(Type::getInt32Ty(ctx_), 0),
                        ConstantInt::get(Type::getInt32Ty(ctx_), 1)});
     }
     if (n.name == "File::Temp::mkdtemp" || n.name == "mkdtemp") {
         Value *av = callRT("perl_array_new", {});
-        for (auto &a : n.args) callRT("perl_array_push", {av, emitExpr(*a)});
+        for (auto &a : n.args) pushExprValue(av, *a);
         return callRT("perl_file_temp_template",
                       {av, ConstantInt::get(Type::getInt32Ty(ctx_), 1),
                        ConstantInt::get(Type::getInt32Ty(ctx_), 0)});
     }
     if (n.name == "File::Temp::mktemp" || n.name == "mktemp") {
         Value *av = callRT("perl_array_new", {});
-        for (auto &a : n.args) callRT("perl_array_push", {av, emitExpr(*a)});
+        for (auto &a : n.args) pushExprValue(av, *a);
         return callRT("perl_file_temp_template",
                       {av, ConstantInt::get(Type::getInt32Ty(ctx_), 2),
                        ConstantInt::get(Type::getInt32Ty(ctx_), 0)});
@@ -21692,8 +21869,8 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *dirs = callRT("perl_array_new", {});
         for (size_t k = 1; k < n.args.size(); k++) {
             Value *sub = emitArrayPtr(*n.args[k]);
-            if (sub) callRT("perl_array_extend", {dirs, sub});
-            else     callRT("perl_array_push",   {dirs, emitExpr(*n.args[k])});
+            if (sub) extendFromList(dirs, sub);
+            else     pushExprValue(dirs, *n.args[k]);
         }
         return callRT("perl_file_find",
                       {w, dirs, ConstantInt::get(Type::getInt32Ty(ctx_), dfs)});
@@ -21861,8 +22038,8 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *av = callRT("perl_array_new", {});
         for (auto &a : n.args) {
             Value *sub = emitArrayPtr(*a);
-            if (sub) callRT("perl_array_extend", {av, sub});
-            else     callRT("perl_array_push",   {av, emitExpr(*a)});
+            if (sub) extendFromList(av, sub);
+            else     pushExprValue(av, *a);
         }
         return callRT("perl_fspec_catdir", {av});
     }
@@ -21873,8 +22050,8 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *av = callRT("perl_array_new", {});
         for (auto &a : n.args) {
             Value *sub = emitArrayPtr(*a);
-            if (sub) callRT("perl_array_extend", {av, sub});
-            else     callRT("perl_array_push",   {av, emitExpr(*a)});
+            if (sub) extendFromList(av, sub);
+            else     pushExprValue(av, *a);
         }
         return callRT("perl_fspec_catfile", {av});
     }
@@ -21883,8 +22060,8 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *av = callRT("perl_array_new", {});
         for (auto &a : n.args) {
             Value *sub = emitArrayPtr(*a);
-            if (sub) callRT("perl_array_extend", {av, sub});
-            else     callRT("perl_array_push",   {av, emitExpr(*a)});
+            if (sub) extendFromList(av, sub);
+            else     pushExprValue(av, *a);
         }
         return callRT("perl_fspec_catpath", {av});
     }
@@ -21958,8 +22135,8 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *av = callRT("perl_array_new", {});
         for (auto &a : n.args) {
             Value *sub = emitArrayPtr(*a);
-            if (sub) callRT("perl_array_extend", {av, sub});
-            else     callRT("perl_array_push",   {av, emitExpr(*a)});
+            if (sub) extendFromList(av, sub);
+            else     pushExprValue(av, *a);
         }
         /* same context-adaptation as the MethodCall splitpath/splitdir cases */
         auto *i32Ty = Type::getInt32Ty(ctx_);
@@ -21986,8 +22163,8 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *av = callRT("perl_array_new", {});
         for (auto &a : n.args) {
             Value *sub = emitArrayPtr(*a);
-            if (sub) callRT("perl_array_extend", {av, sub});
-            else     callRT("perl_array_push",   {av, emitExpr(*a)});
+            if (sub) extendFromList(av, sub);
+            else     pushExprValue(av, *a);
         }
         /* croak-location support: push a caller frame so the runtime's
            range-check die reports this source line (real Time::Local's
@@ -22005,8 +22182,8 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *av = callRT("perl_array_new", {});
         for (auto &a : n.args) {
             Value *sub = emitArrayPtr(*a);
-            if (sub) callRT("perl_array_extend", {av, sub});
-            else     callRT("perl_array_push",   {av, emitExpr(*a)});
+            if (sub) extendFromList(av, sub);
+            else     pushExprValue(av, *a);
         }
         /* croak-location support: push a caller frame so the runtime's
            range-check die reports this source line (real Time::Local's
@@ -22024,8 +22201,8 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *av = callRT("perl_array_new", {});
         for (auto &a : n.args) {
             Value *sub = emitArrayPtr(*a);
-            if (sub) callRT("perl_array_extend", {av, sub});
-            else     callRT("perl_array_push",   {av, emitExpr(*a)});
+            if (sub) extendFromList(av, sub);
+            else     pushExprValue(av, *a);
         }
         /* croak-location support: push a caller frame so the runtime's
            range-check die reports this source line (real Time::Local's
@@ -22043,8 +22220,8 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *av = callRT("perl_array_new", {});
         for (auto &a : n.args) {
             Value *sub = emitArrayPtr(*a);
-            if (sub) callRT("perl_array_extend", {av, sub});
-            else     callRT("perl_array_push",   {av, emitExpr(*a)});
+            if (sub) extendFromList(av, sub);
+            else     pushExprValue(av, *a);
         }
         /* croak-location support: push a caller frame so the runtime's
            range-check die reports this source line (real Time::Local's
@@ -22062,8 +22239,8 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *av = callRT("perl_array_new", {});
         for (auto &a : n.args) {
             Value *sub = emitArrayPtr(*a);
-            if (sub) callRT("perl_array_extend", {av, sub});
-            else     callRT("perl_array_push",   {av, emitExpr(*a)});
+            if (sub) extendFromList(av, sub);
+            else     pushExprValue(av, *a);
         }
         /* croak-location support: push a caller frame so the runtime's
            range-check die reports this source line (real Time::Local's
@@ -22081,8 +22258,8 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *av = callRT("perl_array_new", {});
         for (auto &a : n.args) {
             Value *sub = emitArrayPtr(*a);
-            if (sub) callRT("perl_array_extend", {av, sub});
-            else     callRT("perl_array_push",   {av, emitExpr(*a)});
+            if (sub) extendFromList(av, sub);
+            else     pushExprValue(av, *a);
         }
         /* croak-location support: push a caller frame so the runtime's
            range-check die reports this source line (real Time::Local's
@@ -22100,8 +22277,8 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *av = callRT("perl_array_new", {});
         for (auto &a : n.args) {
             Value *sub = emitArrayPtr(*a);
-            if (sub) callRT("perl_array_extend", {av, sub});
-            else     callRT("perl_array_push",   {av, emitExpr(*a)});
+            if (sub) extendFromList(av, sub);
+            else     pushExprValue(av, *a);
         }
         /* croak-location support: push a caller frame so the runtime's
            range-check die reports this source line (real Time::Local's
@@ -22119,8 +22296,8 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *av = callRT("perl_array_new", {});
         for (auto &a : n.args) {
             Value *sub = emitArrayPtr(*a);
-            if (sub) callRT("perl_array_extend", {av, sub});
-            else     callRT("perl_array_push",   {av, emitExpr(*a)});
+            if (sub) extendFromList(av, sub);
+            else     pushExprValue(av, *a);
         }
         /* croak-location support: push a caller frame so the runtime's
            range-check die reports this source line (real Time::Local's
@@ -22163,7 +22340,7 @@ Value *CodeGen::emitCall(const Node &n) {
             Value *wtr = n.args.size() > 1 ? emitFhCell(*n.args[1]) : perlUndef();
             Value *cmd = callRT("perl_array_new", {});
             for (size_t k = 2; k < n.args.size(); k++)
-                callRT("perl_array_push", {cmd, emitExpr(*n.args[k])});
+                pushExprValue(cmd, *n.args[k]);
             return callRT("perl_open3",
                 {wtr, rdr, perlUndef(), cmd,
                  ConstantInt::get(Type::getInt32Ty(ctx_), 0)});
@@ -22174,7 +22351,7 @@ Value *CodeGen::emitCall(const Node &n) {
             Value *err = n.args.size() > 2 ? emitFhCell(*n.args[2]) : perlUndef();
             Value *cmd = callRT("perl_array_new", {});
             for (size_t k = 3; k < n.args.size(); k++)
-                callRT("perl_array_push", {cmd, emitExpr(*n.args[k])});
+                pushExprValue(cmd, *n.args[k]);
             return callRT("perl_open3",
                 {wtr, rdr, err, cmd,
                  ConstantInt::get(Type::getInt32Ty(ctx_), 1)});
@@ -22195,7 +22372,7 @@ Value *CodeGen::emitCall(const Node &n) {
             !(sockBare == "sockaddr_un" && n.args.size() == 1)) {
             Value *av = callRT("perl_array_new", {});
             for (auto &a : n.args)
-                callRT("perl_array_push", {av, emitExpr(*a)});
+                pushExprValue(av, *a);
             return callRT("perl_socket_call",
                 {builder_.CreateGlobalStringPtr(sockBare), av});
         }
@@ -22278,7 +22455,7 @@ Value *CodeGen::emitCall(const Node &n) {
         if ((digQual || digFns.count(n.name)) && digFns.count(digBare)) {
             Value *av = callRT("perl_array_new", {});
             for (auto &a : n.args)
-                callRT("perl_array_push", {av, emitExpr(*a)});
+                pushExprValue(av, *a);
             return callRT("perl_digest_call",
                 {builder_.CreateGlobalStringPtr(digBare), av});
         }
@@ -22296,7 +22473,7 @@ Value *CodeGen::emitCall(const Node &n) {
     }
     if (n.name == "shellwords" || n.name == "Text::ParseWords::shellwords") {
         Value *texts = callRT("perl_array_new", {});
-        for (auto &a : n.args) callRT("perl_array_push", {texts, emitExpr(*a)});
+        for (auto &a : n.args) pushExprValue(texts, *a);
         Value *arr = callRT("perl_parsewords",
             {perlStr(" "), perlInt(0), texts});
         /* D162: perl_array_len already returns a boxed PerlValue* (its
@@ -22318,7 +22495,7 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *k = n.args.size() > 1 ? emitExpr(*n.args[1]) : perlInt(0);
         Value *texts = callRT("perl_array_new", {});
         for (size_t i = 2; i < n.args.size(); i++)
-            callRT("perl_array_push", {texts, emitExpr(*n.args[i])});
+            pushExprValue(texts, *n.args[i]);
         Value *arr = callRT("perl_parsewords", {d, k, texts});
         /* D162: see the identical fix/comment on shellwords above. */
         Value *len = callRT("perl_array_len", {arr});
@@ -22390,8 +22567,8 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *av = callRT("perl_array_new", {});
         for (auto &a : n.args) {
             Value *sub = emitArrayPtr(*a);
-            if (sub) callRT("perl_array_extend", {av, sub});
-            else     callRT("perl_array_push",   {av, emitExpr(*a)});
+            if (sub) extendFromList(av, sub);
+            else     pushExprValue(av, *a);
         }
         return callRT("perl_config_config_vars", {av});
     }
@@ -22862,7 +23039,7 @@ Value *CodeGen::emitCall(const Node &n) {
             retVal = builder_.CreateCall(fn, {argsArr, ctxVal});
         }
         callRT("perl_pop_call_frame", {});
-        callRT("perl_array_free", {argsArr});
+        releaseCallArgs(argsArr, retVal, n, false);
         return retVal;
     }
     if (n.name.find("::") != std::string::npos) {
@@ -22887,7 +23064,7 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *lineVal = ConstantInt::get(i32Ty, n.line > 0 ? n.line : 1);
         Value *retVal = callRT("perl_call_named_sub_checked",
                                 {nameStr, argsArr, ctxVal, qualStr, fileStr, lineVal});
-        callRT("perl_array_free", {argsArr});
+        releaseCallArgs(argsArr, retVal, n, false);
         return retVal;
     }
     /* D36 residual: bareword call `foo "arg"` (an unparenthesized name
@@ -22995,7 +23172,7 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *lineVal = ConstantInt::get(i32Ty, n.line > 0 ? n.line : 1);
         Value *retVal = callRT("perl_call_named_sub_checked",
                                 {nameStr, argsArr, ctxVal, qualStr, fileStr, lineVal});
-        callRT("perl_array_free", {argsArr});
+        releaseCallArgs(argsArr, retVal, n, false);
         return retVal;
     }
 }

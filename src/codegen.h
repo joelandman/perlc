@@ -619,6 +619,17 @@ private:
     void emitArraySet(llvm::Value *av, llvm::Value *idx, llvm::Value *val, int line);
 
     void   emitStmt(const Node &n);
+    void   emitStmtInner(const Node &n);
+    /* Statement-end temporaries: a call whose argument is a call result
+       defers its argument array (perl_mortal_defer_args) and bumps
+       mortalDefers_; emitStmt then frees back to its start mark. */
+    int    mortalDefers_ = 0;
+    bool   callArgsHaveTemps(const Node &call) const;
+    /* Release a call's argument array: defer it to statement end when an
+       argument is a call result, else free it now. freeExcept selects
+       perl_array_free_except (method/code-ref) over perl_array_free. */
+    void   releaseCallArgs(llvm::Value *argsArr, llvm::Value *result,
+                           const Node &call, bool freeExcept);
     /* D225: printf's character count (an owned int PV). */
     llvm::Value *emitPrintf(const Node &n);
     llvm::Value *emitExpr(const Node &n);
@@ -656,6 +667,16 @@ private:
     bool noTieFetch_ = false;
     bool inTieRmw_ = false;
     llvm::Value *emitTieRawCell(const Node &n);
+    /* List ownership. isFreshArrayValue: v is a PerlArray* this site just
+       built (a call to a known array-building runtime function) and not a
+       declared array variable. ownListArray copies a borrowed array (a
+       named @arr, @$ref, @_) so a list result owns its array.
+       extendFromList appends src to dst and frees src when it is fresh
+       (moving its elements instead of cloning them). */
+    bool isFreshArrayValue(llvm::Value *v) const;
+    llvm::Value *ownListArray(llvm::Value *av);
+    void extendFromList(llvm::Value *dst, llvm::Value *src);
+    void pushExprValue(llvm::Value *arr, const Node &e);
     const Node *tieRmwTarget(const Node &n) const;
     llvm::Value *emitBinOp(const Node &n);
     llvm::Value *emitI64OverflowCheckedBinOp(const Node &n); /* D103: plus/minus/mul only */
