@@ -19,9 +19,11 @@ The full list is TESTS.md, "Open after D276". Still open:
 - Scalar `FETCH`/`STORE`. `perl_tie` does not attach the object to a
   scalar. Tied handles already call `PRINT`/`PRINTF`/`CLOSE`/`UNTIE`.
   Flag bits 24–30 are taken. Hook boxed reads and `perl_assign` only.
-- D215 leftovers: file-scope `do { return }`, list-context `do`,
-  `do { print }`, an `unless (my)` leak, and a non-last `return`
+- D215 leftovers: an `unless (my)` leak, and a non-last `return`
   inside a `sort` comparator `if` (LLVM verify). Do not regress D215.
+  (Fixed in prior/this session: file-scope `do { return }` now dies
+  "Can't return outside a subroutine", list-context `do` yields its
+  whole list, and `do { print }` yields its return value `1`.)
 - `Encode` and `parent` stay on the pragma skip list. Do not execute
   `Encode.pm`. Encode's own subs and `find_mime_encoding` are open.
 - Survey-only divergences and the perf follow-ups are listed in

@@ -11730,6 +11730,26 @@ Value *CodeGen::emitBlockLast(const Node &n) {
     }
     pushScope();
     ScopeGuard guard{*this};
+    /* A trailing `return` in THIS block is a *real* sub-return. In main it
+       is Perl's die "Can't return outside a subroutine" — perl_die is a
+       runtime call (not an LLVM terminator), so even when the `do` is the
+       RHS of `my $x = do { return }` it longjmps out at runtime and leaves
+       valid IR. Inside a sub it exits that sub; inside an eval it exits the
+       eval block with its value — but a real *LLVM terminator* (CreateRet
+       or br to the eval's end) emitted while the `do` is an assignment's
+       RHS would land mid-expression (an LLVM verify error). So we take the
+       real-return path only in main with no enclosing eval; elsewhere we
+       keep the block-value capture path (compiles, matches the pre-1a
+       behaviour for the assignment-RHS shape). A sort comparator
+       (swallowBlockReturn_) still keeps "return yields the comparator's
+       list value". Saved/restored so a nested block-value doesn't leak the
+       flag out of this call. */
+    bool savedRealReturn = realReturnInBlockValue_;
+    const bool inMainScope = currentFn_ &&
+        currentFn_->getReturnType()->isIntegerTy() &&
+        currentFn_->getName() == "main";
+    if (!swallowBlockReturn_ && inMainScope && evalReturnTargets_.empty())
+        realReturnInBlockValue_ = true;
     size_t myHoistMark = blockEntryMyOrder_.size();
     hoistMysSkippedByGoto(n);
     /* Package changes inside a block are block-scoped in real Perl; restore
@@ -11798,6 +11818,18 @@ Value *CodeGen::emitBlockLast(const Node &n) {
             callCtx_ = -1;
             result = emitExpr(*work);
             callCtx_ = savedCtx;
+        } else if (isLast && work->kind == NK::PrintfStmt) {
+            /* D215 1c: a trailing printf contributes its return value (its
+               printf return — 1 on success here) as the block's value.
+               emitStmt's PrintfStmt arm discards it (statement form), so use
+               emitPrintf, which returns the value instead of freeing it. */
+            result = emitPrintf(*work);
+        } else if (isLast && (work->kind == NK::PrintStmt || work->kind == NK::SayStmt)) {
+            /* D215 1c: a trailing print/say contributes its return value
+               (1 on success) as the block's value. emitStmt discards it,
+               so emit for its side effects and return the value. */
+            emitStmt(*work);
+            result = perlInt(1);
         } else if (isLast && work->kind == NK::Return && !realReturnInBlockValue_) {
             /* Capture the return value without emitting a ret instruction.
                 The caller will handle the actual return. */
@@ -11866,6 +11898,9 @@ Value *CodeGen::emitBlockLast(const Node &n) {
             }
         }
     }
+    /* Restore the trailing-`return` flag set above before the cleanup/return
+       path (the flag is only meaningful inside the block-value capture loop). */
+    realReturnInBlockValue_ = savedRealReturn;
     /* Clone result before popScope() frees variables it may reference.
        Also free the original if it was an owned temp (mirrors NK::Return logic).
        Perf (2026-11-04, same reasoning as the NK::Return path): a result that

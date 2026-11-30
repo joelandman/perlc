@@ -158,6 +158,41 @@ still returns; inside a `sort` comparator it stays the comparison result.
 Tests: `tests/d215_block_if_value_{smoke,deep}.pl`. `make test-all`:
 642 compared, 642 PASS, 0 FAIL.
 
+**D215 1a / 1c (2026-11-30): trailing `return` and trailing print/say/printf
+in a `do { BLOCK }`.** Two more of D215's block-value leftovers:
+
+- **1a** — a trailing `return` in a `do { BLOCK }` at the top level of the
+  program is a *real* sub-return, never a captured block value. With no
+  enclosing subroutine, Perl dies with `Can't return outside a
+  subroutine` (exit 255) and nothing after the `return` executes. Before
+  the fix perlc either swallowed the return (ran on past it) or, once it
+  tried to emit the return's `ret`, produced an invalid mid-basic-block
+  terminator (the `ret` landed in the enclosing `my $x = do { ... }`'s
+  `entry` block past the terminator). The fix (`emitBlockLast` in
+  `src/codegen.cpp`) sets `realReturnInBlockValue_ = true` for a trailing
+  `return` so the capture arm is skipped and the return falls through to
+   the real sub-return path — gated on the enclosing function being main's
+   clean-terminator `perl_die` longjmp. A `return` inside a value position in
+   a sub or in an enclosing `eval { }` would have to emit a real LLVM `ret`
+   or `br` mid-expression — past the enclosing assignment's own block — an
+   invalid terminator — so those keep the old block-value capture behaviour
+   and stay out of scope; 1a stays file-scope. A sort comparator
+   (`swallowBlockReturn_`) still keeps the "return yields the comparator's
+   list value" behavior. Tests:
+  `tests/d215_do_return_filescope_{smoke,deep}.pl`.
+
+- **1c** — the value of a `do { BLOCK }` whose trailing statement is
+  `print` / `say` / `printf` is that call's return value, `1` on success
+  (matching real Perl). Before the fix the trailing print-family verb was
+  dropped and the block value was wrong. The fix emits the print-family
+  statement's return as the block value in `emitBlockLast`. When the
+  trailing statement is a *different* expression, that expression's value
+  still wins (the print-family verbs only contribute their `1` when they
+  are the last statement). Tests:
+  `tests/d215_do_block_printvalue_{smoke,deep}.pl`.
+
+`make test-all`: 818 compared, 818 PASS, 0 FAIL.
+
 **D216 (2026-11-08): file-scope `my` across a `do`/`require` function boundary.**
 A `--do-lib` compile (what `do FILE` and runtime `require` use) stored the
 file-scope scalar slot in an alloca inside `__perlc_do_run` (`%g.NBSP`).
@@ -487,11 +522,18 @@ Still open:
   list too.
 - Deliberately left from D215. Do not regress D215's block-value
   ownership or the flat-kernel statement path. A file-scope
-  `do { return 5 }` whose `return` is not inside a value-`if` is
-  swallowed. A file-scope list-context `do` yields the last element.
-  `do { print }` is empty. `unless (my $y)` can leak at file scope. A
-  non-last `return` inside a `sort` comparator's `if` still fails LLVM
-  verify (an i64 return against a pointer return).
+  `do { return 5 }` whose `return` is not inside a value-`if` is now a
+  real sub-return and dies ("Can't return outside a subroutine") at top
+  level — see the 1a/1c write-ups below. `do { print }` now yields its
+  return value `1`. When the `do { return }` is instead the RHS of an
+  assignment nested in a sub or in `eval { }` (a value position), perlc
+  keeps the block-value *capture* behaviour rather than exiting that
+  sub/eval — it compiles (a real `ret`/`br` there would land
+  mid-expression), but the return does not exit the sub/eval, so this
+  diverges from perl (out of scope). An `unless (my $y)` can still
+  leak at file scope. A non-last `return` inside a `sort` comparator's
+  `if` still fails LLVM verify (an i64 return against a pointer return).
+  return against a pointer return).
 - Logged, and left until a survey script prints them: hash-slice
   `delete @options{...}`; `Getopt::Long` bundling (Configure state is
   still a no-op); an unqualified `$VERSION = '1.07'` is not visible as
