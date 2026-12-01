@@ -76,8 +76,8 @@ A passing run ends with:
 
 ```text
 === Summary ===
-Total compared: 831
-PASS: 831
+Total compared: 835
+PASS: 835
 FAIL: 0
 All compared tests match perl output (within tolerance where applicable).
 ```

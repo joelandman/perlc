@@ -5,6 +5,7 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/InlineAsm.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/Passes/PassBuilder.h>
@@ -18858,6 +18859,35 @@ Value *CodeGen::emitExpr(const Node &n) {
            the load returns a known value (not LLVM undef), allowing the
            longjmpMissed check to work correctly. */
         builder_.CreateStore(ConstantPointerNull::get(perlPtrTy_), resultAlloca);
+
+        /* An unboxed i64/f64 local (or Stage-35 pair slot) written in the
+           body and read after a die would otherwise live in a register:
+           longjmp restores the setjmp-time register, losing the update
+           (C needs `volatile` here). Hand each slot the body names to an
+           empty asm with a memory clobber so the alloca escapes before
+           setjmp; mem2reg/SROA then leave it in memory, and LTO cannot
+           see through the asm. */
+        if (n.body) {
+            std::set<std::string> bodyNames;
+            collectAllScalarNames(*n.body, bodyNames);
+            std::vector<Value *> pins;
+            for (auto &nm : bodyNames) {
+                if (Value *a = lookupIntVar(nm))   pins.push_back(a);
+                if (Value *a = lookupFloatVar(nm)) pins.push_back(a);
+                if (const CplxPairSlots *ps = lookupPairSlots(nm)) {
+                    pins.push_back(ps->re);
+                    pins.push_back(ps->im);
+                }
+            }
+            if (!pins.empty()) {
+                auto *pinTy = FunctionType::get(Type::getVoidTy(ctx_),
+                                                {PointerType::getUnqual(ctx_)}, false);
+                auto *pinAsm = InlineAsm::get(pinTy, "", "r,~{memory}", true);
+                for (Value *p : pins)
+                    if (p && p->getType()->isPointerTy())
+                        builder_.CreateCall(pinTy, pinAsm, {p});
+            }
+        }
 
         /* int caught = setjmp(jbPtr) */
         auto *i32     = Type::getInt32Ty(ctx_);

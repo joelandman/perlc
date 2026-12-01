@@ -269,6 +269,13 @@ run_one() {
     # Pass PERLC_FLAGS (e.g. -O0 -O2 etc.) so we can drive opt-level matrix
     # shellcheck disable=SC2086
     local effective_flags="$PERLC_FLAGS"
+    # A `# perlc-flags: -O2` line in the first 5 lines pins a test to an
+    # optimizer-only shape; an explicit -O in PERLC_FLAGS still wins.
+    local file_flags
+    file_flags=$(head -5 "$testfile" | sed -n 's/^# perlc-flags: *//p' | head -1)
+    if [[ -n "$file_flags" && ! "$effective_flags" =~ -O ]]; then
+        effective_flags="${effective_flags:+$effective_flags }$file_flags"
+    fi
     if ! "$PERLC_BIN" $effective_flags "$testfile" -o "$c_bin" >"$compile_log" 2>&1; then
         echo "=== perlc compile failed for $base (flags: ${effective_flags:-<none>}) ===" >&2
         cat "$compile_log" >&2

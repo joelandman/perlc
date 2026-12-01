@@ -11,22 +11,26 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
                                        runtime.c
 ```
 
-## Open (2026-11-30)
+## Open (2026-12-01)
 
-`make test-all` is 831/831, then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 835/835 (and `make test-opt2` 835/835), then `D271_OK`, `D276_OK`, and `D259_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
 `return @arr` corrupting `@arr` plus the list-context temporaries leak
 (D280), call context / sub lookup by name (D281), and a stale
-`src/config_data.h` (regenerated on this host). Still open:
+`src/config_data.h` (regenerated on this host). Closed 2026-12-01: `-O2`
+losing unboxed locals across a die out of `eval` (D282), and subs named
+`m`/`s`/`y`/`q`/`tr`/`qq`/`qw`/`qr`/`qx`, `qq =>`/`qw =>` keys, `qq {..}`,
+and `Class->can` (D283). Still open:
 
 - Tied arrays and hashes: no element `FETCH`/`STORE`. Scalar tie uses
   flag bit 31 (`PV_FLAG_TIED`), so every `flags` bit is now taken.
-- A sub named `m`/`s`/`y`/`q` (`sub m { }`) is a parse error in perlc.
-- `-O2` only: an unboxed float updated inside `eval {}` and read after a
-  `die` out of it loses its value (`tests/div_zero_paren_deep.pl` under
-  `make test-opt2`; likely setjmp/longjmp + register promotion).
+- Not open, a design note (D282): an unboxed slot named inside an
+  `eval` body is pinned (escaped through an empty asm) before `setjmp`,
+  so `-O2` keeps it in memory across a `longjmp`. New unboxed slot kinds
+  must be added to that pin list in `case NK::EvalBlock`. A test can
+  pin its opt level with `# perlc-flags: -O2` in its first five lines.
 - Not open, a design note for new code (D280): a call whose argument is a call
   result defers its argument array to `perl_mortal_defer_args`; every
   statement frees back to its start mark. List results own their array

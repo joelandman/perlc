@@ -680,13 +680,29 @@ std::vector<Token> Lexer::tokenize() {
             (toks.back().kind == TK::SCALAR || toks.back().kind == TK::ARRAY ||
              toks.back().kind == TK::HASH) &&
             toks.back().text.size() == 1;
+        /* A word right after `sub`, `->`, or an adjacent `&` names a sub
+           or method: `sub m { }`, `$o->s`, `&y(1)`, `\&q`. None of
+           m/s/y/tr/q/qq/qw/qr/qx is a quote operator there. */
+        bool subNameCtx = !toks.empty() &&
+            (toks.back().kind == TK::KW_SUB || toks.back().kind == TK::ARROW ||
+             (toks.back().kind == TK::AND && pos_ > 0 && src_[pos_ - 1] == '&'));
+        bool noQuoteOp = afterSigil || subNameCtx;
+        /* `qq => 1`, `qw=>1`, `$h{qq}`: after optional blanks, a fat comma
+           or a closer means the word is a bareword key, not qq//qw(). */
+        auto bareKeyAt = [&](size_t off) {
+            while (peek(off) == ' ' || peek(off) == '\t') off++;
+            char d = peek(off);
+            return (d == '=' && peek(off + 1) == '>') ||
+                   d == '}' || d == ']' || d == ')';
+        };
 
         /* qw(...) – quote-word list. Real Perl allows whitespace
            (including newlines) between 'qw' and the delimiter
            (`qw (...)` / `qw(\n  a\n  b\n)` — Encode/Alias.pm's exact
            shape); previously the delimiter had to be adjacent, so a
            space made close=' ' and swallowed the rest of the file. */
-        if (!afterSigil && c == 'q' && peek(1) == 'w' && !isalnum(peek(2)) && peek(2) != '_') {
+        if (!noQuoteOp && c == 'q' && peek(1) == 'w' && !isalnum(peek(2)) && peek(2) != '_' &&
+            !bareKeyAt(2)) {
             pos_ += 2; /* skip 'qw' */
             while (pos_ < src_.size() && (src_[pos_] == ' ' || src_[pos_] == '\t' || src_[pos_] == '\n')) {
                 if (src_[pos_] == '\n') line_++;
@@ -764,8 +780,9 @@ std::vector<Token> Lexer::tokenize() {
         auto isQQDelim = [](char ch) {
             return ch != '\0' && !isalnum((unsigned char)ch) && ch != '_';
         };
-        if (!afterSigil && c == 'q' &&
-            (peek(1) == '{' || (peek(1) == 'q' && isQQDelim(peek(2))) || isQDelimStart(peek(1)))) {
+        if (!noQuoteOp && c == 'q' &&
+            (peek(1) == '{' || (peek(1) == 'q' && isQQDelim(peek(2)) && !bareKeyAt(2)) ||
+             isQDelimStart(peek(1)))) {
             bool dq = (peek(1) == 'q');
             /* Only 'q' itself is skipped here when the delimiter is a
                real punctuation character (not part of "qq") — the
@@ -774,6 +791,15 @@ std::vector<Token> Lexer::tokenize() {
                For genuine "qq", both letters are skipped, landing on the
                delimiter that follows them instead. */
             pos_ += (dq ? 2 : 1);
+            /* `qq {..}` / `qq (..)`: blanks before the delimiter. */
+            if (dq && (peek() == ' ' || peek() == '\t')) {
+                size_t b = 0;
+                while (peek(b) == ' ' || peek(b) == '\t') b++;
+                char d = peek(b);
+                if (d && !isalnum((unsigned char)d) && d != '_' && d != '#' &&
+                    d != '\n' && d != '\r')
+                    pos_ += b;
+            }
             if (peek() == '{') {
                 pos_++; /* skip '{' */
                 /* balanced brace scan */
@@ -838,7 +864,7 @@ std::vector<Token> Lexer::tokenize() {
            their single-letter names ($q, ->q, etc.) — "qx" as an
            identifier prefix is already a vanishingly rare, and this
            still only fires when a genuine delimiter character follows. */
-        if (c == 'q' && peek(1) == 'x') {
+        if (!noQuoteOp && c == 'q' && peek(1) == 'x') {
             size_t lookQx = 2;
             while (peek(lookQx) == ' ' || peek(lookQx) == '\t') lookQx++;
             char dQx = peek(lookQx);
@@ -881,7 +907,7 @@ std::vector<Token> Lexer::tokenize() {
         /* m/pattern/flags or m{pat}x — any non-word delimiter.
            Not after a bare sigil ($m) or `->` (method named m).
            Closers collide with `$h{m}`. Optional space: `m {pat}`. */
-        if (c == 'm' && pos_ + 1 < src_.size()) {
+        if (!subNameCtx && c == 'm' && pos_ + 1 < src_.size()) {
             bool afterBareSigil = !toks.empty() &&
                 (toks.back().kind == TK::SCALAR || toks.back().kind == TK::ARRAY ||
                  toks.back().kind == TK::HASH) &&
@@ -911,7 +937,7 @@ std::vector<Token> Lexer::tokenize() {
            guards: not after a bare sigil, not after `->` (a method named
            qr), not a closer delimiter ($h{qr}), and `qr =>` is a
            fat-comma key. */
-        if (c == 'q' && pos_ + 1 < src_.size() && peek(1) == 'r' &&
+        if (!subNameCtx && c == 'q' && pos_ + 1 < src_.size() && peek(1) == 'r' &&
             pos_ + 2 < src_.size()) {
             bool afterBareSigil = !toks.empty() &&
                 (toks.back().kind == TK::SCALAR || toks.back().kind == TK::ARRAY ||
@@ -942,7 +968,7 @@ std::vector<Token> Lexer::tokenize() {
            and collide with the common hash-key form `$h{s}` (D66 remainder).
            D200: optional whitespace between `s` and the delimiter, like
            `s {pat} {repl}g` (found verbatim in /usr/bin/splain). */
-        if (c == 's' && pos_ + 1 < src_.size()) {
+        if (!subNameCtx && c == 's' && pos_ + 1 < src_.size()) {
             size_t look = 1;
             while (look < src_.size() - pos_ &&
                    (src_[pos_ + look] == ' ' || src_[pos_ + look] == '\t'))
@@ -972,10 +998,10 @@ std::vector<Token> Lexer::tokenize() {
            error). Same guard as s///: not after a bare sigil, closers
            excluded ($h{tr} collision). */
         {
-            bool afterBareSigilTr = !toks.empty() &&
+            bool afterBareSigilTr = subNameCtx || (!toks.empty() &&
                 (toks.back().kind == TK::SCALAR || toks.back().kind == TK::ARRAY ||
                  toks.back().kind == TK::HASH) &&
-                toks.back().text.size() <= 1;
+                toks.back().text.size() <= 1);
             /* {y=>1} / {tr=>1}: a bareword hash KEY spelled y/tr — the
                '=>' fatarrow disqualifies the y/// / tr/// operator (real
                perl's tokenizer treats '=>' as the key separator, not a

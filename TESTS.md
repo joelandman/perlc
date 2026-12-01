@@ -255,6 +255,47 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D282 (2026-12-01): `-O2` loses unboxed locals across a die out of
+`eval`.** Present before this session; worse than first logged. An
+unboxed `i64`/`f64` local written inside `eval { }` (or a constant or
+dynamic `eval STRING`) and read after a `die` out of it kept its
+pre-eval value at `-O2`/`-O3`: `sub f { my $s = 0.0; eval { $s += 5.5;
+die "x\n" }; $s }` returned 0, and a retry loop `while ($c < 3) { eval
+{ $c++; die } }` never ended. `-O0` was fine. `setjmp` was already
+declared `returns_twice`, but LLVM still promotes the allocas to
+registers, and `longjmp` restores the setjmp-time registers (C needs
+`volatile` here). Fix: before the eval's `setjmp`, every unboxed slot
+the body names (int, float, and Stage-35 pair slots) is passed to an
+empty `asm volatile` with a memory clobber. The alloca escapes, so
+mem2reg/SROA keep it in memory, and full LTO cannot see through the asm.
+Boxed scalars were never affected. The harness now honours a
+`# perlc-flags: -O2` line in a test's first five lines (an explicit
+`-O` in `PERLC_FLAGS` still wins), so `make test-all` covers this case.
+Tests: `tests/eval_unboxed_o2_{smoke,deep}.pl`;
+`tests/div_zero_paren_deep.pl` passes under `make test-opt2` again.
+
+**D283 (2026-12-01): subs named like quote operators; `qq`/`qw` keys;
+`Class->can`.** All present before this session:
+- `sub m { }`, `sub s`, `sub y`, `sub q`, `sub tr`, `sub qq`/`qw`/`qr`/
+  `qx` were parse errors or silently mis-lexed: the lexer took the name
+  for a quote operator. A word right after `sub`, `->`, or an adjacent
+  `&` (`&y(1)`, `\&q`) is now always a name (`subNameCtx` in
+  `src/lexer.cpp`). `m` and `qr` already skipped `->`; the others did not.
+- `qq => 1`, `qw => 1`, and `{ qq => 1 }` / `$h->{qq}` were parse
+  errors: the `qq`/`qw` branches took the blank or `}` as a delimiter.
+  A following fat comma or closer now means a bareword key, as for
+  `q`/`qr`/`qx`.
+- `qq {...}` / `qq (...)` with a blank before the delimiter used the
+  blank as the delimiter and printed `{<a>},` for `qq {<$x>}`. It now
+  skips the blanks, as perl does.
+- `Class->can('m')` (a class-name string invocant) always returned undef;
+  only a blessed invocant worked. `perl_can_check` now uses the string
+  as the package, through `@ISA`.
+Tests: `tests/quote_op_sub_names_{smoke,deep}.pl`.
+With D282: `make test-all` 835 compared, 835 PASS, 0 FAIL, then
+`D271_OK`, `D276_OK`, `D259_OK`; `make test-opt2` 835/835; `make
+bench-regress` PASS; TSan threads tests clean (under `setarch -R`).
+
 **D281 (2026-11-30): call context and sub lookup by name.** Four
 divergences, all present before this session:
 - `\&$name` parsed the `$` as the sub name and dropped `name` (the ref
@@ -664,16 +705,9 @@ Still open:
 - Method-call argument leak: closed by D279 (2026-11-30).
 - List-context temporaries leak: closed by D280 (2026-11-30).
 - Context bugs found while testing D280: closed by D281 (2026-11-30).
-- `make test-opt2` (found 2026-11-30, present before this session, not
-  fixed): `tests/div_zero_paren_deep.pl` prints `sum3=0.0000` at `-O2`
-  (perl and `-O0`: `100.0000`). `$sum` is an unboxed float updated in a
-  loop inside `eval { }` that leaves through a catchable zero-divisor
-  `die` (longjmp). Likely the classic setjmp hazard: the optimized local
-  lives in a register, so its value after the longjmp is indeterminate.
-  Probable fix: keep locals written inside an eval body in memory
-  (volatile) or give the setjmp call `returns_twice`. Not verified.
-- `sub m { ... }` (a sub named `m`, `s`, `y`, `q`...) is a parse error in
-  perlc (`m` starts a match); perl accepts it. Logged, not fixed.
+- `-O2` eval/longjmp loss of unboxed locals: closed by D282 (2026-12-01).
+- `sub m { }` and the other quote-operator names: closed by D283
+  (2026-12-01).
 - Small runtime leaks: `perl_reverse_array` clones each element twice,
   `perl_range` never frees the value it pushes.
 - `Encode` stays on the pragma skip list in both `src/main.cpp` sets.

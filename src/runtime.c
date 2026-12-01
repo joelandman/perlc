@@ -19905,6 +19905,9 @@ PerlValue *perl_can_check(PerlValue *obj, PerlValue *method_pv) {
     if (!obj || !method_pv) return perl_alloc_undef();
     char *method = perl_to_string_dup(method_pv);
     const char *cls = obj->blessed_class;
+    /* Class->can('m'): the invocant is the package name string. */
+    if (!cls && obj->tag == PERL_STRING && obj->sval && obj->sval[0])
+        cls = obj->sval;
     if (!cls || !method) { free(method); return perl_alloc_undef(); }
     /* D237: Pod::Simple accessors are dyn closures. can() has to see
        them, including through @ISA, or Pod::Text->new takes the
