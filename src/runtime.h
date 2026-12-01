@@ -265,12 +265,16 @@ PerlValue *perl_inc(PerlValue *v);
 PerlValue *perl_dec(PerlValue *v);
 
 /* array support */
+struct PerlHash;
+struct PerlTie;
 typedef struct PerlArray {
     PerlValue      **elems;
     long long        len;
     long long        cap;
     int              refcount; /* 0 = scope-managed (named @arr), >0 = anonymous refcounted ([]) */
     pthread_mutex_t *mu;       /* non-NULL when declared : shared */
+    struct PerlTie  *tie;      /* non-NULL while tied (TIEARRAY). Last field:
+                                  codegen loads elems/len at fixed offsets. */
 } PerlArray;
 
 /* kind: 0 TIESCALAR, 1 TIEARRAY, 2 TIEHASH, 3 TIEHANDLE.
@@ -291,6 +295,30 @@ PerlValue *perl_tied_fetch(PerlValue *cell);
 PerlValue *perl_tied_rmw_begin(PerlValue *cell);
 void       perl_tied_rmw_end(PerlValue *cell, PerlValue *prev);
 PerlValue *perl_tied(PerlValue *cell);
+/* Tied arrays and hashes. args is (class, LIST...). Element cells handed
+   out by a tied container carry PV_FLAG_TIED with an element proxy, so
+   perl_assign / perl_inc on them STORE through the tie object. */
+PerlValue *perl_tie_array(PerlArray *av, PerlArray *args);
+PerlValue *perl_tie_hash(struct PerlHash *hv, PerlArray *args);
+void       perl_untie_array(PerlArray *av);
+void       perl_untie_hash(struct PerlHash *hv);
+PerlValue *perl_tied_array(PerlArray *av);
+PerlValue *perl_tied_hash(struct PerlHash *hv);
+/* Whole-array read: refresh a tied array's cells (FETCHSIZE, FETCH each);
+   returns av. Untied arrays are returned unchanged. */
+PerlArray *perl_array_tie_sync(PerlArray *av);
+/* Tie-aware (not memory(read)) variants used by codegen in tie programs. */
+PerlValue *perl_array_get_ref_t(PerlArray *a, long long idx);
+long long  perl_array_len_i64_t(PerlArray *a);
+/* $#a = n (n is the new last index); exists $a[i]. */
+void       perl_array_set_last(PerlArray *a, PerlValue *last);
+int        perl_array_exists(PerlArray *a, long long idx);
+/* scalar(keys %h): FIRSTKEY/NEXTKEY count on a tied hash. */
+PerlValue *perl_hash_keys_count(struct PerlHash *h);
+/* unshift @a, LIST: one UNSHIFT on a tied array. */
+void       perl_array_unshift_list(PerlArray *a, PerlArray *vals);
+/* Element count without tie dispatch (a fresh or synced list). */
+PerlValue *perl_array_len_raw(PerlArray *a);
 
 /* list-context return helpers for wantarray */
 PerlValue *perl_array_to_list_return(PerlArray *av); /* list ctx→LIST_RESULT; scalar→last elem */
@@ -389,6 +417,7 @@ typedef struct PerlHash {
     int              refcount; /* 0 = scope-managed (named %hash), >0 = anonymous refcounted ({}) */
     pthread_mutex_t *mu;       /* non-NULL when declared : shared */
     PerlHashLock    *lock;     /* NULL = unrestricted (the universal case) */
+    struct PerlTie  *tie;      /* non-NULL while tied (TIEHASH) */
 } PerlHash;
 
 PerlHash *perl_hash_new(void);

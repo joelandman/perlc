@@ -207,9 +207,8 @@ file once via `--do-lib` and dies when the file is missing or false.
 `perl_assign` STORE). Undeclared package `@name`/`%name` resolve to the
 package global (D278). `src/config_data.h` was regenerated on this host.
 
-Still open, and written out in TESTS.md ("Open"): tied arrays/hashes;
-a sub named `m`/`s`/`y`/`q` (parse error; the D280 context bugs are
-closed by D281); the D215
+Still open, and written out in TESTS.md ("Open"): (tied arrays/hashes
+closed by D284 and `sub m` by D283, 2026-12-01); the D215
 `unless (my)` leak and value-position `do { return }`; Encode's own subs
 and `find_mime_encoding` (`Encode` stays a pragma; do not execute
 `Encode.pm`); `parent` stays skipped. Do not start the logged survey

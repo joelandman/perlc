@@ -664,8 +664,11 @@ private:
        tie emit the same IR as before. noTieFetch_ suppresses the read hook
        while emitting a tie/untie/tied operand (those need the raw cell). */
     bool hasScalarTie_ = false;
+    bool hasContainerTie_ = false; /* program ties an array or hash */
+    bool noTieSync_ = false;       /* emitArrayPtr: skip the tied-array sync */
     bool noTieFetch_ = false;
     bool inTieRmw_ = false;
+    llvm::Value *emitTieContainer(const Node &n, bool &isHash);
     llvm::Value *emitTieRawCell(const Node &n);
     /* List ownership. isFreshArrayValue: v is a PerlArray* this site just
        built (a call to a known array-building runtime function) and not a

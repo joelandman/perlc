@@ -1190,9 +1190,11 @@ std::vector<Token> Lexer::tokenize() {
             bool afterValue = !toks.empty() && [&]{
                 switch (toks.back().kind) {
                     case TK::INT: case TK::FLOAT: case TK::STRING:
-                    case TK::IDENT: case TK::RPAREN: case TK::RBRACKET:
+                    case TK::RPAREN: case TK::RBRACKET:
                     case TK::PLUS_PLUS: case TK::MINUS_MINUS:
                         return true;
+                    /* `tied %h` takes a hash; any other bareword is a value */
+                    case TK::IDENT: return toks.back().text != "tied";
                     default: return false;
                 }
             }();

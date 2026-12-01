@@ -3451,8 +3451,9 @@ NodePtr Parser::parseTie(int line) {
     int kind = 0;
     if (n->left) {
         NK k = n->left->kind;
-        if (k == NK::ArrayVar || k == NK::DerefArray) kind = 1;
-        else if (k == NK::HashVar || k == NK::DerefHash) kind = 2;
+        char sig = (k == NK::My && !n->left->name.empty()) ? n->left->name[0] : 0;
+        if (k == NK::ArrayVar || k == NK::DerefArray || sig == '@') kind = 1;
+        else if (k == NK::HashVar || k == NK::DerefHash || sig == '%') kind = 2;
         else if (k == NK::Typeglob) kind = 3;
     }
     n->ival = kind;
@@ -3467,9 +3468,16 @@ NodePtr Parser::parseTie(int line) {
     if (check(TK::IDENT) && peek(1).kind != TK::LPAREN && peek(1).kind != TK::ARROW)
         { n->args.push_back(makeStr(cur().text)); advance(); }
     else { n->args.push_back(parseExpr()); }
-    while (check(TK::COMMA)) {
+    /* LIST may use fat commas: `tie %h, 'C', key => 1`. A bareword before
+       `=>` is a string. */
+    while (check(TK::COMMA) || check(TK::FATARROW)) {
         advance();
         if (hp && check(TK::RPAREN)) break;
+        if (check(TK::IDENT) && peek(1).kind == TK::FATARROW) {
+            n->args.push_back(makeStr(cur().text));
+            advance();
+            continue;
+        }
         n->args.push_back(parseExpr());
     }
     if (hp) match(TK::RPAREN);
@@ -4321,11 +4329,22 @@ NodePtr Parser::parsePrimary() {
             bool isKeys = check(TK::KW_KEYS); advance();
             bool hasParen = match(TK::LPAREN);
             consume(TK::HASH, "%");
-            std::string nm = cur().text; advance();
-            if (hasParen) consume(TK::RPAREN, ")");
             auto n = std::make_unique<Node>();
             n->kind = isKeys ? NK::KeysFunc : NK::ValuesFunc;
-            n->name = nm; n->sval = "scalar"; n->line = line;
+            n->sval = "scalar"; n->line = line;
+            /* %{EXPR} / %$ref: left is the reference, as for `keys %$h`. */
+            if (check(TK::LBRACE)) {
+                advance();
+                n->left = parseExpr();
+                consume(TK::RBRACE, "}");
+            } else if (check(TK::SCALAR)) {
+                advance();
+                n->left = makeScalar(cur().text, line);
+                advance();
+            } else {
+                n->name = cur().text; advance();
+            }
+            if (hasParen) consume(TK::RPAREN, ")");
             return n;
         }
         /* scalar @arr / scalar(@arr) / scalar @{expr} / scalar @$ref */
@@ -4684,6 +4703,18 @@ NodePtr Parser::parsePrimary() {
             consume(TK::LBRACE, "{");
             n->left = parseHashKeySingle();
             consume(TK::RBRACE, "}");
+        }
+        /* exists $_[0]->{key} / $h{a}->[1]: the element is a reference, so
+           this is the `$ref->...` form with that element as the base. */
+        if (check(TK::ARROW)) {
+            auto elem = std::make_unique<Node>();
+            elem->kind = (n->sval == "array") ? NK::ArrayElem : NK::HashElem;
+            elem->name = nm; elem->left = std::move(n->left); elem->line = line;
+            n->left = parseSubscript(std::move(elem), line);
+            n->sval = "expr";
+            n->name = "";
+            if (hasParen) consume(TK::RPAREN, ")");
+            return n;
         }
         /* exists $h{a}{b} / $h{a}[0] — extra subscripts in args */
         while (check(TK::LBRACE) || check(TK::LBRACKET)) {

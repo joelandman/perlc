@@ -76,8 +76,8 @@ A passing run ends with:
 
 ```text
 === Summary ===
-Total compared: 835
-PASS: 835
+Total compared: 841
+PASS: 841
 FAIL: 0
 All compared tests match perl output (within tolerance where applicable).
 ```
@@ -478,13 +478,15 @@ explicit level, e.g. `./perlc bench/nb.pl -O3 -o nb_opt3`.
 
 ## Known Limitations
 
-Current as of 2026-11-30. The open-item ledger is TESTS.md ("Open"); the
+Current as of 2026-12-01. The open-item ledger is TESTS.md ("Open"); the
 fixed-defect write-ups live there too.
 
-- Tied arrays and hashes: `tie @a`/`tie %h` call `TIEARRAY`/`TIEHASH`
-  and return the object, but element access does not call
-  `FETCH`/`STORE`. Scalar `tie` (FETCH/STORE/UNTIE, `tied`) and tied
-  filehandles (PRINT/PRINTF/CLOSE/UNTIE) work.
+- `tie` works for scalars, arrays, hashes, and filehandles. A tied
+  container's `DESTROY` runs on `untie`, not when a lexical goes out of
+  scope: perlc never frees a named `my @a`/`my %h` at scope exit.
+- Element arguments are not aliased through `@_` (`sub inc { $_[0]++ }
+  inc($a[1])` leaves `$a[1]` alone), and `foreach` over an array slice
+  does not alias.
 - A dynamic `do FILE`, `eval EXPR`, or runtime `require` re-invokes
   `perlc` + `clang-22` through `/bin/sh` and `dlopen`s the result. That
   is the design, not a gap to close: a binary that reaches one needs

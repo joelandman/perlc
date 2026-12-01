@@ -13,7 +13,7 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
 
 ## Open (2026-12-01)
 
-`make test-all` is 835/835 (and `make test-opt2` 835/835), then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 841/841 (and `make test-opt2` 841/841), then `D271_OK`, `D276_OK`, and `D259_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
@@ -22,10 +22,19 @@ package `@name`/`%name` (D278), the method-call argument leak (D279),
 `src/config_data.h` (regenerated on this host). Closed 2026-12-01: `-O2`
 losing unboxed locals across a die out of `eval` (D282), and subs named
 `m`/`s`/`y`/`q`/`tr`/`qq`/`qw`/`qr`/`qx`, `qq =>`/`qw =>` keys, `qq {..}`,
-and `Class->can` (D283). Still open:
+and `Class->can` (D283), tied arrays and hashes (D284), and `$#a = N`,
+subs ending in `splice`/`each`, `scalar keys %$r`, `exists $_[0]->{k}`
+(D285). Still open:
 
-- Tied arrays and hashes: no element `FETCH`/`STORE`. Scalar tie uses
-  flag bit 31 (`PV_FLAG_TIED`), so every `flags` bit is now taken.
+- Named `my @a`/`my %h` are never freed at scope exit (a tied container's
+  DESTROY waits for `untie`); element args are not aliased through `@_`;
+  `foreach` over a slice does not alias. Details in TESTS.md "Open".
+- Not open, a design note (D284): `PerlArray`/`PerlHash` end with a
+  `PerlTie *tie`; keep it last (codegen loads `elems`/`len` at fixed
+  offsets). A program that ties a container sets `hasContainerTie_`,
+  which remaps `perl_array_get_ref`/`perl_array_len_i64` to `_t` variants
+  and disables the inline-`elems` and worker-thread stages. Every
+  `flags` bit is taken (scalar tie uses bit 31, `PV_FLAG_TIED`).
 - Not open, a design note (D282): an unboxed slot named inside an
   `eval` body is pinned (escaped through an empty asm) before `setjmp`,
   so `-O2` keeps it in memory across a `longjmp`. New unboxed slot kinds
@@ -1498,7 +1507,7 @@ code. See `TESTS.md` → "Real-world module survey" for full detail.
  | Complex CPAN OO / advanced `our` | **FIXED** — basic OO and chained `our` work. | `our ($a, $b)`, `our $x; our $y`, chained `our` expressions all work. Niche patterns (Dh_Lib.pm) untested. |
  | `eval`/`do` at runtime | **Final design** — dynamic `do FILE` / `eval EXPR` / runtime `require` launch `perlc --do-lib`/`--eval-lib` + `clang-22` through `/bin/sh` and `dlopen` the result. | Decided; not open. Constant evals compile in-process (`docs/do-eval-options.md`). A binary that hits a dynamic `do`/`eval` needs perlc + clang-22 + `/bin/sh` + a writable `/tmp` on the target. |
 | Auto-parallel `map`/`foreach` | **Landed** — closed-body Stage 45/46 (`autopar`, `mappar`, `sortpar`, …). | `docs/opt_strat.md`. Arbitrary blocks stay sequential by design. |
-| Tied arrays / hashes | **Not implemented** — `tie @a`/`tie %h` call `TIEARRAY`/`TIEHASH` and return the object, but element access never calls `FETCH`/`STORE`. | Scalar tie and tied handles work. |
+| Tied arrays / hashes | **Implemented (D284)** — element FETCH/STORE, FETCHSIZE/STORESIZE, PUSH/POP/SHIFT/UNSHIFT/SPLICE, EXISTS/DELETE/CLEAR, FIRSTKEY/NEXTKEY/SCALAR, UNTIE. | DESTROY runs on `untie`, not at scope exit (named containers are never freed at scope exit). |
 | `pidigits.pl` vs perl | **PASS** — was `undef $s` not clearing accumulator, not mini-gmp. | No remaining gap. |
 
 ## Build & test
@@ -1568,7 +1577,7 @@ encoding; diamond `<>` / `<ARGV>` / `$ARGV`; `__DATA__`/`__END__` + `<DATA>`;
 `unshift @{EXPR}`; `exists $h{a}{b}`; POD skip; OOP (`bless`, `SUPER::`,
 `AUTOLOAD`, `DESTROY`, `use overload`); `local`/`state`/`our`; scalar
 `tie`/`untie`/`tied` (FETCH/STORE/UNTIE) and tied handles
-(PRINT/PRINTF/CLOSE/UNTIE) — tied arrays/hashes are not implemented;
+(PRINT/PRINTF/CLOSE/UNTIE), tied arrays and hashes (D284);
 undeclared package `@name`/`%name` (no strict); file I/O, file tests, `stat`/`glob`; List::Util, POSIX
 floor/ceil/fmod/strftime, Scalar::Util, Carp, Time::HiRes, `pack`/`unpack`;
 Getopt::Long, Data::Dumper, File::Basename (2026-09-09 — see TESTS.md's

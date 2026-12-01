@@ -377,13 +377,14 @@ static inline PerlArray *pa_alloc(void) {
         PerlArray *a = pa_pool_;
         pa_pool_ = (PerlArray *)a->mu;  /* restore pool chain from mu field */
         a->mu = NULL;
+        a->tie = NULL;
         a->len = 0;
         a->refcount = 0;
         /* a->elems and a->cap are preserved from the previous use */
         return a;
     }
     PerlArray *a = malloc(sizeof *a);
-    a->len = 0; a->cap = 8; a->refcount = 0; a->mu = NULL;
+    a->len = 0; a->cap = 8; a->refcount = 0; a->mu = NULL; a->tie = NULL;
     a->elems = malloc(a->cap * sizeof(PerlValue *));
     return a;
 }
@@ -1548,6 +1549,9 @@ static PerlValue *perl_exec_compiled_file(const char *resolved) {
    PV_FLAG_TIED and the object in _pad_reserved: reads go through
    perl_tied_fetch and perl_assign calls STORE. */
 static PerlSubFnCtx perl_find_method(const char *class_name, const char *method);
+static void tie_obj_free(PerlValue *obj);
+static int tie_is_proxy(const PerlValue *obj);
+static PerlValue *tie_proxy_call(PerlValue *obj, const char *meth, PerlValue *arg);
 
 PerlValue *perl_tie(PerlArray *arr, int kind) {
     if (!arr || arr->len < 2) {
@@ -1579,7 +1583,7 @@ PerlValue *perl_tie(PerlArray *arr, int kind) {
         /* Scalar tie: arr->elems[0] is the live cell (pushed _nc). */
         PerlValue *cell = arr->elems[0];
         if ((cell->flags & PV_FLAG_TIED) && cell->_pad_reserved)
-            perl_free((PerlValue *)(uintptr_t)cell->_pad_reserved);
+            tie_obj_free((PerlValue *)(uintptr_t)cell->_pad_reserved);
         cell->_pad_reserved = (long long)(uintptr_t)perl_clone(result);
         cell->flags |= PV_FLAG_TIED;
     }
@@ -1622,6 +1626,7 @@ static void tie_scalar_raw_assign(PerlValue *cell, const PerlValue *v) {
    its arguments are freed once the result is cloned out. A dyn closure
    or AUTOLOAD still goes through perl_dispatch_method. */
 static PerlValue *tie_call(PerlValue *obj, const char *meth, PerlValue *arg) {
+    if (tie_is_proxy(obj)) return tie_proxy_call(obj, meth, arg);
     PerlSubFnCtx fn = obj->blessed_class ? perl_find_method(obj->blessed_class, meth) : NULL;
     if (!fn || dyn_find_method(obj->blessed_class, meth, 0)) {
         PerlArray *a = perl_array_new();
@@ -1674,6 +1679,7 @@ void perl_tied_rmw_end(PerlValue *cell, PerlValue *prev) {
 
 PerlValue *perl_tied(PerlValue *cell) {
     PerlValue *obj = tie_scalar_obj(cell);
+    if (tie_is_proxy(obj)) return perl_alloc_undef();
     if (!obj) {
         PerlValue *h = tie_handle_cell(cell);
         if (h && h->_pad_reserved)
@@ -1682,12 +1688,371 @@ PerlValue *perl_tied(PerlValue *cell) {
     return obj ? perl_clone(obj) : perl_alloc_undef();
 }
 
+/* ── tied arrays and hashes ─────────────────────────────────────────────────
+   A tied container keeps its TIEARRAY/TIEHASH object in ->tie. Element
+   ops call the tie methods (FETCH/STORE/FETCHSIZE/...). An element CELL
+   handed out by reference (get_ref, lvalue, foreach alias) is marked
+   PV_FLAG_TIED like a tied scalar, but its tie object is an element proxy
+   (container + index/key): perl_assign / perl_inc on it STORE through the
+   container. A tied array's own elems[] hold those cells (perl leaves an
+   untied array empty, so nothing is lost); a tied hash keeps them in a
+   side cache so untie restores the original contents, as perl does. */
+typedef struct PerlTie {
+    PerlValue *obj;    /* TIEARRAY/TIEHASH object (owned clone) */
+    PerlHash  *cache;  /* hash: element cells handed out, by key */
+    PerlArray *snap;   /* array: the last whole-array read (borrows the cells) */
+    char      *iter;   /* hash: last key from FIRSTKEY/NEXTKEY, or NULL */
+} PerlTie;
+
+static PerlValue pv_undef_sentinel_; /* defined with the array borrow-reads */
+static const char s_tie_elem_class[] = "\x01TIEELEM";
+typedef struct TieElemProxy {
+    PerlValue  hdr;    /* hdr.blessed_class == s_tie_elem_class */
+    PerlArray *av;
+    PerlHash  *hv;
+    long long  idx;
+    char      *key;
+} TieElemProxy;
+
+static int tie_is_proxy(const PerlValue *obj) {
+    return obj && obj->blessed_class == s_tie_elem_class;
+}
+
+/* Free a scalar-tie object: a real object is a PerlValue, a proxy is ours. */
+static void tie_obj_free(PerlValue *obj) {
+    if (!obj) return;
+    if (tie_is_proxy(obj)) {
+        free(((TieElemProxy *)obj)->key);
+        free(obj);
+        return;
+    }
+    perl_free(obj);
+}
+
+/* obj->meth(argv...) in ctx (0 scalar, 1 list). Returns an owned value; in
+   list context a PERL_LIST_RESULT owning its array. Same argument-freeing
+   contract as tie_call. */
+static PerlValue *tie_callv(PerlValue *obj, const char *meth,
+                            PerlValue **argv, int argc, int ctx) {
+    PerlSubFnCtx fn = obj->blessed_class ? perl_find_method(obj->blessed_class, meth) : NULL;
+    if (!fn || dyn_find_method(obj->blessed_class, meth, 0)) {
+        PerlArray *a = perl_array_new();
+        for (int i = 0; i < argc; i++) perl_array_push(a, argv[i]);
+        perl_push_wantarray(ctx);
+        PerlValue *r = perl_dispatch_method(obj, meth, a);
+        perl_pop_wantarray();
+        return r ? r : perl_alloc_undef();
+    }
+    PerlArray *args = perl_array_new();
+    perl_array_push(args, obj);
+    for (int i = 0; i < argc; i++) perl_array_push(args, argv[i]);
+    PerlValue *r = fn(args, perl_push_wantarray(ctx));
+    perl_pop_wantarray();
+    if (r && r->tag == PERL_LIST_RESULT) {
+        perl_array_free(args);
+        return r;
+    }
+    PerlValue *own = perl_clone(r);
+    int aliased = 0;
+    for (long long i = 0; i < args->len; i++)
+        if (args->elems[i] == r) aliased = 1;
+    if (!aliased) perl_free(r);
+    perl_array_free(args);
+    return own;
+}
+
+static PerlValue *tie_call_idx(PerlValue *obj, const char *meth, long long idx,
+                               PerlValue *v) {
+    PerlValue *ip = perl_alloc_int(idx);
+    PerlValue *argv[2] = { ip, v };
+    PerlValue *r = tie_callv(obj, meth, argv, v ? 2 : 1, 0);
+    perl_free(ip);
+    return r;
+}
+
+static PerlValue *tie_call_key(PerlValue *obj, const char *meth, const char *key,
+                               PerlValue *v) {
+    PerlValue *kp = perl_alloc_string(key);
+    PerlValue *argv[2] = { kp, v };
+    PerlValue *r = tie_callv(obj, meth, argv, v ? 2 : 1, 0);
+    perl_free(kp);
+    return r;
+}
+
+static PerlValue *tie_av_obj(const PerlArray *a) {
+    return (a && a->tie) ? a->tie->obj : NULL;
+}
+
+static PerlValue *tie_hv_obj(const PerlHash *h) {
+    return (h && h->tie) ? h->tie->obj : NULL;
+}
+
+static long long tie_av_size(PerlArray *a) {
+    PerlValue *r = tie_callv(tie_av_obj(a), "FETCHSIZE", NULL, 0, 0);
+    long long n = perl_to_int(r);
+    perl_free(r);
+    return n < 0 ? 0 : n;
+}
+
+/* Perl's negative subscript on a tied array: FETCHSIZE, then count back. */
+static long long tie_av_index(PerlArray *a, long long idx) {
+    return idx < 0 ? idx + tie_av_size(a) : idx;
+}
+
+static PerlValue *tie_new_proxy(PerlArray *av, PerlHash *hv, long long idx,
+                                const char *key) {
+    TieElemProxy *px = calloc(1, sizeof *px);
+    px->hdr.tag = PERL_UNDEF;
+    px->hdr.blessed_class = (char *)s_tie_elem_class;
+    px->av = av;
+    px->hv = hv;
+    px->idx = idx;
+    px->key = key ? strdup(key) : NULL;
+    return (PerlValue *)px;
+}
+
+static void tie_mark_cell(PerlValue *cell, PerlArray *av, PerlHash *hv,
+                          long long idx, const char *key) {
+    if (cell->flags & PV_FLAG_TIED) return;
+    cell->_pad_reserved = (long long)(uintptr_t)tie_new_proxy(av, hv, idx, key);
+    cell->flags |= PV_FLAG_TIED;
+}
+
+/* The tied array's cell for idx (>= 0), created as needed. */
+static PerlValue *tie_av_cell(PerlArray *a, long long idx) {
+    while (idx >= a->cap) {
+        a->cap = a->cap ? a->cap * 2 : 8;
+        a->elems = realloc(a->elems, (size_t)a->cap * sizeof(PerlValue *));
+    }
+    while (a->len <= idx) a->elems[a->len++] = perl_alloc_undef();
+    PerlValue *cell = a->elems[idx];
+    tie_mark_cell(cell, a, NULL, idx, NULL);
+    return cell;
+}
+
+static PerlValue *tie_av_fetch_cell(PerlArray *a, long long idx) {
+    idx = tie_av_index(a, idx);
+    if (idx < 0) return &pv_undef_sentinel_;
+    PerlValue *r = tie_call_idx(tie_av_obj(a), "FETCH", idx, NULL);
+    PerlValue *cell = tie_av_cell(a, idx);
+    tie_scalar_raw_assign(cell, r);
+    perl_free(r);
+    return cell;
+}
+
+static void tie_av_store(PerlArray *a, long long idx, PerlValue *v) {
+    idx = tie_av_index(a, idx);
+    if (idx < 0) return;
+    perl_free(tie_call_idx(tie_av_obj(a), "STORE", idx, v));
+}
+
+/* Drop the cells without telling the tie object (sync / untie). */
+static void tie_av_drop_cells(PerlArray *a, long long from) {
+    for (long long i = a->len - 1; i >= from; i--) perl_free(a->elems[i]);
+    if (a->len > from) a->len = from;
+}
+
+/* A whole-array read of a tied array returns an untied snapshot owned by
+   the tie record: its slots are the array's own element cells, so later
+   reads of the snapshot do not FETCH again, while an alias write
+   (`$_ *= 2 for map ...`, sort/map `$_`) still STOREs through the cell. */
+PerlArray *perl_array_tie_sync(PerlArray *a) {
+    if (!a || !a->tie) return a;
+    long long n = tie_av_size(a);
+    for (long long i = 0; i < n; i++) {
+        PerlValue *r = tie_call_idx(a->tie->obj, "FETCH", i, NULL);
+        PerlValue *cell = tie_av_cell(a, i);
+        tie_scalar_raw_assign(cell, r);
+        perl_free(r);
+    }
+    tie_av_drop_cells(a, n);
+    PerlTie *t = a->tie;
+    if (!t->snap) t->snap = perl_array_new();
+    t->snap->len = 0;
+    for (long long i = 0; i < n; i++) perl_array_push_nc(t->snap, a->elems[i]);
+    return t->snap;
+}
+
+PerlValue *perl_array_get_ref_t(PerlArray *a, long long idx) {
+    if (a && a->tie) return tie_av_fetch_cell(a, idx);
+    return perl_array_get_ref(a, idx);
+}
+
+long long perl_array_len_i64_t(PerlArray *a) {
+    if (a && a->tie) return tie_av_size(a);
+    return a ? a->len : 0;
+}
+
+static PerlValue *tie_hv_cell(PerlHash *h, const char *key) {
+    PerlValue *cell = perl_hash_lvalue_str(h->tie->cache, key);
+    tie_mark_cell(cell, NULL, h, 0, key);
+    return cell;
+}
+
+static PerlValue *tie_hv_fetch_cell(PerlHash *h, const char *key) {
+    PerlValue *r = tie_call_key(h->tie->obj, "FETCH", key, NULL);
+    PerlValue *cell = tie_hv_cell(h, key);
+    tie_scalar_raw_assign(cell, r);
+    perl_free(r);
+    return cell;
+}
+
+/* All keys of a tied hash (FIRSTKEY, NEXTKEY...). Resets the each-iterator. */
+static PerlArray *tie_hv_keys(PerlHash *h) {
+    PerlArray *keys = perl_array_new();
+    PerlValue *k = tie_callv(h->tie->obj, "FIRSTKEY", NULL, 0, 0);
+    while (k && k->tag != PERL_UNDEF) {
+        perl_array_push_nc(keys, k);
+        PerlValue *argv[1] = { k };
+        k = tie_callv(h->tie->obj, "NEXTKEY", argv, 1, 0);
+    }
+    perl_free(k);
+    free(h->tie->iter);
+    h->tie->iter = NULL;
+    return keys;
+}
+
+static PerlValue *tie_wrap_obj(PerlValue *result) {
+    return perl_clone(result);
+}
+
+PerlValue *perl_tie_array(PerlArray *av, PerlArray *args) {
+    if (!av || !args || args->len < 1) return perl_alloc_undef();
+    PerlArray *extra = perl_array_new();
+    for (long long i = 1; i < args->len; i++) perl_array_push(extra, args->elems[i]);
+    PerlValue *result = perl_dispatch_method(args->elems[0], "TIEARRAY", extra);
+    perl_array_free(extra);
+    if (!result || result->tag == PERL_UNDEF) {
+        perl_set_dollar_at_cstr("tie: class has no TIEARRAY");
+        return result ? result : perl_alloc_undef();
+    }
+    if (av->tie) perl_untie_array(av);
+    tie_av_drop_cells(av, 0);
+    av->tie = calloc(1, sizeof(PerlTie));
+    av->tie->obj = tie_wrap_obj(result);
+    return result;
+}
+
+PerlValue *perl_tie_hash(PerlHash *hv, PerlArray *args) {
+    if (!hv || !args || args->len < 1) return perl_alloc_undef();
+    PerlArray *extra = perl_array_new();
+    for (long long i = 1; i < args->len; i++) perl_array_push(extra, args->elems[i]);
+    PerlValue *result = perl_dispatch_method(args->elems[0], "TIEHASH", extra);
+    perl_array_free(extra);
+    if (!result || result->tag == PERL_UNDEF) {
+        perl_set_dollar_at_cstr("tie: class has no TIEHASH");
+        return result ? result : perl_alloc_undef();
+    }
+    if (hv->tie) perl_untie_hash(hv);
+    hv->tie = calloc(1, sizeof(PerlTie));
+    hv->tie->obj = tie_wrap_obj(result);
+    hv->tie->cache = perl_hash_new();
+    return result;
+}
+
+/* Detach the tie (call UNTIE when asked), then drop our object share: the
+   last share runs DESTROY. */
+static void tie_detach(PerlTie *t, int call_untie) {
+    PerlValue *obj = t->obj;
+    if (call_untie && obj && obj->blessed_class &&
+        perl_find_method(obj->blessed_class, "UNTIE"))
+        perl_free(tie_callv(obj, "UNTIE", NULL, 0, 0));
+    if (t->cache) perl_hash_free(t->cache);
+    if (t->snap) perl_array_free_nc(t->snap);
+    free(t->iter);
+    free(t);
+    perl_free(obj);
+}
+
+void perl_untie_array(PerlArray *av) {
+    if (!av || !av->tie) return;
+    PerlTie *t = av->tie;
+    tie_av_drop_cells(av, 0);
+    av->tie = NULL;
+    tie_detach(t, 1);
+}
+
+void perl_untie_hash(PerlHash *hv) {
+    if (!hv || !hv->tie) return;
+    PerlTie *t = hv->tie;
+    hv->tie = NULL;
+    tie_detach(t, 1);
+}
+
+PerlValue *perl_tied_array(PerlArray *av) {
+    return tie_av_obj(av) ? perl_clone(av->tie->obj) : perl_alloc_undef();
+}
+
+PerlValue *perl_tied_hash(PerlHash *hv) {
+    return tie_hv_obj(hv) ? perl_clone(hv->tie->obj) : perl_alloc_undef();
+}
+
+void perl_array_set_last(PerlArray *a, PerlValue *last) {
+    if (!a) return;
+    long long n = perl_to_int(last) + 1;
+    if (n < 0) n = 0;
+    if (a->tie) {
+        PerlValue *np = perl_alloc_int(n);
+        PerlValue *argv[1] = { np };
+        perl_free(tie_callv(a->tie->obj, "STORESIZE", argv, 1, 0));
+        perl_free(np);
+        return;
+    }
+    if (n < a->len) {
+        for (long long i = a->len - 1; i >= n; i--) perl_free(a->elems[i]);
+        a->len = n;
+    } else {
+        perl_array_fill_undef(a, n);
+    }
+}
+
+int perl_array_exists(PerlArray *a, long long idx) {
+    if (!a) return 0;
+    if (a->tie) {
+        idx = tie_av_index(a, idx);
+        if (idx < 0) return 0;
+        PerlValue *r = tie_call_idx(a->tie->obj, "EXISTS", idx, NULL);
+        int t = perl_is_true(r);
+        perl_free(r);
+        return t;
+    }
+    if (idx < 0) idx += a->len;
+    return idx >= 0 && idx < a->len && a->elems[idx] &&
+           a->elems[idx]->tag != PERL_UNDEF;
+}
+
+PerlValue *perl_hash_keys_count(PerlHash *h) {
+    if (h && h->tie) {
+        PerlArray *k = tie_hv_keys(h);
+        long long n = k->len;
+        perl_array_free(k);
+        return perl_alloc_int(n);
+    }
+    return perl_alloc_int(h ? h->size : 0);
+}
+
+/* An element cell's FETCH/STORE goes to its container. Once the container
+   is untied the cell is a plain value. */
+static PerlValue *tie_proxy_call(PerlValue *obj, const char *meth, PerlValue *arg) {
+    TieElemProxy *px = (TieElemProxy *)obj;
+    PerlValue *cobj = px->av ? tie_av_obj(px->av) : tie_hv_obj(px->hv);
+    int fetch = strcmp(meth, "FETCH") == 0;
+    if (!cobj || (!fetch && strcmp(meth, "STORE") != 0))
+        return (fetch || !arg) ? perl_alloc_undef() : perl_clone(arg);
+    /* STORE gets a plain copy of the cell, not the tied cell itself. */
+    PerlValue *val = fetch ? NULL : perl_clone(arg);
+    PerlValue *r = px->av ? tie_call_idx(cobj, meth, px->idx, val)
+                          : tie_call_key(cobj, meth, px->key, val);
+    perl_free(val);
+    return r;
+}
+
 /* perl_free of a tied cell drops its share of the tie object. */
 static void tie_scalar_release(PerlValue *cell) {
     PerlValue *obj = tie_scalar_obj(cell);
     cell->flags &= ~PV_FLAG_TIED;
     cell->_pad_reserved = 0;
-    if (obj) perl_free(obj);
+    if (obj) tie_obj_free(obj);
 }
 
 void perl_untie(PerlValue *var_pv) {
@@ -1695,9 +2060,10 @@ void perl_untie(PerlValue *var_pv) {
         PerlValue *obj = tie_scalar_obj(var_pv);
         var_pv->flags &= ~PV_FLAG_TIED;
         var_pv->_pad_reserved = 0;
-        if (obj->blessed_class && perl_find_method(obj->blessed_class, "UNTIE"))
+        if (!tie_is_proxy(obj) && obj->blessed_class &&
+            perl_find_method(obj->blessed_class, "UNTIE"))
             perl_free(tie_call(obj, "UNTIE", NULL));
-        perl_free(obj);
+        tie_obj_free(obj);
         return;
     }
     PerlValue *cell = tie_handle_cell(var_pv);
@@ -4291,7 +4657,7 @@ void perl_print_string(const char *s) {
 
 /* ── inc/dec ─────────────────────────────────────────────────────────────── */
 
-PerlValue *perl_inc(PerlValue *v) {
+static PerlValue *perl_inc_impl(PerlValue *v) {
     if (v && (v->flags & PV_FLAG_IMMORTAL))
         perl_die_croak("Modification of a read-only value attempted");
     if (v->tag == PERL_FLOAT) { v->fval += 1.0; return v; }
@@ -4352,7 +4718,7 @@ PerlValue *perl_inc(PerlValue *v) {
     return v;
 }
 
-PerlValue *perl_dec(PerlValue *v) {
+static PerlValue *perl_dec_impl(PerlValue *v) {
     if (v && (v->flags & PV_FLAG_IMMORTAL))
         perl_die_croak("Modification of a read-only value attempted");
     if (v->tag == PERL_FLOAT) { v->fval -= 1.0; return v; }
@@ -4370,6 +4736,22 @@ PerlValue *perl_dec(PerlValue *v) {
     return v;
 }
 
+/* A tied cell (scalar tie or a tied container's element) STOREs after an
+   in-place ++/--, unless a scalar-tie RMW bracket owns the STORE. */
+PerlValue *perl_inc(PerlValue *v) {
+    PerlValue *r = perl_inc_impl(v);
+    if (__builtin_expect(v && (v->flags & PV_FLAG_TIED), 0) && v != s_tie_rmw_cell)
+        tie_scalar_store(v);
+    return r;
+}
+
+PerlValue *perl_dec(PerlValue *v) {
+    PerlValue *r = perl_dec_impl(v);
+    if (__builtin_expect(v && (v->flags & PV_FLAG_TIED), 0) && v != s_tie_rmw_cell)
+        tie_scalar_store(v);
+    return r;
+}
+
 /* ── arrays ──────────────────────────────────────────────────────────────── */
 
 PerlArray *perl_array_new(void) {
@@ -4384,6 +4766,12 @@ PerlArray *perl_anon_array_new(void) {
 
 void perl_array_free(PerlArray *a) {
     if (!a) return;
+    if (__builtin_expect(a->tie != NULL, 0)) {
+        PerlTie *t = a->tie;
+        tie_av_drop_cells(a, 0);
+        a->tie = NULL;
+        tie_detach(t, 0);
+    }
     for (long long i = a->len - 1; i >= 0; i--) perl_free(a->elems[i]);
     /* shared arrays have a mutex — clean it up then fall through to pool */
     if (a->mu) { pthread_mutex_destroy(a->mu); free(a->mu); a->mu = NULL; }
@@ -4392,12 +4780,32 @@ void perl_array_free(PerlArray *a) {
 
 void perl_array_clear(PerlArray *a) {
     if (!a) return;
+    if (__builtin_expect(a->tie != NULL, 0)) {
+        perl_free(tie_callv(a->tie->obj, "CLEAR", NULL, 0, 0));
+        return;
+    }
     for (long long i = a->len - 1; i >= 0; i--) perl_free(a->elems[i]);
     a->len = 0;
 }
 
 void perl_array_replace(PerlArray *dst, PerlArray *src) {
     if (!dst) return;
+    if (__builtin_expect(dst->tie != NULL, 0)) {
+        /* perl: CLEAR, EXTEND n, STORE 0..n-1. src may be dst itself. */
+        PerlArray *vals = perl_array_new();
+        if (src) perl_array_extend(vals, src);
+        perl_free(tie_callv(dst->tie->obj, "CLEAR", NULL, 0, 0));
+        if (vals->len > 0) {
+            PerlValue *np = perl_alloc_int(vals->len);
+            PerlValue *argv[1] = { np };
+            perl_free(tie_callv(dst->tie->obj, "EXTEND", argv, 1, 0));
+            perl_free(np);
+            for (long long i = 0; i < vals->len; i++)
+                tie_av_store(dst, i, vals->elems[i]);
+        }
+        perl_array_free(vals);
+        return;
+    }
     perl_array_clear(dst);
     if (src) perl_array_extend(dst, src);
 }
@@ -4419,6 +4827,11 @@ void perl_lock_array(PerlArray *a) {
 }
 
 void perl_array_push(PerlArray *a, PerlValue *v) {
+    if (__builtin_expect(a->tie != NULL, 0)) {
+        PerlValue *argv[1] = { v };
+        perl_free(tie_callv(a->tie->obj, "PUSH", argv, 1, 0));
+        return;
+    }
     if (a->len == a->cap) {
         a->cap *= 2;
         a->elems = realloc(a->elems, a->cap * sizeof(PerlValue *));
@@ -4468,11 +4881,18 @@ void perl_array_free_nc(PerlArray *a) {
 }
 
 PerlValue *perl_array_pop(PerlArray *a) {
+    if (__builtin_expect(a->tie != NULL, 0))
+        return tie_callv(a->tie->obj, "POP", NULL, 0, 0);
     if (a->len == 0) return perl_alloc_undef();
     return a->elems[--a->len];
 }
 
 PerlValue *perl_array_get(PerlArray *a, long long idx) {
+    if (__builtin_expect(a->tie != NULL, 0)) {
+        idx = tie_av_index(a, idx);
+        if (idx < 0) return perl_alloc_undef();
+        return tie_call_idx(a->tie->obj, "FETCH", idx, NULL);
+    }
     if (idx < 0) idx += a->len;
     if (idx < 0 || idx >= a->len) return perl_alloc_undef();
     return perl_clone(a->elems[idx]);
@@ -4510,7 +4930,7 @@ static void die_noncreatable_array(long long idx, const char *file, int line) {
 
 void perl_array_check_store(PerlArray *a, long long idx,
                             const char *file, int line) {
-    if (!a) return;
+    if (!a || a->tie) return;
     if (idx < 0 && idx + a->len < 0)
         die_noncreatable_array(idx, file, line);
 }
@@ -4518,6 +4938,7 @@ void perl_array_check_store(PerlArray *a, long long idx,
 static void perl_array_set_impl(PerlArray *a, long long idx, PerlValue *v,
                                 const char *file, int line) {
     if (!a) return;
+    if (__builtin_expect(a->tie != NULL, 0)) { tie_av_store(a, idx, v); return; }
     if (idx < 0) {
         if (idx + a->len < 0)
             die_noncreatable_array(idx, file, line);
@@ -4563,7 +4984,7 @@ void perl_array_set_loc(PerlArray *a, long long idx, PerlValue *v,
 /* Stage 46 (mappar): pre-size a result array with undef slots so parallel
    workers can perl_array_set disjoint indices without realloc/len races. */
 void perl_array_fill_undef(PerlArray *a, long long n) {
-    if (!a || n <= 0) return;
+    if (!a || n <= 0 || a->tie) return;
     if (n <= a->len) return;
     if (a->cap <= 0) a->cap = 8;
     while (a->cap < n) {
@@ -4579,6 +5000,11 @@ void perl_array_fill_undef(PerlArray *a, long long n) {
    elements so `delete $a[-1]` / `delete @a[N]` at the end shrinks @a. */
 PerlValue *perl_array_delete(PerlArray *a, long long idx) {
     if (!a) return perl_alloc_undef();
+    if (__builtin_expect(a->tie != NULL, 0)) {
+        idx = tie_av_index(a, idx);
+        if (idx < 0) return perl_alloc_undef();
+        return tie_call_idx(a->tie->obj, "DELETE", idx, NULL);
+    }
     if (idx < 0) idx += a->len;
     if (idx < 0 || idx >= a->len) return perl_alloc_undef();
     PerlValue *old = perl_clone(a->elems[idx]);
@@ -4597,6 +5023,7 @@ PerlValue *perl_array_delete(PerlArray *a, long long idx) {
    when out of range — same autoviv rules as assignment to $a[idx]. */
 PerlValue *perl_array_lvalue(PerlArray *a, long long idx) {
     if (!a) return perl_alloc_undef();
+    if (__builtin_expect(a->tie != NULL, 0)) return tie_av_fetch_cell(a, idx);
     if (idx < 0) idx += a->len;
     if (idx < 0) return perl_alloc_undef();
     while (idx >= a->cap) {
@@ -4622,6 +5049,7 @@ HOTX void perl_array_update_float(PerlArray *a, long long idx, double f) {
 }
 
  PerlValue *perl_array_len(PerlArray *a) {
+     if (__builtin_expect(a->tie != NULL, 0)) return perl_alloc_int(tie_av_size(a));
      return perl_alloc_int(a->len);
  }
 
@@ -4635,6 +5063,7 @@ HOTX void perl_array_update_float(PerlArray *a, long long idx, double f) {
 
  /* F64 fast path: return array length as a bare double (no PV boxing). */
 double perl_array_len_f64(PerlArray *a) {
+    if (__builtin_expect(a->tie != NULL, 0)) return (double)tie_av_size(a);
     return (double)a->len;
 }
 
@@ -4642,7 +5071,12 @@ long long perl_array_len_i64(PerlArray *a) {
     return a ? a->len : 0;
 }
 
+static void tie_av_push_list(PerlArray *dst, PerlArray *vals) {
+    perl_free(tie_callv(dst->tie->obj, "PUSH", vals->elems, (int)vals->len, 0));
+}
+
 void perl_array_extend(PerlArray *dst, PerlArray *src) {
+    if (__builtin_expect(dst->tie != NULL, 0)) { tie_av_push_list(dst, src); return; }
     for (long long i = 0; i < src->len; i++)
         perl_array_push(dst, src->elems[i]);
 }
@@ -4664,6 +5098,20 @@ void perl_array_extend_from(PerlArray *dst, PerlArray *src, long long start) {
 }
 
   void perl_array_extend_hash(PerlArray *dst, PerlHash *h) {
+    if (__builtin_expect(h->tie != NULL, 0)) {
+        /* perl: every key first, then FETCH each. */
+        PerlArray *keys = tie_hv_keys(h);
+        for (long long i = 0; i < keys->len; i++) {
+            char *ks = perl_to_string_dup(keys->elems[i]);
+            PerlValue *v = tie_call_key(h->tie->obj, "FETCH", ks, NULL);
+            free(ks);
+            perl_array_push(dst, keys->elems[i]);
+            perl_array_push(dst, v);
+            perl_free(v);
+        }
+        perl_array_free(keys);
+        return;
+    }
     for (int i = 0; i < PERL_HASH_BUCKETS; i++) {
         for (PerlHashEntry *e = h->buckets[i]; e; e = e->next) {
             PerlValue *kv = perl_alloc_string(e->key);
@@ -4678,6 +5126,16 @@ void perl_array_extend_from(PerlArray *dst, PerlArray *src, long long start) {
    If pv is not PERL_LIST_RESULT, push pv as a single element. */
 void perl_array_push_list_or_scalar(PerlArray *dst, PerlValue *pv) {
     if (!pv) return;
+    if (__builtin_expect(dst->tie != NULL, 0)) {
+        if (pv->tag == PERL_LIST_RESULT && pv->pval) {
+            tie_av_push_list(dst, (PerlArray *)pv->pval);
+            perl_free(pv);
+        } else {
+            PerlValue *argv[1] = { pv };
+            perl_free(tie_callv(dst->tie->obj, "PUSH", argv, 1, 0));
+        }
+        return;
+    }
     if (pv->tag == PERL_LIST_RESULT && pv->pval) {
         PerlArray *av = (PerlArray *)pv->pval;
         for (long long i = 0; i < av->len; i++)
@@ -4704,6 +5162,8 @@ void perl_array_sort_str(PerlArray *a) {
 }
 
 PerlValue *perl_array_shift(PerlArray *a) {
+    if (__builtin_expect(a->tie != NULL, 0))
+        return tie_callv(a->tie->obj, "SHIFT", NULL, 0, 0);
     if (a->len == 0) return perl_alloc_undef();
     PerlValue *v = a->elems[0];
     memmove(a->elems, a->elems + 1, (size_t)(a->len - 1) * sizeof(PerlValue *));
@@ -4712,6 +5172,11 @@ PerlValue *perl_array_shift(PerlArray *a) {
 }
 
 void perl_array_unshift(PerlArray *a, PerlValue *v) {
+    if (__builtin_expect(a->tie != NULL, 0)) {
+        PerlValue *argv[1] = { v };
+        perl_free(tie_callv(a->tie->obj, "UNSHIFT", argv, 1, 0));
+        return;
+    }
     if (a->len == a->cap) {
         a->cap *= 2;
         a->elems = realloc(a->elems, (size_t)a->cap * sizeof(PerlValue *));
@@ -4719,6 +5184,20 @@ void perl_array_unshift(PerlArray *a, PerlValue *v) {
     memmove(a->elems + 1, a->elems, (size_t)a->len * sizeof(PerlValue *));
     a->elems[0] = perl_clone(v);
     a->len++;
+}
+
+PerlValue *perl_array_len_raw(PerlArray *a) {
+    return perl_alloc_int(a ? a->len : 0);
+}
+
+void perl_array_unshift_list(PerlArray *a, PerlArray *vals) {
+    if (!a || !vals) return;
+    if (__builtin_expect(a->tie != NULL, 0)) {
+        perl_free(tie_callv(a->tie->obj, "UNSHIFT", vals->elems, (int)vals->len, 0));
+        return;
+    }
+    for (long long i = vals->len - 1; i >= 0; i--)
+        perl_array_unshift(a, vals->elems[i]);
 }
 
 /* ── string builtins ─────────────────────────────────────────────────────── */
@@ -5136,6 +5615,11 @@ PerlHash *perl_anon_hash_new(void) {
 
 void perl_hash_free(PerlHash *h) {
     if (!h) return;
+    if (__builtin_expect(h->tie != NULL, 0)) {
+        PerlTie *t = h->tie;
+        h->tie = NULL;
+        tie_detach(t, 0);
+    }
     for (int i = 0; i < PERL_HASH_BUCKETS; i++) {
         PerlHashEntry *e = h->buckets[i];
         while (e) {
@@ -5157,6 +5641,15 @@ void perl_hash_free(PerlHash *h) {
 
 void perl_hash_clear(PerlHash *h) {
     if (!h) return;
+    if (__builtin_expect(h->tie != NULL, 0)) {
+        /* perl clears the hash's own storage too: untie then shows it empty */
+        perl_free(tie_callv(h->tie->obj, "CLEAR", NULL, 0, 0));
+        PerlTie *t = h->tie;
+        h->tie = NULL;
+        perl_hash_clear(h);
+        h->tie = t;
+        return;
+    }
     for (int i = 0; i < PERL_HASH_BUCKETS; i++) {
         PerlHashEntry *e = h->buckets[i];
         while (e) {
@@ -5231,6 +5724,11 @@ static PerlHashEntry *hash_find(PerlHash *h, const char *key) {
 
 PerlValue *perl_hash_get_sv(PerlHash *h, PerlValue *key) {
     char *ks = perl_to_string_dup(key);
+    if (__builtin_expect(h->tie != NULL, 0)) {
+        PerlValue *r = tie_call_key(h->tie->obj, "FETCH", ks, NULL);
+        free(ks);
+        return r;
+    }
     if (h->lock) hu_check_read(h, ks);
     PerlHashEntry *e = hash_find(h, ks);
     free(ks);
@@ -5241,6 +5739,11 @@ PerlValue *perl_hash_get_sv(PerlHash *h, PerlValue *key) {
  * Valid until the hash is next modified. Never call perl_free on the result. */
 HOTX PerlValue *perl_hash_get_sv_ref(PerlHash *h, PerlValue *key) {
     char *ks = perl_to_string_dup(key);
+    if (__builtin_expect(h->tie != NULL, 0)) {
+        PerlValue *c = tie_hv_fetch_cell(h, ks);
+        free(ks);
+        return c;
+    }
     if (h->lock) hu_check_read(h, ks);
     PerlHashEntry *e = hash_find(h, ks);
     free(ks);
@@ -5249,6 +5752,7 @@ HOTX PerlValue *perl_hash_get_sv_ref(PerlHash *h, PerlValue *key) {
 
 /* Constant-key variants: key is a C string literal — no strdup/free needed. */
 HOTX PerlValue *perl_hash_get_str_ref(PerlHash *h, const char *key) {
+    if (__builtin_expect(h->tie != NULL, 0)) return tie_hv_fetch_cell(h, key);
     if (h->lock) hu_check_read(h, key);
     PerlHashEntry *e = hash_find(h, key);
     return e ? e->val : &pv_undef_sentinel_;
@@ -5256,6 +5760,11 @@ HOTX PerlValue *perl_hash_get_str_ref(PerlHash *h, const char *key) {
 
 void perl_hash_set_sv(PerlHash *h, PerlValue *key, PerlValue *val) {
     char *ks = perl_to_string_dup(key);
+    if (__builtin_expect(h->tie != NULL, 0)) {
+        perl_free(tie_call_key(h->tie->obj, "STORE", ks, val));
+        free(ks);
+        return;
+    }
     unsigned int b = hash_str(ks);
     PerlHashEntry *e = hash_find(h, ks);
     if (h->lock) hu_check_write(h, ks, e);
@@ -5284,6 +5793,10 @@ void perl_hash_set_sv(PerlHash *h, PerlValue *key, PerlValue *val) {
 }
 
 HOTX void perl_hash_set_str(PerlHash *h, const char *key, PerlValue *val) {
+    if (__builtin_expect(h->tie != NULL, 0)) {
+        perl_free(tie_call_key(h->tie->obj, "STORE", key, val));
+        return;
+    }
     unsigned int b = hash_str(key);
     PerlHashEntry *e = hash_find(h, key);
     if (h->lock) hu_check_write(h, key, e);
@@ -5305,20 +5818,34 @@ HOTX void perl_hash_set_str(PerlHash *h, const char *key, PerlValue *val) {
     if (h == s_sig_hash) perl_sig_install(key, hash_find(h, key)->val);
 }
 
+static int tie_hv_exists(PerlHash *h, const char *key) {
+    PerlValue *r = tie_call_key(h->tie->obj, "EXISTS", key, NULL);
+    int t = perl_is_true(r);
+    perl_free(r);
+    return t;
+}
+
 int perl_hash_exists_sv(PerlHash *h, PerlValue *key) {
     char *ks = perl_to_string_dup(key);
+    if (__builtin_expect(h->tie != NULL, 0)) {
+        int t = tie_hv_exists(h, ks);
+        free(ks);
+        return t;
+    }
     int r = hash_find(h, ks) != NULL;
     free(ks);
     return r;
 }
 
 HOTX int perl_hash_exists_str(PerlHash *h, const char *key) {
+    if (__builtin_expect(h->tie != NULL, 0)) return tie_hv_exists(h, key);
     return hash_find(h, key) != NULL;
 }
 
 /* Return a writable pointer to $h{key}, creating an undef slot if missing.
    Unlike perl_hash_get_str_ref, never returns the read-only sentinel. */
 PerlValue *perl_hash_lvalue_str(PerlHash *h, const char *key) {
+    if (__builtin_expect(h->tie != NULL, 0)) return tie_hv_fetch_cell(h, key);
     PerlHashEntry *e = hash_find(h, key);
     if (h->lock) hu_check_write(h, key, e);
     if (e) return e->val;
@@ -5340,7 +5867,36 @@ PerlValue *perl_hash_lvalue_sv(PerlHash *h, PerlValue *key) {
 
 /* Ensure $h{key} holds a hash ref; create one if missing/undef.  Return the
    inner PerlHash* so the caller can set a subkey without a second lookup. */
+/* Autovivify through a tied container: FETCH the element; a ref of the
+   wanted kind gives its referent, anything else gets a fresh anonymous
+   container STOREd in its place. The fetched copy is dropped only when the
+   tie object kept its own reference (refcount > 1). */
+static void *tie_autoviv(PerlArray *av, PerlHash *hv, long long idx,
+                         const char *key, int want_hash) {
+    PerlValue *obj = av ? av->tie->obj : hv->tie->obj;
+    if (av) idx = tie_av_index(av, idx);
+    PerlValue *v = av ? tie_call_idx(obj, "FETCH", idx, NULL)
+                      : tie_call_key(obj, "FETCH", key, NULL);
+    int tag = want_hash ? PERL_REF_HASH : PERL_REF_ARRAY;
+    if (v && v->tag == tag && v->pval) {
+        void *inner = v->pval;
+        int rc = want_hash ? ((PerlHash *)inner)->refcount : ((PerlArray *)inner)->refcount;
+        if (rc > 1) perl_free(v);
+        return inner;
+    }
+    perl_free(v);
+    void *inner;
+    PerlValue *ref;
+    if (want_hash) { PerlHash *h = perl_anon_hash_new(); inner = h; ref = perl_ref_hash(h); }
+    else { PerlArray *a = perl_anon_array_new(); inner = a; ref = perl_ref_array(a); }
+    if (av) perl_free(tie_call_idx(obj, "STORE", idx, ref));
+    else    perl_free(tie_call_key(obj, "STORE", key, ref));
+    perl_free(ref);
+    return inner;
+}
+
 PerlHash *perl_hash_autoviv_hash(PerlHash *h, const char *key) {
+    if (__builtin_expect(h->tie != NULL, 0)) return tie_autoviv(NULL, h, 0, key, 1);
     PerlHashEntry *e = hash_find(h, key);
     if (e) {
         if (e->val->tag == PERL_REF_HASH) return (PerlHash *)e->val->pval;
@@ -5373,6 +5929,7 @@ PerlArray *perl_hash_autoviv_array_sv(PerlHash *h, PerlValue *key) {
 
 /* Ensure $h{key} holds an array ref; create one if missing/undef. */
 PerlArray *perl_hash_autoviv_array(PerlHash *h, const char *key) {
+    if (__builtin_expect(h->tie != NULL, 0)) return tie_autoviv(NULL, h, 0, key, 0);
     PerlHashEntry *e = hash_find(h, key);
     if (e) {
         /* D208: route rows/pairs through the canonical conversion — a
@@ -5426,6 +5983,7 @@ PerlArray *perl_hash_autoviv_array(PerlHash *h, const char *key) {
 
 /* Ensure $a[idx] holds a hash ref; create one if missing/undef. */
 PerlHash *perl_array_autoviv_hash(PerlArray *a, long long idx) {
+    if (__builtin_expect(a->tie != NULL, 0)) return tie_autoviv(a, NULL, idx, NULL, 1);
     long long i = idx < 0 ? idx + a->len : idx;
     if (i >= 0 && i < a->len && a->elems[i]->tag == PERL_REF_HASH)
         return (PerlHash *)a->elems[i]->pval;
@@ -5438,6 +5996,7 @@ PerlHash *perl_array_autoviv_hash(PerlArray *a, long long idx) {
 
 /* Ensure $a[idx] holds an array ref; create one if missing/undef. */
 PerlArray *perl_array_autoviv_array(PerlArray *a, long long idx) {
+    if (__builtin_expect(a->tie != NULL, 0)) return tie_autoviv(a, NULL, idx, NULL, 0);
     long long i = idx < 0 ? idx + a->len : idx;
     if (i >= 0 && i < a->len && a->elems[i]->tag == PERL_REF_ARRAY)
         return (PerlArray *)a->elems[i]->pval;
@@ -5499,6 +6058,7 @@ PerlArray *perl_array_autoviv_array_from_scalar(PerlValue **slot, long long idx)
  * hash-key access where the caller provides the parent hash and key,
  * and wants an ARRAY ref (not hash). */
 PerlArray *perl_hash_autoviv_array_idx(PerlHash *parent, const char *key) {
+    if (__builtin_expect(parent->tie != NULL, 0)) return tie_autoviv(NULL, parent, 0, key, 0);
     PerlHashEntry *e = hash_find(parent, key);
     if (e) {
         PerlValue **slot = &e->val;
@@ -5558,6 +6118,7 @@ PerlArray *perl_hash_autoviv_array_idx_sv(PerlHash *parent, PerlValue *key_pv) {
  * array-index access where the caller provides the parent array and
  * index, and wants a HASH ref (not array). */
 PerlHash *perl_array_autoviv_hash_idx(PerlArray *parent, long long idx) {
+    if (__builtin_expect(parent->tie != NULL, 0)) return tie_autoviv(parent, NULL, idx, NULL, 1);
     long long i = idx < 0 ? idx + parent->len : idx;
     if (i < 0 || i >= parent->len) {
         while ((long long)parent->len <= i)
@@ -5604,6 +6165,7 @@ PerlHash *perl_array_autoviv_hash_idx(PerlArray *parent, long long idx) {
  * index.  Returns the inner array ref.  The caller must store the
  * result back into the parent array if a new container was created. */
 PerlArray *perl_array_autoviv_array_idx(PerlArray *parent, long long idx) {
+    if (__builtin_expect(parent->tie != NULL, 0)) return tie_autoviv(parent, NULL, idx, NULL, 0);
     long long i = idx < 0 ? idx + parent->len : idx;
     if (i < 0 || i >= parent->len) {
         /* Index out of bounds — create undef slot, then autoviv */
@@ -5617,6 +6179,7 @@ PerlArray *perl_array_autoviv_array_idx(PerlArray *parent, long long idx) {
 /* Convenience: same as perl_array_autoviv_array_from_scalar but for
  * hash-key access where the caller provides the parent hash and key. */
 PerlHash *perl_hash_autoviv_hash_idx(PerlHash *parent, const char *key) {
+    if (__builtin_expect(parent->tie != NULL, 0)) return tie_autoviv(NULL, parent, 0, key, 1);
     PerlHashEntry *e = hash_find(parent, key);
     if (e) {
         PerlValue **slot = &e->val;
@@ -5759,6 +6322,7 @@ void perl_array_assign_slice(PerlArray *a, PerlArray *indices, PerlArray *vals) 
 }
 
 PerlValue *perl_hash_delete_str(PerlHash *h, const char *key) {
+    if (__builtin_expect(h->tie != NULL, 0)) return tie_call_key(h->tie->obj, "DELETE", key, NULL);
     unsigned int b = hash_str(key);
     PerlHashEntry **pp = &h->buckets[b];
     while (*pp) {
@@ -5777,6 +6341,11 @@ PerlValue *perl_hash_delete_str(PerlHash *h, const char *key) {
 
 PerlValue *perl_hash_delete_sv(PerlHash *h, PerlValue *key) {
     char *ks = perl_to_string_dup(key);
+    if (__builtin_expect(h->tie != NULL, 0)) {
+        PerlValue *r = tie_call_key(h->tie->obj, "DELETE", ks, NULL);
+        free(ks);
+        return r;
+    }
     unsigned int b = hash_str(ks);
     PerlHashEntry **pp = &h->buckets[b];
     while (*pp) {
@@ -5796,6 +6365,7 @@ PerlValue *perl_hash_delete_sv(PerlHash *h, PerlValue *key) {
 }
 
 PerlArray *perl_hash_keys(PerlHash *h) {
+    if (__builtin_expect(h->tie != NULL, 0)) return tie_hv_keys(h);
     PerlArray *a = perl_array_new();
     for (int i = 0; i < PERL_HASH_BUCKETS; i++) {
         for (PerlHashEntry *e = h->buckets[i]; e; e = e->next) {
@@ -5832,12 +6402,23 @@ PerlArray *perl_array_slice(PerlArray *a, PerlArray *idxs) {
     PerlArray *result = perl_array_new();
     for (long long i = 0; i < idxs->len; i++) {
         long long idx = perl_to_int(idxs->elems[i]);
-        perl_array_push(result, perl_array_get_ref(a, idx));
+        perl_array_push(result, perl_array_get_ref_t(a, idx));
     }
     return result;
 }
 
 PerlArray *perl_hash_values(PerlHash *h) {
+    if (__builtin_expect(h->tie != NULL, 0)) {
+        PerlArray *keys = tie_hv_keys(h);
+        PerlArray *vals = perl_array_new();
+        for (long long i = 0; i < keys->len; i++) {
+            char *ks = perl_to_string_dup(keys->elems[i]);
+            perl_array_push_nc(vals, tie_call_key(h->tie->obj, "FETCH", ks, NULL));
+            free(ks);
+        }
+        perl_array_free(keys);
+        return vals;
+    }
     PerlArray *a = perl_array_new();
     for (int i = 0; i < PERL_HASH_BUCKETS; i++) {
         for (PerlHashEntry *e = h->buckets[i]; e; e = e->next)
@@ -5847,6 +6428,18 @@ PerlArray *perl_hash_values(PerlHash *h) {
 }
 
 PerlValue *perl_hash_size(PerlHash *h) {
+    if (h && h->tie) {
+        /* scalar(%h): SCALAR, else whether FIRSTKEY finds a key. */
+        PerlValue *obj = h->tie->obj;
+        if (obj->blessed_class && perl_find_method(obj->blessed_class, "SCALAR"))
+            return tie_callv(obj, "SCALAR", NULL, 0, 0);
+        PerlValue *k = tie_callv(obj, "FIRSTKEY", NULL, 0, 0);
+        int any = k && k->tag != PERL_UNDEF;
+        perl_free(k);
+        free(h->tie->iter);
+        h->tie->iter = NULL;
+        return perl_alloc_int(any);
+    }
     return perl_alloc_int(h ? h->size : 0);
 }
 
@@ -12854,6 +13447,21 @@ PerlArray *perl_regex_match_all(PerlValue *str, const char *pattern, const char 
 
 PerlArray *perl_splice(PerlArray *arr, PerlValue *off_pv, PerlValue *len_pv, PerlArray *repl) {
     if (!arr) return perl_array_new();
+    if (__builtin_expect(arr->tie != NULL, 0)) {
+        /* SPLICE(off, len, LIST); perl passes what the caller gave. */
+        PerlArray *argv = perl_array_new();
+        long long off = (off_pv && off_pv->tag != PERL_UNDEF) ? perl_to_int(off_pv) : 0;
+        if (off < 0) off += tie_av_size(arr);
+        long long len = (len_pv && len_pv->tag != PERL_UNDEF) ? perl_to_int(len_pv)
+                                                              : tie_av_size(arr) - off;
+        PerlValue *op = perl_alloc_int(off), *lp = perl_alloc_int(len);
+        perl_array_push_nc(argv, op);
+        perl_array_push_nc(argv, lp);
+        if (repl) perl_array_extend(argv, repl);
+        PerlValue *r = tie_callv(arr->tie->obj, "SPLICE", argv->elems, (int)argv->len, 1);
+        perl_array_free(argv);
+        return perl_unwrap_list_return(r);
+    }
 
     long long off = (off_pv && off_pv->tag != PERL_UNDEF) ? perl_to_int(off_pv) : 0;
     if (off < 0) off = arr->len + off;
@@ -19990,6 +20598,26 @@ PerlValue *perl_truncate_fh(PerlValue *fh_or_path, PerlValue *len) {
 PerlArray *perl_each_hash(PerlHash *h) {
     PerlArray *out = perl_array_new();
     if (!h) return out;
+    if (h->tie) {
+        PerlTie *t = h->tie;
+        PerlValue *k;
+        if (!t->iter) {
+            k = tie_callv(t->obj, "FIRSTKEY", NULL, 0, 0);
+        } else {
+            PerlValue *last = perl_alloc_string(t->iter);
+            PerlValue *argv[1] = { last };
+            k = tie_callv(t->obj, "NEXTKEY", argv, 1, 0);
+            perl_free(last);
+        }
+        free(t->iter);
+        t->iter = NULL;
+        if (!k || k->tag == PERL_UNDEF) { perl_free(k); return out; }
+        t->iter = perl_to_string_dup(k);
+        PerlValue *v = tie_call_key(t->obj, "FETCH", t->iter, NULL);
+        perl_array_push_nc(out, k);
+        perl_array_push_nc(out, v);
+        return out;
+    }
     static struct { PerlHash *h; int bucket; int chain; } iters[256];
     static int niters = 0;
     int idx = -1;

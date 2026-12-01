@@ -40,3 +40,6 @@ test_simple_func
 test_shared_simple
 test_shared_semantics
 test_working
+
+# Claude Code agent worktrees
+.claude/worktrees/

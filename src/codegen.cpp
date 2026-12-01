@@ -276,6 +276,24 @@ static bool hasScalarTieStmt(const Node &n) {
     return false;
 }
 
+/* True if the program ties an array or hash (`tie @a`, `tie %$h`, ...). */
+static bool hasContainerTieStmt(const Node &n) {
+    if (n.kind == NK::TieStmt && (n.ival == 1 || n.ival == 2)) return true;
+    if (n.left && hasContainerTieStmt(*n.left)) return true;
+    if (n.right && hasContainerTieStmt(*n.right)) return true;
+    if (n.cond && hasContainerTieStmt(*n.cond)) return true;
+    if (n.body && hasContainerTieStmt(*n.body)) return true;
+    if (n.init && hasContainerTieStmt(*n.init)) return true;
+    if (n.step && hasContainerTieStmt(*n.step)) return true;
+    if (n.contBlock && hasContainerTieStmt(*n.contBlock)) return true;
+    for (auto &b : n.branches) {
+        if (b.cond && hasContainerTieStmt(*b.cond)) return true;
+        if (b.body && hasContainerTieStmt(*b.body)) return true;
+    }
+    for (auto &a : n.args) if (a && hasContainerTieStmt(*a)) return true;
+    return false;
+}
+
 /* True if this subtree contains `eval EXPR` (NK::Call named eval). Named
    SubDef bodies are skipped — they compile as their own functions. AnonSub
    is recursed into so an outer `my` that a nested closure eval's is boxed. */
@@ -1322,6 +1340,20 @@ RT("perl_clear_named_captures", voidTy);
     RT("perl_cond_signal",        voidTy, pv);
     RT("perl_cond_broadcast",     voidTy, pv);
     RT("perl_tie",                pv, av, i32);
+    RT("perl_tie_array",          pv, av, av);
+    RT("perl_tie_hash",           pv, av, av);
+    RT("perl_untie_array",        voidTy, av);
+    RT("perl_untie_hash",         voidTy, av);
+    RT("perl_tied_array",         pv, av);
+    RT("perl_tied_hash",          pv, av);
+    RT("perl_array_tie_sync",     av, av);
+    RT("perl_array_get_ref_t",    pv, av, i64);
+    RT("perl_array_len_i64_t",    i64, av);
+    RT("perl_array_set_last",     voidTy, av, pv);
+    RT("perl_array_exists",       i32, av, i64);
+    RT("perl_hash_keys_count",    pv, av);
+    RT("perl_array_unshift_list", voidTy, av, av);
+    RT("perl_array_len_raw",      pv, av);
     RT("perl_untie",              voidTy, pv);
     /* Phase 3: atomic primitives for shared scalars.  perl_atomic_load
        takes a pv and returns the same pointer (the load is the
@@ -1796,6 +1828,14 @@ void CodeGen::declareHash(const std::string &nm, Value *ptr) {
 
 Value *CodeGen::callRT(const std::string &nm,
                        std::initializer_list<Value *> args) {
+    /* A tie program reads array elements and lengths through variants that
+       may call FETCH/FETCHSIZE (the originals are memory(read)). */
+    if (hasContainerTie_) {
+        if (nm == "perl_array_get_ref")
+            return builder_.CreateCall(getRTFunc("perl_array_get_ref_t"), SmallVector<Value*>(args));
+        if (nm == "perl_array_len_i64")
+            return builder_.CreateCall(getRTFunc("perl_array_len_i64_t"), SmallVector<Value*>(args));
+    }
     auto *fn = getRTFunc(nm);
     SmallVector<Value*> av(args);
     return builder_.CreateCall(fn, av);
@@ -1950,7 +1990,11 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         return av;
     }
     if (n.kind == NK::ArrayVar) {
-        return lookupArray(n.name);
+        Value *av = lookupArray(n.name);
+        /* A whole tied array read: FETCHSIZE, FETCH each into its cells. */
+        if (av && hasContainerTie_ && !noTieSync_)
+            av = callRT("perl_array_tie_sync", {av});
+        return av;
     }
     /* D111: a bare %hash in list context flattens to a (key, value, ...)
        list — e.g. `my %c = %h;`, `my @flat = %h;`, `(%defaults,
@@ -2412,13 +2456,13 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
             Value *copy = callRT("perl_sort_str_asc", {av}); return copy;
         }
     }
-    if (n.kind == NK::DerefArray) {
+    if (n.kind == NK::DerefArray ||
+        (n.kind == NK::PostfixDeref && n.sval == "all_array")) {
         Value *ref = emitExpr(*n.left);
-        return callRT("perl_deref_array", {ref});
-    }
-    if (n.kind == NK::PostfixDeref && n.sval == "all_array") {
-        Value *ref = emitExpr(*n.left);
-        return callRT("perl_deref_array", {ref});
+        Value *av = callRT("perl_deref_array", {ref});
+        if (hasContainerTie_ && !noTieSync_)
+            av = callRT("perl_array_tie_sync", {av});
+        return av;
     }
     /* NK::AnonArray is a scalar (array ref) — do not flatten it as a list.
        Callers that get nullptr will use emitExpr() which returns perl_ref_array(). */
@@ -3563,6 +3607,8 @@ bool CodeGen::isOwnedTemp(llvm::Value *v) {
         "perl_alloc_bool",
         "perl_open_fh", "perl_open2_fh", "perl_closedir_fh",  /* 1 / undef */
         "perl_tie", "perl_tied",   /* the TIE* object: fresh, caller owns */
+        "perl_tie_array", "perl_tie_hash", "perl_tied_array", "perl_tied_hash",
+        "perl_hash_keys_count",
         /* single-arg math/string builtins */
         "perl_alloc_flat_array", "perl_alloc_float_pair", "perl_repeat_flat_array", "perl_flat_fill_pair",
         "perl_abs_val", "perl_int_trunc", "perl_sqrt_val",
@@ -7421,6 +7467,16 @@ void CodeGen::compile(const Node &program, const std::string &modName,
     undeclArrayCache_.clear();
     undeclHashCache_.clear();
     hasScalarTie_ = hasScalarTieStmt(program);
+    /* A tied array/hash must go through the runtime for every element op:
+       the stages below load elems/len inline or run bodies on worker
+       threads (which must not call tie methods). */
+    hasContainerTie_ = hasContainerTieStmt(program);
+    if (hasContainerTie_)
+        for (const char *st : {"autopar", "mappar", "sortpar", "outerpar",
+                               "cplxrow", "st41", "st39", "packflat",
+                               "flatdouble", "stage31", "allflat", "stage23",
+                               "loopvec", "fkifconv", "rawidx"})
+            disabledStages_.insert(st);
     dynamicGlobAssign_ = false;
     dynamicCodeRef_ = false;
     collectSubDefs(program, subs_);
@@ -11458,7 +11514,7 @@ static bool hasWantarrayOrUserCall(const Node &n) {
         NK lk = n.left->kind;
         if (lk == NK::ArrayLit || lk == NK::ArrayVar || lk == NK::MapFunc ||
             lk == NK::GrepFunc || lk == NK::SortFunc || lk == NK::DerefArray ||
-            lk == NK::ReverseFunc) return true;
+            lk == NK::ReverseFunc || lk == NK::SpliceFunc) return true;
     }
     /* D115: bare `return;` (no expression) also reads the wantarray
        stack now, to decide between an empty list and undef — without
@@ -11468,7 +11524,8 @@ static bool hasWantarrayOrUserCall(const Node &n) {
     if (n.kind == NK::Return && !n.left) return true;
     /* implicit list return from grep/map/sort also reads wantarray stack */
     if (n.kind == NK::MapFunc || n.kind == NK::GrepFunc ||
-        n.kind == NK::SortFunc) return true;
+        n.kind == NK::SortFunc || n.kind == NK::SpliceFunc ||
+        n.kind == NK::EachFunc) return true;
     /* implicit last-expr `(1,2,3)` / `@arr` — string eval and `sub f{(1,2)}` */
     if (n.kind == NK::ArrayLit || n.kind == NK::ArrayVar) return true;
     bool r = false;
@@ -11944,7 +12001,8 @@ Value *CodeGen::emitBlockLast(const Node &n) {
                                    lk == NK::SortFunc || lk == NK::DerefArray ||
                                    (lk == NK::ReverseFunc && le.sval != "scalar_ctx") ||
                                    lk == NK::ArrayLit ||
-                                   lk == NK::ArrayVar);
+                                   lk == NK::ArrayVar || lk == NK::SpliceFunc ||
+                                   lk == NK::EachFunc);
             if (isListProducer && currentSubNeedsWantarray_) {
                 Value *av = emitArrayPtr(le);
                 if (!av) av = callRT("perl_array_new", {});
@@ -11952,7 +12010,7 @@ Value *CodeGen::emitBlockLast(const Node &n) {
                 /* grep/map return COUNT in scalar context (not last element);
                    sort returns undef in scalar context (D29). */
                 if (lk == NK::GrepFunc || lk == NK::MapFunc || lk == NK::SortFunc ||
-                    lk == NK::ReverseFunc || returnsArrayCount(le)) {
+                    lk == NK::ReverseFunc || lk == NK::EachFunc || returnsArrayCount(le)) {
                     auto *i32Ty = Type::getInt32Ty(ctx_);
                     Value *ctx = callRT("perl_current_wantarray_ctx", {});
                     /* D87: only ctx==1 is list; void(2) and scalar(0) are not */
@@ -12000,6 +12058,7 @@ Value *CodeGen::emitBlockLast(const Node &n) {
             if (work->left && (work->left->kind == NK::ArrayLit || work->left->kind == NK::ArrayVar ||
                                 work->left->kind == NK::MapFunc  || work->left->kind == NK::GrepFunc ||
                                 work->left->kind == NK::SortFunc || work->left->kind == NK::DerefArray ||
+                                work->left->kind == NK::SpliceFunc ||
                                 (work->left->kind == NK::ReverseFunc &&
                                  work->left->sval != "scalar_ctx"))) {
                 Value *av = emitArrayPtr(*work->left);
@@ -13855,7 +13914,13 @@ void CodeGen::emitStmtInner(const Node &n) {
         Value *tmpArr = nullptr;
         bool ownsTmpArr = false;
         if (n.args.size() == 1) {
+            /* A tied array is read per iteration (FETCHSIZE + FETCH), as
+               perl does, not synced up front. */
+            bool savedSync = noTieSync_;
+            NK k0 = n.args[0]->kind;
+            if (k0 == NK::ArrayVar || k0 == NK::DerefArray) noTieSync_ = true;
             tmpArr = emitArrayPtr(*n.args[0]);
+            noTieSync_ = savedSync;
             NK k = n.args[0]->kind;
             ownsTmpArr = tmpArr && (k != NK::ArrayVar && k != NK::DerefArray);
         }
@@ -14453,6 +14518,18 @@ void CodeGen::emitStmtInner(const Node &n) {
             av = lookupArray(n.name);
             if (!av) { av = callRT("perl_array_new", {}); declareArray(n.name, av); }
         }
+        if (hasContainerTie_) {
+            /* One PUSH(LIST) on a tied array, as perl does. */
+            Value *tmp = callRT("perl_array_new", {});
+            for (auto &arg : n.args) {
+                Value *src = emitArrayPtr(*arg);
+                if (src) extendFromList(tmp, src);
+                else     pushExprValue(tmp, *arg);
+            }
+            callRT("perl_array_extend", {av, tmp});
+            callRT("perl_array_free", {tmp});
+            break;
+        }
         for (auto &arg : n.args) {
             Value *src = emitArrayPtr(*arg);
             if (src) extendFromList(av, src);
@@ -14490,6 +14567,12 @@ void CodeGen::emitStmtInner(const Node &n) {
             Value *src = emitArrayPtr(*arg);
             if (src) extendFromList(tmp, src);
             else     pushExprValue(tmp, *arg);
+        }
+        if (hasContainerTie_) {
+            /* One UNSHIFT(LIST) on a tied array. */
+            callRT("perl_array_unshift_list", {av, tmp});
+            callRT("perl_array_free", {tmp});
+            break;
         }
         /* unshift tmp elements into av in reverse order */
         Value *tmpLen = callRT("perl_to_int", {callRT("perl_array_len", {tmp})});
@@ -14587,6 +14670,9 @@ const Node *CodeGen::tieRmwTarget(const Node &n) const {
    original list, grep/map/arrays are the count. */
 Value *CodeGen::listScalarValue(const Node &e, Value *av) {
     if (e.kind == NK::SortFunc) return perlUndef();
+    /* scalar each: the key */
+    if (e.kind == NK::EachFunc)
+        return callRT("perl_array_get", {av, ConstantInt::get(Type::getInt64Ty(ctx_), 0)});
     if (e.kind == NK::ReverseFunc) {
         Value *orig = callRT("perl_reverse_array", {av});
         Value *cat = callRT("perl_join", {perlStr(""), orig});
@@ -14637,6 +14723,32 @@ void CodeGen::extendFromList(Value *dst, Value *src) {
 }
 
 /* The live PerlValue cell of a scalar variable, without the FETCH hook. */
+/* The PerlArray* or PerlHash* named by a tie/untie/tied operand (`@a`,
+   `my @a`, `@$r`, `%h`, `my %h`, `%$r`), or null for any other shape. */
+Value *CodeGen::emitTieContainer(const Node &n, bool &isHash) {
+    NK k = n.kind;
+    char sig = (k == NK::My && !n.name.empty()) ? n.name[0] : 0;
+    if (k == NK::ArrayVar || k == NK::DerefArray || sig == '@') {
+        isHash = false;
+        if (sig == '@') { emitExpr(n); return lookupArray(n.name.substr(1)); }
+        bool saved = noTieSync_;
+        noTieSync_ = true;
+        Value *av = emitArrayPtr(n);
+        noTieSync_ = saved;
+        return av;
+    }
+    if (k == NK::HashVar || k == NK::DerefHash || sig == '%') {
+        isHash = true;
+        if (sig == '%') { emitExpr(n); return lookupHash(n.name.substr(1)); }
+        if (k == NK::HashVar) return lookupHash(n.name);
+        Value *ref = emitExpr(*n.left);
+        Value *hv = callRT("perl_deref_hash", {ref});
+        freeIfOwned(ref);
+        return hv;
+    }
+    return nullptr;
+}
+
 Value *CodeGen::emitTieRawCell(const Node &n) {
     bool saved = noTieFetch_;
     noTieFetch_ = true;
@@ -15329,6 +15441,18 @@ Value *CodeGen::emitExpr(const Node &n) {
            the handle cell, the same cell print OUT writes. */
         if (n.left && n.left->kind == NK::Typeglob && !n.left->name.empty())
             globNames_.insert(globBareName(n.left->name));
+        if (n.left && (n.ival == 1 || n.ival == 2)) {
+            bool isHash = false;
+            if (Value *cont = emitTieContainer(*n.left, isHash)) {
+                Value *targs = callRT("perl_array_new", {});
+                for (auto &a : n.args)
+                    if (a) pushExprValue(targs, *a);
+                Value *r = callRT(isHash ? "perl_tie_hash" : "perl_tie_array",
+                                  {cont, targs});
+                callRT("perl_array_free", {targs});
+                return r;
+            }
+        }
         Value *av = callRT("perl_array_new", {});
         /* The variable is the live cell. A clone would take the tie
            object and leave print writing to the original handle.
@@ -15350,6 +15474,12 @@ Value *CodeGen::emitExpr(const Node &n) {
     }
 
     case NK::UntieStmt: {
+        bool isHash = false;
+        if (n.left)
+            if (Value *cont = emitTieContainer(*n.left, isHash)) {
+                callRT(isHash ? "perl_untie_hash" : "perl_untie_array", {cont});
+                return perlUndef();
+            }
         if (n.left) callRT("perl_untie", {emitTieRawCell(*n.left)});
         return perlUndef();
     }
@@ -15581,6 +15711,28 @@ Value *CodeGen::emitExpr(const Node &n) {
     }
 
     case NK::Assign: {
+        /* $#a = N / $#{$r} = N: the parser's `scalar(@a) - 1` shape. The
+           array is truncated or extended (STORESIZE when tied). */
+        if (n.left && n.right && n.left->kind == NK::BinOp && n.left->sval == "-" &&
+            n.left->left && n.left->left->kind == NK::ScalarFunc &&
+            n.left->right && n.left->right->kind == NK::IntLit &&
+            n.left->right->ival == 1) {
+            const Node &sf = *n.left->left;
+            Value *av = nullptr;
+            if (!sf.name.empty()) {
+                av = lookupArray(sf.name);
+            } else if (sf.left && sf.left->kind == NK::DerefArray) {
+                bool saved = noTieSync_;
+                noTieSync_ = true;
+                av = emitArrayPtr(*sf.left);
+                noTieSync_ = saved;
+            }
+            if (av) {
+                Value *rhs = emitExpr(*n.right);
+                callRT("perl_array_set_last", {av, rhs});
+                return rhs;
+            }
+        }
         /* D192: *$name = ... / *{EXPR} = ... — name is computed. */
         if (n.left && n.left->kind == NK::Typeglob && n.left->sval == "dyn") {
             Value *nm = n.left->left ? emitExpr(*n.left->left) : perlUndef();
@@ -15895,9 +16047,14 @@ Value *CodeGen::emitExpr(const Node &n) {
                 callCtx_ = 1;
                 Value *av_rhs = emitArrayPtr(*n.right);
                 callCtx_ = 0;
+                /* A tie program counts the RHS (perl's scalar value of a
+                   list assignment) instead of asking a tied LHS for FETCHSIZE. */
+                Value *rhsCount = nullptr;
                 if (av_rhs) {
+                    if (hasContainerTie_) rhsCount = callRT("perl_array_len_raw", {av_rhs});
                     callRT("perl_array_replace", {av_lhs, av_rhs});
                 } else if (n.right->kind == NK::ArrayLit && n.right->args.empty()) {
+                    if (hasContainerTie_) rhsCount = perlInt(0);
                     callRT("perl_array_clear", {av_lhs});
            } else {
                       callRT("perl_array_clear", {av_lhs});
@@ -15911,11 +16068,13 @@ Value *CodeGen::emitExpr(const Node &n) {
                           callRT("perl_array_push_list_or_scalar", {tmp, rhsVal});
                           callCtx_ = 0;
                       }
+                      if (hasContainerTie_) rhsCount = callRT("perl_array_len_raw", {tmp});
                       callRT("perl_array_replace", {av_lhs, tmp});
                   }
                 /* D150: list assignment in scalar context is the RHS element
                    count — for an array LHS that is its new length
                    (`(@x = f()) or die`, `my $n = (@x = ...)`). */
+                if (rhsCount) return rhsCount;
                 return callRT("perl_array_len", {av_lhs});
             }
             return perlUndef();
@@ -15999,8 +16158,10 @@ Value *CodeGen::emitExpr(const Node &n) {
                     freeIfOwned(v);
                 }
             }
+            Value *len = nullptr;
+            if (hasContainerTie_) len = callRT("perl_array_len_raw", {rhsArr});
             if (av) callRT("perl_array_replace", {av, rhsArr});
-            Value *len = callRT("perl_array_len", {av ? av : rhsArr});
+            if (!len) len = callRT("perl_array_len", {av ? av : rhsArr});
             if (ownRhs) callRT("perl_array_free", {rhsArr});
             return len;
         }
@@ -17060,8 +17221,12 @@ Value *CodeGen::emitExpr(const Node &n) {
             return v;
         }
         if (n.left) {
-            /* scalar @{expr} or scalar @$ref — deref then take length */
+            /* scalar @{expr} or scalar @$ref — deref then take length (a
+               tied array: FETCHSIZE only, no element reads). */
+            bool savedSync = noTieSync_;
+            noTieSync_ = true;
             Value *av = emitArrayPtr(*n.left);
+            noTieSync_ = savedSync;
             if (!av) {
                 Value *ref = emitExpr(*n.left);
                 av = callRT("perl_deref_array", {ref});
@@ -17171,6 +17336,11 @@ Value *CodeGen::emitExpr(const Node &n) {
             Value *src = emitArrayPtr(*arg);
             if (src) extendFromList(tmp, src);
             else     pushExprValue(tmp, *arg);
+        }
+        if (hasContainerTie_) {
+            callRT("perl_array_unshift_list", {av, tmp});
+            callRT("perl_array_free", {tmp});
+            return callRT("perl_array_len", {av});
         }
         Value *tmpLen = callRT("perl_to_int", {callRT("perl_array_len", {tmp})});
         auto *fn    = builder_.GetInsertBlock()->getParent();
@@ -17400,6 +17570,8 @@ Value *CodeGen::emitExpr(const Node &n) {
     }
 
     case NK::KeysFunc: {
+        /* scalar(keys %h) on a tied hash counts FIRSTKEY/NEXTKEY, as perl. */
+        const char *keysCountFn = hasContainerTie_ ? "perl_hash_keys_count" : "perl_hash_size";
         if (n.name == "Config" || n.name == "Config::Config")
             return callRT("perl_config_keys", {});
         /* D119: keys %$href / keys %{$href} in scalar context — n.name is
@@ -17410,7 +17582,7 @@ Value *CodeGen::emitExpr(const Node &n) {
         if (n.left) {
             Value *ref = emitExpr(*n.left);
             Value *h   = callRT("perl_deref_hash", {ref});
-            Value *sz  = callRT("perl_hash_size", {h});
+            Value *sz  = callRT(keysCountFn, {h});
             freeIfOwned(ref);
             return sz;
         }
@@ -17421,21 +17593,22 @@ Value *CodeGen::emitExpr(const Node &n) {
         Value *hv = lookupHash(n.name);
         if (!hv) return perlInt(0);
         /* in scalar context return count; sort flag handled by emitArrayPtr */
-        return callRT("perl_hash_size", {hv});
+        return callRT(keysCountFn, {hv});
     }
 
     case NK::ValuesFunc: {
+        const char *keysCountFn = hasContainerTie_ ? "perl_hash_keys_count" : "perl_hash_size";
         /* D119: values %$href / values %{$href} in scalar context — same
            gap and fix as KeysFunc above. */
         if (n.left) {
             Value *ref = emitExpr(*n.left);
             Value *h   = callRT("perl_deref_hash", {ref});
-            Value *sz  = callRT("perl_hash_size", {h});
+            Value *sz  = callRT(keysCountFn, {h});
             freeIfOwned(ref);
             return sz;
         }
         Value *hv = lookupHash(n.name);
-        return hv ? callRT("perl_hash_size", {hv}) : perlInt(0);
+        return hv ? callRT(keysCountFn, {hv}) : perlInt(0);
     }
 
     case NK::ExistsFunc: {
@@ -17448,8 +17621,13 @@ Value *CodeGen::emitExpr(const Node &n) {
             if (n.left->sval == "array") {
                 Value *av = callRT("perl_deref_array", {base});
                 Value *idx = emitIdx(*n.left->right);
-                Value *elem = callRT("perl_array_get", {av, idx});
-                Value *r = existsI32(callRT("perl_defined", {elem}));
+                Value *r;
+                if (hasContainerTie_) {
+                    r = existsI32(callRT("perl_array_exists", {av, idx}));
+                } else {
+                    Value *elem = callRT("perl_array_get", {av, idx});
+                    r = existsI32(callRT("perl_defined", {elem}));
+                }
                 freeIfOwned(base);
                 return r;
             }
@@ -17513,6 +17691,8 @@ Value *CodeGen::emitExpr(const Node &n) {
             if (isArr) {
                 if (!av) return perlInt(0);
                 Value *idx = emitIdx(*lastKey);
+                if (hasContainerTie_)
+                    return existsI32(callRT("perl_array_exists", {av, idx}));
                 Value *elem = callRT("perl_array_get_ref", {av, idx});
                 Value *def  = callRT("perl_defined", {elem});
                 return existsI32(def);
@@ -17524,6 +17704,8 @@ Value *CodeGen::emitExpr(const Node &n) {
             Value *av = lookupArray(n.name);
             if (!av) return perlInt(0);
             Value *idx = emitIdx(*n.left);
+            if (hasContainerTie_)
+                return existsI32(callRT("perl_array_exists", {av, idx}));
             Value *elem = callRT("perl_array_get_ref", {av, idx});
             Value *def  = callRT("perl_defined", {elem});
             return existsI32(def);
@@ -20894,8 +21076,12 @@ Value *CodeGen::emitCall(const Node &n) {
         for (auto *s : subs_)
             if (s && s->body && (s->name == "tied" || s->name == "main::tied"))
                 userSub = true;
-        if (!userSub)
+        if (!userSub) {
+            bool isHash = false;
+            if (Value *cont = emitTieContainer(*n.args[0], isHash))
+                return callRT(isHash ? "perl_tied_hash" : "perl_tied_array", {cont});
             return callRT("perl_tied", {emitTieRawCell(*n.args[0])});
+        }
     }
 
     /* D124: __SUB__ — reference to the currently-executing sub.

@@ -223,8 +223,8 @@ in `_pad_reserved`, the field a tied filehandle already uses.
 - Two leaks found on the way: a statement-level `tie` was a bare
   `TieStmt` (its returned object was never freed; it is an `ExprStmt`
   now), and `ref(EXPR)` did not free an owned operand.
-Tied arrays and hashes are still not implemented (no element
-`FETCH`/`STORE`). Tests: `tests/tie_scalar_{smoke,deep}.pl`.
+Tied arrays and hashes landed later as D284. Tests:
+`tests/tie_scalar_{smoke,deep}.pl`.
 
 **D278 (2026-11-30): undeclared package `@name` / `%name`.** Without
 `my`/`our` (no strict), `$dd[2] = ...`, `$h{k} = ...`, `$m{"a","b"}`,
@@ -254,6 +254,72 @@ is now built on hermes (gcc 13, prefix `/nvme/home/joe/local`).
 binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
+
+**D284 (2026-12-01): tied arrays and hashes.** `tie @a`/`tie %h`
+(also `tie my @a`, `tie @$r`, `tie %$r`) used to call
+`TIEARRAY`/`TIEHASH` and return the object, but nothing recorded it, so
+element access never reached the class. Now:
+- `PerlArray`/`PerlHash` carry a `PerlTie *tie` as their LAST field
+  (codegen loads `elems`/`len` at fixed offsets). The runtime element
+  primitives dispatch when it is set: get/set/lvalue/len/push/pop/shift/
+  unshift/splice/delete/clear/replace/extend for arrays, and get/set/
+  lvalue/exists/delete/keys/values/each/clear/size/flatten for hashes,
+  plus the autovivify helpers (`$h{k}{x} = 1` through a tied hash).
+- An element cell handed out by reference (a `foreach` alias, an lvalue
+  for `++`) is marked `PV_FLAG_TIED`, like a tied scalar, with an element
+  proxy (container + index/key) as its tie object. `perl_assign` and
+  `perl_inc`/`perl_dec` on it STORE through the container.
+  `perl_inc`/`perl_dec` now STORE on any tied cell unless a scalar-tie
+  RMW bracket owns the STORE.
+- Call sequences match perl for the common operations: `$a[-1]` is
+  FETCHSIZE then FETCH; `push @a, LIST` is one PUSH; `unshift` is one
+  UNSHIFT; `@a = LIST` is CLEAR, EXTEND n, STORE each; `$#a = n` is
+  STORESIZE; `foreach (@a)` is FETCHSIZE + FETCH per iteration; a whole
+  read (`join`, `map`, `my @b = @a`) is FETCHSIZE then FETCH each, through
+  a snapshot owned by the tie record, so the consumer does not FETCH
+  again. Hash `keys`/`scalar(keys %h)` iterate FIRSTKEY/NEXTKEY; `values`
+  and `%c = %h` then FETCH each key; `each` keeps its iterator on the tie;
+  `scalar(%h)`/`if (%h)` call SCALAR when the class has one.
+- `%h = (...)` on a tied hash also clears its own storage, so `untie`
+  then shows it empty, as in perl; untouched contents come back.
+- Codegen: `hasContainerTie_` (set when the program ties a container)
+  remaps `perl_array_get_ref`/`perl_array_len_i64` (declared
+  `memory(read)`) to the tie-aware `_t` variants in `callRT`, syncs whole
+  array reads in `emitArrayPtr`, and turns off the stages that load
+  `elems` inline or run bodies on worker threads (autopar, mappar,
+  sortpar, outerpar, cplxrow, st39, st41, packflat, flatdouble, allflat,
+  loopvec, fkifconv, rawidx). Programs without a container tie compile to
+  the same IR as before (checked against the pre-change build).
+- `tied %h` lexed `%` as modulo after the bareword `tied`; the `tie`
+  LIST now accepts fat commas (`tie %h, 'C', key => 1`).
+Not matched: `reverse @a` FETCHes ascending (perl: descending; same
+values); `DESTROY` runs on `untie`, not when a lexical tied container
+goes out of scope (perlc never frees a named `my @a`/`my %h` at scope
+exit; see the open list). Tests: `tests/tie_array_{smoke,deep}.pl`,
+`tests/tie_hash_{smoke,deep}.pl` (the deep tests log every method call).
+
+**D285 (2026-12-01): container fixes found while landing D284.** All
+present before this session:
+- `$#a = N` / `$#{$r} = N` was a silent no-op (the parser's
+  `scalar(@a) - 1` is not an lvalue). It now truncates or extends
+  (`perl_array_set_last`; STORESIZE when tied).
+- A sub whose last statement (or `return`) is `splice` or `each` returned
+  one element in list context: neither marked the sub context-aware nor
+  counted as a list producer. Scalar context gives the last removed
+  element for `splice` and the key for `each`, as in perl.
+- `scalar keys %$r` returned 0 and `scalar keys %{EXPR}` /
+  `scalar values %{EXPR}` were parse errors (core `Tie::StdHash`'s
+  FIRSTKEY is `my $a = scalar keys %{$_[0]}`).
+- `exists $_[0]->{k}`, `exists $a[0]->[i]`, `exists $h{k}->{x}` tested
+  the first element itself, not the key (core `Tie::StdHash`'s EXISTS is
+  `exists $_[0]->{$_[1]}`).
+Tests: `tests/container_misc_{smoke,deep}.pl`. Six existing tests with a
+`$#a = N` statement (autopar, packflat, atarg_int_unbox,
+ref_base_pair_store) now really resize, as in perl; their output is
+unchanged.
+With D284: `make test-all` 841 compared, 841 PASS, 0 FAIL, then
+`D271_OK`, `D276_OK`, `D259_OK`; `make test-opt2` 841/841; `make
+bench-regress` PASS; TSan threads tests clean (under `setarch -R`).
 
 **D282 (2026-12-01): `-O2` loses unboxed locals across a die out of
 `eval`.** Present before this session; worse than first logged. An
@@ -699,9 +765,20 @@ returns true without executing is the pre-D273 behavior),
 Still open:
 
 - Scalar `FETCH` / `STORE`: closed by D277 (2026-11-30). Tied arrays
-  and hashes are still not implemented: `tie @a`/`tie %h` return the
-  object, but element reads and writes (including `++`) never call
-  `FETCH`/`STORE`.
+  and hashes: closed by D284 (2026-12-01).
+- Found while landing D284, not fixed:
+  - perlc never frees a named `my @a` / `my %h` at block or sub exit
+    (a plain hash holding an object never DESTROYs; a tied container's
+    DESTROY waits for `untie`). Named containers have no refcount, so
+    freeing them would dangle `return \@a`; a fix needs refcounted named
+    containers.
+  - Element arguments are not aliased through `@_`: `sub inc { $_[0]++ }
+    inc($a[1])` / `inc($h{k})` / `inc($r->[0])` leave the element alone
+    (perl increments it). Plain scalars are aliased.
+  - `foreach` over an array slice does not alias: `$_ *= 2 for @x[0,1]`
+    leaves `@x` unchanged.
+  - perlc emits no perl warnings (`untie attempted while N inner
+    references still exist`, `Use of uninitialized value`).
 - Method-call argument leak: closed by D279 (2026-11-30).
 - List-context temporaries leak: closed by D280 (2026-11-30).
 - Context bugs found while testing D280: closed by D281 (2026-11-30).
