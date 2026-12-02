@@ -13,7 +13,7 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
 
 ## Open (2026-12-02)
 
-`make test-all` is 869/869 (and `make test-opt2` 869/869), then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 879/879 (and `make test-opt2` 879/879), then `D271_OK`, `D276_OK`, and `D259_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
@@ -35,12 +35,20 @@ blessed `\@self`, string-eval closures no longer pin), and D289
 declarations), and D290 (DESTROY at global destruction in perl's order,
 `exit`/uncaught `die` unwind sub frames, `$|` autoflush, eval
 redefinition latest-wins, eval-only closure names), and D291 (atomic
-push/pop/shift/unshift/element store on `: shared` arrays). Still open:
+push/pop/shift/unshift/element store on `: shared` arrays), and
+D292-D296 (`@_` aliases its arguments, `return @arr` leak, `foreach` over
+a slice aliases, container pins scoped and `\@` prototypes pass refs,
+`local` restored on last/next, named subs see their block's lexicals).
+Still open:
 
-- Element args are not aliased through `@_`; `foreach` over a slice does
-  not alias. A container whose name is `local`ized, used by a named sub,
-  or passed to a `\@` prototype stays allocated. Details in TESTS.md
-  "Open".
+- Shared hashes and the rest of shared-array operations (splice, slices,
+  whole-array assignment) are not atomic (MVP blocker #14). An eval-only
+  name in a closure that another closure also captures stays visible.
+  Details in TESTS.md "Open".
+- Not open, a design note (D292): a call to a sub that writes `$_[N]`
+  passes the caller's cells (`perl_array_push_borrow`, the array's
+  `borrow` set). Runtime code that removes an element from an array must
+  go through `borrow_take` (a borrowed cell is handed out as a copy).
 - Not open, a design note (D290): program exit runs one handler,
   `__perlc_destruct`: main lexicals (reverse order), END blocks
   (`perl_register_end`), then DESTROY on the registered live objects.

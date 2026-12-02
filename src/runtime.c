@@ -382,6 +382,62 @@ static inline void pv_pool_push(PerlValue *v) {
 #define PA_POOL_CAP_MAX 4096
 static __thread PerlArray *pa_pool_ = NULL;
 
+/* D292: @_ aliasing. An aliasing call's argument array holds the caller's
+   own cells (borrowed, never freed by the array) and, for an element that
+   does not exist yet, a deferred cell stored back after the call only if
+   the sub wrote it (perl creates $h{k} / $a[i] on write, not on call). */
+typedef struct { PerlValue *cell; PerlArray *av; long long idx;
+                 struct PerlHash *hv; PerlValue *key; } BorrowDefer;
+typedef struct PerlBorrow {
+    PerlValue **p; int n, cap;
+    BorrowDefer *d; int nd, capd;
+} PerlBorrow;
+
+static inline int borrowed(const PerlArray *a, const PerlValue *v) {
+    const PerlBorrow *b = a->borrow;
+    if (!b || !v) return 0;
+    for (int i = 0; i < b->n; i++) if (b->p[i] == v) return 1;
+    return 0;
+}
+static void borrow_add(PerlArray *a, PerlValue *v) {
+    PerlBorrow *b = a->borrow;
+    if (!b) b = a->borrow = calloc(1, sizeof *b);
+    if (b->n == b->cap) {
+        b->cap = b->cap ? b->cap * 2 : 8;
+        b->p = realloc(b->p, (size_t)b->cap * sizeof *b->p);
+    }
+    b->p[b->n++] = v;
+}
+static void borrow_drop(PerlArray *a, PerlValue *v) {
+    PerlBorrow *b = a->borrow;
+    if (!b) return;
+    for (int i = 0; i < b->n; i++)
+        if (b->p[i] == v) { b->p[i] = b->p[--b->n]; return; }
+}
+PerlValue *perl_clone(const PerlValue *src);
+/* An element leaving the array: a borrowed cell is handed out as a copy. */
+static inline PerlValue *borrow_take(PerlArray *a, PerlValue *v) {
+    if (__builtin_expect(a->borrow != NULL, 0) && borrowed(a, v)) {
+        borrow_drop(a, v);
+        return perl_clone(v);
+    }
+    return v;
+}
+void perl_free(PerlValue *v);
+/* Deferred cells belong to the record; borrowed cells to the caller. */
+static void borrow_release(PerlArray *a) {
+    PerlBorrow *b = a->borrow;
+    if (!b) return;
+    a->borrow = NULL;
+    for (int i = 0; i < b->nd; i++) {
+        perl_free(b->d[i].cell);
+        if (b->d[i].key) perl_free(b->d[i].key);
+    }
+    free(b->d);
+    free(b->p);
+    free(b);
+}
+
 static inline PerlArray *pa_alloc(void) {
 #ifdef PERLC_NO_POOL
     {
@@ -396,18 +452,20 @@ static inline PerlArray *pa_alloc(void) {
         pa_pool_ = (PerlArray *)a->mu;  /* restore pool chain from mu field */
         a->mu = NULL;
         a->tie = NULL;
+        a->borrow = NULL;
         a->len = 0;
         a->refcount = 0;
         /* a->elems and a->cap are preserved from the previous use */
         return a;
     }
     PerlArray *a = malloc(sizeof *a);
-    a->len = 0; a->cap = 8; a->refcount = 0; a->mu = NULL; a->tie = NULL;
+    a->len = 0; a->cap = 8; a->refcount = 0; a->mu = NULL; a->tie = NULL; a->borrow = NULL;
     a->elems = malloc(a->cap * sizeof(PerlValue *));
     return a;
 }
 
 static inline void pa_pool_push(PerlArray *a) {
+    if (__builtin_expect(a->borrow != NULL, 0)) borrow_release(a);
 #ifdef PERLC_NO_POOL
     free(a->elems);
     free(a);
@@ -524,6 +582,8 @@ static SharedMutex *get_or_install_mutex(PerlValue *pv) {
 #define LOCAL_LOCK_HV 3   /* auto-unlock a PerlHash->mu on scope exit */
 #define LOCAL_ARRAY   4   /* save/restore a PerlArray* (local @arr) */
 #define LOCAL_HASH    5   /* save/restore a PerlHash*  (local %hash) */
+#define LOCAL_HOLD_AV 6   /* D294: a share of a refcounted array, released on restore */
+#define LOCAL_HOLD_HV 7   /* D294: same for a hash */
 typedef struct {
     int type;
     PerlValue *ptr;   /* LOCAL_SCALAR: target PerlValue* */
@@ -609,6 +669,10 @@ void perl_local_restore_to(int depth) {
                     pthread_mutex_unlock(&mu->mu);
                 }
             }
+        } else if (e->type == LOCAL_HOLD_AV) {
+            perl_array_release((PerlArray *)e->ptr);
+        } else if (e->type == LOCAL_HOLD_HV) {
+            perl_hash_release((PerlHash *)e->ptr);
         } else if (e->type == LOCAL_LOCK_AV) {
             pthread_mutex_unlock(((PerlArray *)e->ptr)->mu);
         } else if (e->type == LOCAL_LOCK_HV) {
@@ -962,6 +1026,13 @@ int perl_current_wantarray_ctx(void) {
 
 /* list-context return: wrap PerlArray* in LIST_RESULT if list (ctx==1),
    else take last elem (scalar or void). */
+/* Return the list or the scalar result, freeing the other (D292). */
+PerlValue *perl_pick_by_ctx(int is_list, PerlValue *list, PerlValue *scalar) {
+    if (is_list) { if (scalar && scalar != list) perl_free(scalar); return list; }
+    if (list && list != scalar) perl_free(list);
+    return scalar;
+}
+
 PerlValue *perl_array_to_list_return(PerlArray *av) {
     int ctx = (s_wantarray_depth > 0) ? s_wantarray_stack[s_wantarray_depth - 1] : 0;
     if (ctx == 1) {
@@ -4960,7 +5031,12 @@ void perl_array_free(PerlArray *a) {
         a->tie = NULL;
         tie_detach(t, 0);
     }
-    for (long long i = a->len - 1; i >= 0; i--) perl_free(a->elems[i]);
+    if (__builtin_expect(a->borrow != NULL, 0)) {
+        for (long long i = a->len - 1; i >= 0; i--)
+            if (!borrowed(a, a->elems[i])) perl_free(a->elems[i]);
+    } else {
+        for (long long i = a->len - 1; i >= 0; i--) perl_free(a->elems[i]);
+    }
     /* shared arrays have a mutex — clean it up then fall through to pool */
     if (a->mu) { pthread_mutex_destroy(a->mu); free(a->mu); a->mu = NULL; }
     pa_pool_push(a);
@@ -4970,6 +5046,13 @@ void perl_array_clear(PerlArray *a) {
     if (!a) return;
     if (__builtin_expect(a->tie != NULL, 0)) {
         perl_free(tie_callv(a->tie->obj, "CLEAR", NULL, 0, 0));
+        return;
+    }
+    if (__builtin_expect(a->borrow != NULL, 0)) {   /* @_ = (...): drop the aliases */
+        for (long long i = a->len - 1; i >= 0; i--)
+            if (!borrowed(a, a->elems[i])) perl_free(a->elems[i]);
+        a->borrow->n = 0;
+        a->len = 0;
         return;
     }
     for (long long i = a->len - 1; i >= 0; i--) perl_free(a->elems[i]);
@@ -5030,6 +5113,25 @@ void perl_array_make_shared(PerlArray *a) {
     pthread_mutexattr_settype(&at, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(a->mu, &at);
     pthread_mutexattr_destroy(&at);
+}
+
+/* D294: `local $a[i]` / `local $h{k}` on a refcounted (lexical) container
+   keeps it alive until the element is restored, whichever exit runs first.
+   Pushed before the element's own save entry, so the value is restored
+   before the share is dropped. */
+void perl_local_hold_array(PerlArray *a) {
+    if (!a || a->refcount <= 0 || s_local_depth >= LOCAL_STACK_MAX) return;
+    a->refcount++;
+    s_local_stack[s_local_depth].type = LOCAL_HOLD_AV;
+    s_local_stack[s_local_depth].ptr = (PerlValue *)a;
+    s_local_depth++;
+}
+void perl_local_hold_hash(PerlHash *h) {
+    if (!h || h->refcount <= 0 || s_local_depth >= LOCAL_STACK_MAX) return;
+    h->refcount++;
+    s_local_stack[s_local_depth].type = LOCAL_HOLD_HV;
+    s_local_stack[s_local_depth].ptr = (PerlValue *)h;
+    s_local_depth++;
 }
 
 void perl_lock_array(PerlArray *a) {
@@ -5096,6 +5198,88 @@ void perl_array_push_nc(PerlArray *a, PerlValue *v) {
     a->elems[a->len++] = v;   /* no perl_clone */
 }
 
+void perl_array_push_borrow(PerlArray *args, PerlValue *cell) {
+    if (!cell || (cell->flags & PV_FLAG_IMMORTAL)) {   /* a constant: pass a copy */
+        perl_array_push(args, cell);
+        return;
+    }
+    perl_array_push_nc(args, cell);
+    borrow_add(args, cell);
+}
+
+/* f(@arr) to an aliasing sub: each element is passed as itself */
+void perl_args_alias_array(PerlArray *args, PerlArray *av) {
+    if (!av) return;
+    if (av->tie || av->mu) { perl_array_extend(args, av); return; }
+    for (long long i = 0; i < av->len; i++) {
+        if (av->elems[i]) perl_array_push_borrow(args, av->elems[i]);
+        else perl_array_push_nc(args, perl_alloc_undef());
+    }
+}
+
+static void arg_defer(PerlArray *args, PerlArray *av, long long idx,
+                      struct PerlHash *hv, PerlValue *key) {
+    PerlValue *cell = perl_alloc_undef();
+    perl_array_push_nc(args, cell);
+    borrow_add(args, cell);
+    PerlBorrow *b = args->borrow;
+    if (b->nd == b->capd) {
+        b->capd = b->capd ? b->capd * 2 : 4;
+        b->d = realloc(b->d, (size_t)b->capd * sizeof *b->d);
+    }
+    b->d[b->nd++] = (BorrowDefer){ cell, av, idx, hv, key ? perl_clone(key) : NULL };
+}
+
+void perl_arg_alias_aelem(PerlArray *args, PerlArray *av, long long idx) {
+    if (!av || av->tie || av->mu) {      /* tied/shared: no alias, a copy */
+        PerlValue *v = av ? perl_array_get(av, idx) : perl_alloc_undef();
+        perl_array_push_nc(args, v);
+        return;
+    }
+    long long i = idx < 0 ? idx + av->len : idx;
+    if (i >= 0 && i < av->len && av->elems[i]) perl_array_push_borrow(args, av->elems[i]);
+    else arg_defer(args, av, idx, NULL, NULL);
+}
+
+void perl_arg_alias_helem(PerlArray *args, struct PerlHash *hv, PerlValue *key) {
+    if (!hv || hv->tie || hv->mu) {
+        PerlValue *v = hv ? perl_hash_get_sv(hv, key) : perl_alloc_undef();
+        perl_array_push_nc(args, v);
+        return;
+    }
+    if (perl_hash_exists_sv(hv, key)) {
+        PerlValue *cell = perl_hash_lvalue_sv(hv, key);
+        perl_array_push_borrow(args, cell);
+    } else {
+        arg_defer(args, NULL, 0, hv, key);
+    }
+}
+
+/* After an aliasing call: the result must not be a caller cell (the caller
+   frees it), and a written deferred element is stored. */
+PerlValue *perl_args_finish(PerlArray *args, PerlValue *result) {
+    PerlBorrow *b = args ? args->borrow : NULL;
+    if (!b) return result;
+    if (result && result->tag == PERL_LIST_RESULT && result->pval) {
+        PerlArray *lst = (PerlArray *)result->pval;
+        for (long long j = 0; j < lst->len; j++)
+            if (borrowed(args, lst->elems[j])) {
+                PerlValue *c = perl_clone(lst->elems[j]);
+                if (lst == args) borrow_drop(args, lst->elems[j]);
+                lst->elems[j] = c;
+            }
+    } else if (borrowed(args, result)) {
+        result = perl_clone(result);
+    }
+    for (int i = 0; i < b->nd; i++) {
+        BorrowDefer *d = &b->d[i];
+        if (!d->cell || d->cell->tag == PERL_UNDEF) continue;
+        if (d->hv) perl_hash_set_sv(d->hv, d->key, d->cell);
+        else       perl_array_set(d->av, d->idx, d->cell);
+    }
+    return result;
+}
+
 /* Free array without freeing elements: companion to perl_array_push_nc.
    Elements are owned by the caller, not this array. */
 void perl_array_free_nc(PerlArray *a) {
@@ -5115,7 +5299,7 @@ PerlValue *perl_array_pop(PerlArray *a) {
         return v ? v : perl_alloc_undef();
     }
     if (a->len == 0) return perl_alloc_undef();
-    return a->elems[--a->len];
+    return borrow_take(a, a->elems[--a->len]);
 }
 
 PerlValue *perl_array_get(PerlArray *a, long long idx) {
@@ -5217,6 +5401,8 @@ static void perl_array_set_impl(PerlArray *a, long long idx, PerlValue *v,
            into the target slot without allocating+freeing an intermediate undef. */
         while (a->len < idx) a->elems[a->len++] = perl_alloc_undef();
         a->elems[a->len++] = perl_clone(v);
+    } else if (__builtin_expect(a->borrow != NULL, 0) && borrowed(a, a->elems[idx])) {
+        perl_assign(a->elems[idx], v);   /* $_[0] = ...: write through the alias */
     } else if (a->elems[idx] != v) {
         /* Self-assignment ($a[i] = $a[i], e.g. via a borrowed-read RHS that
            points at the same slot) must be a no-op — freeing the old slot
@@ -5436,7 +5622,7 @@ PerlValue *perl_array_shift(PerlArray *a) {
     PerlValue *v = a->elems[0];
     memmove(a->elems, a->elems + 1, (size_t)(a->len - 1) * sizeof(PerlValue *));
     a->len--;
-    return v;
+    return borrow_take(a, v);
 }
 
 void perl_array_unshift(PerlArray *a, PerlValue *v) {
@@ -6767,6 +6953,22 @@ PerlArray *perl_hash_slice(PerlHash *h, PerlArray *keys) {
    list-shaped (a Range, an array variable, etc.) rather than one literal
    index per subscript slot. Used by codegen when a single ArraySlice
    subscript entry expands to more than one index. */
+/* D293: foreach over a slice aliases the elements (and creates missing
+   ones, as perl's lvalue slice does). The result borrows the cells; free
+   it with perl_array_free_nc. */
+PerlArray *perl_array_slice_cells(PerlArray *a, PerlArray *idxs) {
+    PerlArray *result = perl_array_new();
+    for (long long i = 0; i < idxs->len; i++)
+        perl_array_push_nc(result, perl_array_lvalue(a, perl_to_int(idxs->elems[i])));
+    return result;
+}
+PerlArray *perl_hash_slice_cells(PerlHash *h, PerlArray *keys) {
+    PerlArray *result = perl_array_new();
+    for (long long i = 0; i < keys->len; i++)
+        perl_array_push_nc(result, perl_hash_lvalue_sv(h, keys->elems[i]));
+    return result;
+}
+
 PerlArray *perl_array_slice(PerlArray *a, PerlArray *idxs) {
     PerlArray *result = perl_array_new();
     for (long long i = 0; i < idxs->len; i++) {
@@ -8929,7 +9131,7 @@ void perl_array_free_except(PerlArray *a, PerlValue *keep) {
         if (!held && lst)
             for (long long j = 0; j < lst->len && !held; j++)
                 held = (lst->elems[j] == e);
-        if (!held) perl_free(e);
+        if (!held && !borrowed(a, e)) perl_free(e);
     }
     a->len = 0;
     perl_array_free(a);
@@ -8971,8 +9173,12 @@ static PerlArray *build_dispatch_args(PerlValue *obj, PerlArray *args) {
     PerlArray *full = perl_array_new();
     perl_array_push(full, obj);
     if (args)
-        for (long long i = 0; i < args->len; i++)
-            perl_array_push(full, args->elems[i]);
+        for (long long i = 0; i < args->len; i++) {
+            if (args->borrow && borrowed(args, args->elems[i]))   /* D292: keep the alias */
+                perl_array_push_borrow(full, args->elems[i]);
+            else
+                perl_array_push(full, args->elems[i]);
+        }
     return full;
 }
 
@@ -14093,7 +14299,7 @@ PerlArray *perl_splice(PerlArray *arr, PerlValue *off_pv, PerlValue *len_pv, Per
     /* collect removed elements */
     PerlArray *removed = perl_array_new();
     for (long long i = 0; i < len; i++)   /* moved out: no clone */
-        perl_array_push_nc(removed, arr->elems[off + i]);
+        perl_array_push_nc(removed, borrow_take(arr, arr->elems[off + i]));
 
     long long repl_len = repl ? repl->len : 0;
     long long new_len  = arr->len - len + repl_len;

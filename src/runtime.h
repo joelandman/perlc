@@ -273,6 +273,7 @@ typedef struct PerlArray {
     long long        cap;
     int              refcount; /* 0 = scope-managed (named @arr), >0 = anonymous refcounted ([]) */
     pthread_mutex_t *mu;       /* non-NULL when declared : shared */
+    struct PerlBorrow *borrow; /* @_ of an aliasing call: caller cells it holds (D292) */
     struct PerlTie  *tie;      /* non-NULL while tied (TIEARRAY). Last field:
                                   codegen loads elems/len at fixed offsets. */
 } PerlArray;
@@ -344,6 +345,17 @@ void perl_main_lexical_drop(void *p, int kind);
 void perl_global_destruct(void);
 PerlValue *perl_get_dollar_pipe(void);   /* $| cell */
 void perl_eval_capture_clear(PerlValue *v);
+/* @_ aliasing (D292): an argument array holding the caller's own cells */
+void perl_array_push_borrow(PerlArray *args, PerlValue *cell);
+void perl_arg_alias_aelem(PerlArray *args, PerlArray *av, long long idx);
+void perl_args_alias_array(PerlArray *args, PerlArray *av);
+void perl_arg_alias_helem(PerlArray *args, struct PerlHash *hv, PerlValue *key);
+PerlValue *perl_args_finish(PerlArray *args, PerlValue *result);
+PerlValue *perl_pick_by_ctx(int is_list, PerlValue *list, PerlValue *scalar);
+PerlArray *perl_array_slice_cells(PerlArray *a, PerlArray *idxs);
+void perl_local_hold_array(PerlArray *a);
+void perl_local_hold_hash(struct PerlHash *h);
+PerlArray *perl_hash_slice_cells(struct PerlHash *h, PerlArray *keys);
 void perl_register_end(void (*fn)(void));
 void perl_run_end_blocks(void);
 /* A shared, immortal undef: a placeholder that is never freed or written. */

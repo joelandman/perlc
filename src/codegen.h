@@ -628,8 +628,9 @@ private:
     /* Release a call's argument array: defer it to statement end when an
        argument is a call result, else free it now. freeExcept selects
        perl_array_free_except (method/code-ref) over perl_array_free. */
-    void   releaseCallArgs(llvm::Value *argsArr, llvm::Value *result,
-                           const Node &call, bool freeExcept);
+    /* Returns the result to use: an aliasing call (D292) un-borrows it. */
+    llvm::Value *releaseCallArgs(llvm::Value *argsArr, llvm::Value *result,
+                                 const Node &call, bool freeExcept, bool alias = false);
     /* D225: printf's character count (an owned int PV). */
     llvm::Value *emitPrintf(const Node &n);
     llvm::Value *emitExpr(const Node &n);
@@ -682,6 +683,15 @@ private:
     std::unordered_set<std::string> mainKeep_;   /* names a named sub / END uses */
     std::unordered_set<llvm::Value *> evalClearSlots_;  /* D290 eval-only capture cells */
     std::unordered_set<llvm::Value *> captureSlots_;    /* closure capture allocas */
+    bool aliasArgs_ = false;                            /* D292: fillCallArgs passes cells */
+    std::unordered_set<const Node *> pinnedCtrDecls_;   /* D294: kept alive by a named sub */
+    std::unordered_map<llvm::BasicBlock *, llvm::Value *> loopLocalDepth_;   /* D295 */
+    std::unordered_map<const Node *, bool> fnHasLocal_;
+    /* D296: block lexicals a named sub in the same block uses */
+    std::unordered_map<const Node *, llvm::GlobalVariable *> blockStaticGv_;
+    std::unordered_map<const Node *, std::vector<const Node *>> blockStaticBySub_;
+    std::unordered_set<std::string> blockStaticScalarNames_;
+    std::unordered_map<const Node *, char> blockStaticSigil_;
     std::vector<std::unique_ptr<Node>> pendingEvalNodes_;  /* keep desugared eval nodes alive */
     std::unordered_map<llvm::Value *, bool> ctrSlotIsHash_; /* scope slot -> is hash */
     const Node *programRoot_ = nullptr;
@@ -695,6 +705,12 @@ private:
     void registerCleanup(llvm::Value *p, int kind);
     void noteMainLexical(llvm::Value *slot, int kind, const std::string &nm, bool lexical);
     void freeScopeEntries(const std::vector<llvm::Value *> &entries);
+    bool pushAliasArg(llvm::Value *argsArr, const Node &arg);
+    void noteLoopLocalDepth(llvm::BasicBlock *loopExit);
+    void collectBlockStatics(const Node &program);
+    void declareBlockStatics(const Node &sub);
+    llvm::Value *emitSliceCells(const Node &n);
+    llvm::Value *pickByCtx(llvm::Value *isList, llvm::Value *listResult, llvm::Value *scalarResult);
     void noteEvalOnlyCapture(const std::string &nm, llvm::Value *cell);
     void truncateCleanup(size_t from);
     bool dieCleanup_ = false;                       /* program can catch a die */
@@ -703,7 +719,8 @@ private:
     void emitLoopScopeCleanup(llvm::BasicBlock *loopExit);
     std::unordered_map<llvm::BasicBlock *, size_t> loopExitDepth_; /* pvScopes_ depth at loop entry */
     std::string pendingBareLabel_; /* label of the bare block about to be emitted */
-    void trackLexicalContainer(const std::string &nm, llvm::Value *ctr, bool isHash);
+    void trackLexicalContainer(const std::string &nm, llvm::Value *ctr, bool isHash,
+                               const Node *decl = nullptr);
     llvm::Value *emitTieRawCell(const Node &n);
     /* List ownership. isFreshArrayValue: v is a PerlArray* this site just
        built (a call to a known array-building runtime function) and not a

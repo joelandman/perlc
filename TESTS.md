@@ -255,6 +255,50 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D292-D296 (2026-12-02): the older open items, and what they exposed.**
+- D292, `@_` aliases its arguments. Writing `$_[N]` in a sub changed
+  nothing in the caller (not even a plain scalar: `@_` held copies). A
+  call to a sub that writes its `@_` elements (assignment, `++`/`--`,
+  `s///`, `tr`, `chomp`, or a `for (@_)` loop) now passes the caller's
+  cells: scalars, array/hash elements, `$r->[i]`/`$r->{k}`, and the
+  elements of a flattened `@a`; methods and code refs included. A missing
+  element is created only if the sub writes it (perl's deferred
+  element). The argument array records the borrowed cells: freeing skips
+  them, `shift`/`pop`/`splice` hand out copies, `$_[0] = v` assigns
+  through, `@_ = ()` drops the aliases, and a returned `$_[0]` or `@_` is
+  copied before the caller owns it. A scalar passed to such a sub is not
+  unboxed. Calls to subs that never write `@_` still pass copies (same
+  behaviour, no cost).
+- Found while measuring D292: `return @array` (and `return @_`, `return
+  map ...`, a sub ending in a list) leaked about 100 bytes per call: the
+  list and scalar results were both built, a `select` picked one, and
+  the picked value was cloned again. `perl_pick_by_ctx` frees the other.
+- D293, `foreach` over a slice aliases: `$_ *= 2 for @x[0,1]`,
+  `@h{qw(a b)}`, `@$r[...]`, `@{$hr}{...}`, in a multi-item list too;
+  missing elements are created, as perl's lvalue slice does.
+- D294, container lifetimes. A lexical array/hash was pinned (never
+  freed) when a named sub anywhere used the same name; now only when the
+  sub is defined inside the container's block. `local $a[i]` / `local
+  $h{k}` on a lexical takes a share released at restore instead of
+  pinning. `\@`/`\%`/`\$`/`\[@%]` prototypes did not pass a reference at
+  all (the sub got the flattened elements); they now pass one.
+- D295, `local` inside a loop body leaked past `last`/`next`/`redo`
+  (`for (...) { local $x = 1; last }` left `$x` localized). Loops in a
+  function with a `local` record the depth at entry and restore it on
+  those jumps.
+- D296, a named sub defined inside a block of the main program did not
+  see that block's lexicals (`{ my %cache; sub lookup { $cache{...} } }`,
+  the static-variable idiom): such a declaration lives in a module
+  global shared with the sub. Blocks inside subs are not covered. Also:
+  a user sub named `which`/`where` was always replaced by File::Which.
+Tests: `tests/arg_alias_{smoke,deep}.pl`,
+`tests/foreach_slice_alias_{smoke,deep}.pl`,
+`tests/ctr_pin_scope_{smoke,deep}.pl`,
+`tests/local_loop_exit_{smoke,deep}.pl`,
+`tests/block_static_sub_{smoke,deep}.pl`. With D292-D296: `make test-all`
+879/879 (+ D271/D276/D259 OK), `make test-opt2` 879/879, `make
+bench-regress` PASS, TSan clean (setarch -R), `tools/asan_sweep.sh` clean.
+
 **D291 (2026-12-02): `: shared` array operations are atomic.** Found by
 the ASan sweep (`tests/tree.pl`, about 1 run in 20 under load): a shared
 array's mutex was taken only by an explicit `lock(@a)`, so two threads
@@ -1007,18 +1051,19 @@ Still open:
   and hashes: closed by D284 (2026-12-01).
 - Found while landing D284, not fixed:
   - Lexical containers are refcounted (D288) and freed with their last
-    reference. Still pinned: a name `local`ized, used by a named sub that
-    does not declare it, or passed to a `\@`-prototype argument.
+    reference. A named sub defined in a container's block keeps it alive,
+    as in perl (D294). Still open: a named sub inside a sub body does not
+    see that body's lexicals (perl: "will not stay shared", D296 covers
+    main-program blocks only).
   - An eval-only name in a closure that another closure also captures
     by name stays visible after its scope exits (perl: undef). (Global
     destruction, `exit` unwinding, `$|`, eval redefinition and eval-only
     closure names: closed by D290; eval-defined subs over lexicals,
     anonymous sub statements and forward declarations: D289.)
-  - Element arguments are not aliased through `@_`: `sub inc { $_[0]++ }
-    inc($a[1])` / `inc($h{k})` / `inc($r->[0])` leave the element alone
-    (perl increments it). Plain scalars are aliased.
-  - `foreach` over an array slice does not alias: `$_ *= 2 for @x[0,1]`
-    leaves `@x` unchanged.
+  - `@_` aliasing (D292) covers subs that write `$_[N]` directly; a sub
+    that hands `@_` to another sub which writes it (`&inner;`,
+    `inner(@_)`) is not detected, and a hash passed as `%h` passes copies
+    of its values. `map`/`grep` over a slice do not alias `$_`.
   - perlc emits no perl warnings (`untie attempted while N inner
     references still exist`, `Use of uninitialized value`).
 - Method-call argument leak: closed by D279 (2026-11-30).
