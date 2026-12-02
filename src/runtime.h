@@ -319,6 +319,18 @@ PerlValue *perl_hash_keys_count(struct PerlHash *h);
 void       perl_array_unshift_list(PerlArray *a, PerlArray *vals);
 /* Element count without tie dispatch (a fresh or synced list). */
 PerlValue *perl_array_len_raw(PerlArray *a);
+/* push_list_or_scalar that takes ownership of pv (no clone of a scalar). */
+void       perl_array_push_list_or_scalar_take(PerlArray *dst, PerlValue *pv);
+/* eval's stored result (owned by the eval), or a fresh undef when the body
+   died before storing one. */
+PerlValue *perl_eval_take(PerlValue *v);
+void       perl_die_owned(PerlValue *msg, const char *filename, int line);
+/* A shared, immortal undef: a placeholder that is never freed or written. */
+PerlValue *perl_ro_undef(void);
+/* Deref an owned temp ref and release it when the container has another
+   owner (refcount 0 = a named container, or >= 2); a sole owner keeps it. */
+PerlArray *perl_deref_array_tmp(PerlValue *ref);
+struct PerlHash *perl_deref_hash_tmp(PerlValue *ref);
 
 /* list-context return helpers for wantarray */
 PerlValue *perl_array_to_list_return(PerlArray *av); /* list ctx→LIST_RESULT; scalar→last elem */

@@ -76,8 +76,8 @@ A passing run ends with:
 
 ```text
 === Summary ===
-Total compared: 841
-PASS: 841
+Total compared: 847
+PASS: 847
 FAIL: 0
 All compared tests match perl output (within tolerance where applicable).
 ```
@@ -481,9 +481,11 @@ explicit level, e.g. `./perlc bench/nb.pl -O3 -o nb_opt3`.
 Current as of 2026-12-01. The open-item ledger is TESTS.md ("Open"); the
 fixed-defect write-ups live there too.
 
-- `tie` works for scalars, arrays, hashes, and filehandles. A tied
-  container's `DESTROY` runs on `untie`, not when a lexical goes out of
-  scope: perlc never frees a named `my @a`/`my %h` at scope exit.
+- `tie` works for scalars, arrays, hashes, and filehandles.
+- A lexical `my @a`/`my %h` is freed at scope exit (objects in it run
+  `DESTROY` then), except in a sub that creates a closure, or when its
+  name escapes (`\@a`, used by a closure, `local`, string `eval`). Those
+  stay allocated. `last`/`next`/`die` out of a block skip its frees.
 - Element arguments are not aliased through `@_` (`sub inc { $_[0]++ }
   inc($a[1])` leaves `$a[1]` alone), and `foreach` over an array slice
   does not alias.

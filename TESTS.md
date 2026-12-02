@@ -255,6 +255,82 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D286 (2026-12-01): memory leaks; lexical containers freed at scope
+exit.** A probe of 19 common shapes (100000 calls each) showed perl flat
+and perlc growing 30 MB to 1.2 GB in every one. Causes and fixes:
+- `perl_free`'s no-payload fast path took `tag < PERL_REF_SCALAR`, which
+  includes `PERL_STRING`: every freed string leaked its buffer (and any
+  `blessed_class` copy). The bound is now `< PERL_STRING`.
+- A lexical `my @a` / `my %h` was created on every scope entry and never
+  freed (so an object in it never ran DESTROY). It is now freed at scope
+  exit (fall-through and `return`) through an entry-block slot registered
+  with the scope (`trackLexicalContainer`), unless a whole-program scan
+  (`ctrEscapes`) finds it may escape: `\@a`/`\%h`, used by a closure or
+  a named sub that does not declare it, `local`, a `\@`-prototype
+  argument, a string `eval` in the sub, or ANY anonymous sub in the same
+  sub (an AnonSub captures every visible block-scoped array/hash, used or
+  not). Escapes are keyed by the enclosing sub, so `@a` captured in one
+  sub does not pin `@a` elsewhere.
+- Values the codegen treated as borrowed were fresh: `perl_alloc_string_len`
+  (every string literal), `perl_call_code_ref`, `perl_make_closure`,
+  `perl_make_code_ref`, `perl_hash_size`, `perl_array_to_list_return` and
+  friends, `perl_join`/`perl_reverse_str`/`perl_pack`/`perl_unpack`,
+  `perl_wantarray`, `perl_isa_check`, `perl_can_check`, `perl_su_reftype`,
+  `perl_dispatch_method_super`, `perl_hash_delete_str`, `perl_array_delete`
+  are now owned temps; `perl_hash_pairs_array`/`perl_each_hash` are fresh
+  arrays.
+- Runtime: 117 `perl_array_push(a, perl_alloc_*(...))` /
+  `perl_array_push(a, perl_clone(...))` sites cloned a fresh value and
+  dropped the original (now `push_nc`); `sort_copy_with` /
+  `perl_sort_custom` / `perl_reverse_array` double clones.
+- Codegen sites that dropped a temporary: list literals and other
+  `push_list_or_scalar` sites (`pushListOrScalar` hands an owned value
+  over), the anon-sub placeholder undef, map/grep's `$_` placeholder and
+  boxed lengths, eval's placeholder/`$@`/result clone (`perl_eval_take`),
+  `die "literal"` (`perl_die_owned`), range endpoints, sprintf/pack
+  arguments, join/reverse/sort inputs, `length`'s argument, `local`'s
+  right-hand side, a list assignment's fresh RHS (`while (my ($k,$v) =
+  each %h)`), the `while (my ...)` cells, an owned code value after
+  `$h{f}->()`, `push @{ EXPR }` / `@{ EXPR }` on an owned ref
+  (`perl_deref_array_tmp` releases it when the container has another
+  owner).
+- `isa`/`can` evaluated their argument twice (side effects ran twice) and
+  leaked the method argument array.
+- `perl_local_save` snapshotted a refcounted value (code ref, ref, qr)
+  without a reference: `local $SIG{__WARN__} = sub {}` over an existing
+  handler restored a freed closure (it worked only because the closure
+  used to leak). Refcounted values are saved as a clone and restored with
+  `perl_assign`.
+- `perl_assign` restored the target's capture count from before it
+  released the old value: `undef $f` where `$f = sub { ... $f ... }` left
+  the cell marked captured forever.
+- A taking push (`perl_array_push_list_or_scalar_take`,
+  `perl_unwrap_list_return_own`) copies an interned boolean instead of
+  storing it (`my @a = (1 == 1); $a[0]++` croaked "read-only").
+- Found by the ASan sweep (`tools/asan_sweep.sh`, all clean now):
+  `thread_wrapper` read its argument block after freeing it (every
+  `threads->create`); `perl_abs_path` overflowed a 1-byte buffer with
+  `strcpy(…, "/")` and read `dirpart` after freeing it; `CGI->new` kept a
+  borrowed pointer to the object in `s_cgi_default`; CGI `param`/
+  `multi_param` and IO::Select `handles` returned a list result wrapping
+  the object's own array (a list result owns its array); the sub inliner
+  freed an owned argument that the inlined body returned (`return $v` of
+  a string literal).
+Tools: `tools/leakcheck.sh prog.pl` links a program against the runtime
+built with ASan/LSan and `-DPERLC_NO_POOL` (no PerlValue/PerlArray pools,
+so each leaked value is visible); `tools/leaksummary.py N` lists sites
+leaking at least N objects; `tools/asan_sweep.sh` runs the test corpus
+under ASan for use-after-free. Tests (RSS-based, 2000 warm-up + 100000
+iterations, < 1 MB growth; perl prints "ok" too):
+`tests/leak_objects_{smoke,deep}.pl`, `tests/leak_closures_{smoke,deep}.pl`,
+`tests/leak_subs_{smoke,deep}.pl`.
+With D286: `make test-all` 847/847 (+ D271/D276/D259 OK), `make
+test-opt2` 847/847, `make bench-regress` PASS, TSan clean (setarch -R),
+`tools/asan_sweep.sh` clean over the corpus.
+Still leaks: a sub that creates any closure never frees its own lexical
+containers (closures over-capture every visible array/hash); `last`/`next`
+out of a block and `die` out of a scope skip that scope's frees.
+
 **D284 (2026-12-01): tied arrays and hashes.** `tie @a`/`tie %h`
 (also `tie my @a`, `tie @$r`, `tie %$r`) used to call
 `TIEARRAY`/`TIEHASH` and return the object, but nothing recorded it, so
@@ -767,11 +843,12 @@ Still open:
 - Scalar `FETCH` / `STORE`: closed by D277 (2026-11-30). Tied arrays
   and hashes: closed by D284 (2026-12-01).
 - Found while landing D284, not fixed:
-  - perlc never frees a named `my @a` / `my %h` at block or sub exit
-    (a plain hash holding an object never DESTROYs; a tied container's
-    DESTROY waits for `untie`). Named containers have no refcount, so
-    freeing them would dangle `return \@a`; a fix needs refcounted named
-    containers.
+  - Lexical containers are freed at scope exit since D286, except in a
+    sub that creates any closure (closures capture every visible
+    array/hash), or when the name escapes (`\@a`, closure use, `local`,
+    string eval). `last`/`next`/`die` out of a scope skip its frees. A
+    precise fix needs closures that capture only what they use, plus
+    refcounted named containers.
   - Element arguments are not aliased through `@_`: `sub inc { $_[0]++ }
     inc($a[1])` / `inc($h{k})` / `inc($r->[0])` leave the element alone
     (perl increments it). Plain scalars are aliased.

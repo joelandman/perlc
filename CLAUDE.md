@@ -13,7 +13,7 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
 
 ## Open (2026-12-01)
 
-`make test-all` is 841/841 (and `make test-opt2` 841/841), then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 847/847 (and `make test-opt2` 847/847), then `D271_OK`, `D276_OK`, and `D259_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
@@ -24,11 +24,21 @@ losing unboxed locals across a die out of `eval` (D282), and subs named
 `m`/`s`/`y`/`q`/`tr`/`qq`/`qw`/`qr`/`qx`, `qq =>`/`qw =>` keys, `qq {..}`,
 and `Class->can` (D283), tied arrays and hashes (D284), and `$#a = N`,
 subs ending in `splice`/`each`, `scalar keys %$r`, `exists $_[0]->{k}`
-(D285). Still open:
+(D285), and the memory leaks behind 30 MB-1.2 GB growth per 100k calls
+(D286: freed strings leaked their buffer; lexical `my @a`/`my %h` are now
+freed at scope exit; dozens of dropped temporaries). Still open:
 
-- Named `my @a`/`my %h` are never freed at scope exit (a tied container's
-  DESTROY waits for `untie`); element args are not aliased through `@_`;
+- A sub that creates any closure never frees its own lexical containers
+  (closures capture every visible array/hash); `last`/`next`/`die` out of
+  a scope skip its frees; element args are not aliased through `@_`;
   `foreach` over a slice does not alias. Details in TESTS.md "Open".
+- Not open, a design note (D286): a codegen value is freed by its consumer
+  only if `isOwnedTemp` knows its callee returns a fresh value. A new
+  runtime function that returns a fresh `PerlValue*` must be added to that
+  list (and a fresh `PerlArray*` to `isFreshArrayValue`), and runtime code
+  pushes fresh values with `perl_array_push_nc`, not `perl_array_push`.
+  `tools/leakcheck.sh` + `tools/leaksummary.py` find leaks;
+  `tools/asan_sweep.sh` finds use-after-free; `tests/leak_*` are the gate.
 - Not open, a design note (D284): `PerlArray`/`PerlHash` end with a
   `PerlTie *tie`; keep it last (codegen loads `elems`/`len` at fixed
   offsets). A program that ties a container sets `hasContainerTie_`,
@@ -1507,7 +1517,7 @@ code. See `TESTS.md` → "Real-world module survey" for full detail.
  | Complex CPAN OO / advanced `our` | **FIXED** — basic OO and chained `our` work. | `our ($a, $b)`, `our $x; our $y`, chained `our` expressions all work. Niche patterns (Dh_Lib.pm) untested. |
  | `eval`/`do` at runtime | **Final design** — dynamic `do FILE` / `eval EXPR` / runtime `require` launch `perlc --do-lib`/`--eval-lib` + `clang-22` through `/bin/sh` and `dlopen` the result. | Decided; not open. Constant evals compile in-process (`docs/do-eval-options.md`). A binary that hits a dynamic `do`/`eval` needs perlc + clang-22 + `/bin/sh` + a writable `/tmp` on the target. |
 | Auto-parallel `map`/`foreach` | **Landed** — closed-body Stage 45/46 (`autopar`, `mappar`, `sortpar`, …). | `docs/opt_strat.md`. Arbitrary blocks stay sequential by design. |
-| Tied arrays / hashes | **Implemented (D284)** — element FETCH/STORE, FETCHSIZE/STORESIZE, PUSH/POP/SHIFT/UNSHIFT/SPLICE, EXISTS/DELETE/CLEAR, FIRSTKEY/NEXTKEY/SCALAR, UNTIE. | DESTROY runs on `untie`, not at scope exit (named containers are never freed at scope exit). |
+| Tied arrays / hashes | **Implemented (D284)** — element FETCH/STORE, FETCHSIZE/STORESIZE, PUSH/POP/SHIFT/UNSHIFT/SPLICE, EXISTS/DELETE/CLEAR, FIRSTKEY/NEXTKEY/SCALAR, UNTIE. | DESTROY runs at scope exit for a non-escaping lexical (D286), else on `untie`. |
 | `pidigits.pl` vs perl | **PASS** — was `undef $s` not clearing accumulator, not mini-gmp. | No remaining gap. |
 
 ## Build & test

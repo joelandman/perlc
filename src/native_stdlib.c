@@ -29,6 +29,14 @@
 
 PerlValue *perl_stdlib_method(PerlValue *obj, const char *method, PerlArray *args);
 
+/* A list result owns its array (perl_array_to_list_return also frees it in
+   scalar context): an object's internal array goes out as a copy. */
+static PerlArray *nst_list_copy(PerlArray *src) {
+    PerlArray *a = perl_array_new();
+    for (long long i = 0; src && i < src->len; i++) perl_array_push(a, src->elems[i]);
+    return a;
+}
+
 static FILE *nst_fp(PerlValue *pv) {
     if (!pv) return NULL;
     if (pv->tag == PERL_FILEHANDLE) return (FILE *)pv->pval;
@@ -730,7 +738,7 @@ PerlArray *perl_socket_unpack_in(PerlValue *sa) {
     memset(&sin, 0, sizeof sin);
     if (s && ln >= (long long)sizeof(sin.sin_family) + 2 + 4)
         memcpy(&sin, s, (size_t)(ln < (long long)sizeof sin ? ln : (long long)sizeof sin));
-    perl_array_push(av, perl_alloc_int(ntohs(sin.sin_port)));
+    perl_array_push_nc(av, perl_alloc_int(ntohs(sin.sin_port)));
     perl_array_push(av, nst_pack4(&sin.sin_addr));
     free(s);
     return av;
@@ -744,7 +752,7 @@ PerlArray *perl_socket_unpack_un(PerlValue *sa) {
     memset(&un, 0, sizeof un);
     if (s && ln > 0)
         memcpy(&un, s, (size_t)(ln < (long long)sizeof un ? ln : (long long)sizeof un));
-    perl_array_push(av, perl_alloc_string(un.sun_path));
+    perl_array_push_nc(av, perl_alloc_string(un.sun_path));
     free(s);
     return av;
 }
@@ -2011,7 +2019,9 @@ static PerlValue *nst_cgi_new(PerlArray *args) {
     obj = perl_ref_hash(h);
     if (obj->blessed_class) free(obj->blessed_class);
     obj->blessed_class = strdup("CGI");
-    s_cgi_default = obj;
+    /* the caller frees the returned value after copying it: keep our own */
+    if (s_cgi_default) perl_free(s_cgi_default);
+    s_cgi_default = perl_clone(obj);
     return obj;
 }
 
@@ -2103,7 +2113,7 @@ static PerlValue *nst_cgi_method(PerlValue *obj, const char *method, PerlArray *
             {
                 PerlValue *nv = perl_hash_get_str_ref(nst_href(obj), "names");
                 if (nv && nv->tag == PERL_REF_ARRAY) {
-                    if (wa) return perl_array_to_list_return((PerlArray *)nv->pval);
+                    if (wa) return perl_array_to_list_return(nst_list_copy((PerlArray *)nv->pval));
                     {
                         PerlArray *av = (PerlArray *)nv->pval;
                         return av->len ? perl_clone(av->elems[av->len - 1]) : perl_alloc_undef();
@@ -2118,7 +2128,7 @@ static PerlValue *nst_cgi_method(PerlValue *obj, const char *method, PerlArray *
             free(k);
             if (slot && slot->tag == PERL_REF_ARRAY) {
                 PerlArray *av = (PerlArray *)slot->pval;
-                if (wa) return perl_array_to_list_return(av);
+                if (wa) return perl_array_to_list_return(nst_list_copy(av));
                 return av->len ? perl_clone(av->elems[0]) : perl_alloc_undef();
             }
             return perl_alloc_undef();
@@ -2530,7 +2540,7 @@ PerlValue *perl_stdlib_method(PerlValue *obj, const char *method, PerlArray *arg
             if (strcmp(method, "count") == 0)
                 return perl_alloc_int(hs ? hs->len : 0);
             if (strcmp(method, "handles") == 0)
-                return hs ? perl_array_to_list_return(hs) : perl_array_to_list_return(perl_anon_array_new());
+                return perl_array_to_list_return(hs ? nst_list_copy(hs) : perl_anon_array_new());
             if (strcmp(method, "can_read") == 0 || strcmp(method, "can_write") == 0 ||
                 strcmp(method, "can_error") == 0) {
                 fd_set fds;

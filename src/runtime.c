@@ -328,7 +328,13 @@ static PerlArray *flat_deref_route(PerlValue *ref) {
     return flat_fork_in_place(ref);
 }
 
+/* -DPERLC_NO_POOL (leak checking only): every PerlValue and PerlArray is
+   its own malloc/free, so LeakSanitizer/ASan see each leaked or reused
+   value. tools/leakcheck.sh builds a program this way. */
 static inline PerlValue *pv_alloc(void) {
+#ifdef PERLC_NO_POOL
+    return calloc(1, sizeof(PerlValue));
+#endif
     if (__builtin_expect(pv_freelist_ != NULL, 1)) {
         PerlValue *v  = pv_freelist_;
         pv_freelist_  = (PerlValue *)v->pval;
@@ -357,6 +363,10 @@ static inline PerlValue *pv_alloc(void) {
 }
 
 static inline void pv_pool_push(PerlValue *v) {
+#ifdef PERLC_NO_POOL
+    free(v);
+    return;
+#endif
     pv_free_track(v);
     v->pval      = pv_freelist_;
     pv_freelist_ = v;
@@ -373,6 +383,14 @@ static inline void pv_pool_push(PerlValue *v) {
 static __thread PerlArray *pa_pool_ = NULL;
 
 static inline PerlArray *pa_alloc(void) {
+#ifdef PERLC_NO_POOL
+    {
+        PerlArray *a = calloc(1, sizeof *a);
+        a->cap = 8;
+        a->elems = malloc(a->cap * sizeof(PerlValue *));
+        return a;
+    }
+#endif
     if (__builtin_expect(pa_pool_ != NULL, 1)) {
         PerlArray *a = pa_pool_;
         pa_pool_ = (PerlArray *)a->mu;  /* restore pool chain from mu field */
@@ -390,6 +408,11 @@ static inline PerlArray *pa_alloc(void) {
 }
 
 static inline void pa_pool_push(PerlArray *a) {
+#ifdef PERLC_NO_POOL
+    free(a->elems);
+    free(a);
+    return;
+#endif
     if (a->cap > PA_POOL_CAP_MAX) {
         free(a->elems);
         a->elems = malloc(8 * sizeof(PerlValue *));
@@ -513,8 +536,31 @@ static __thread int        s_local_depth = 0;
 
 int perl_local_save_depth(void) { return s_local_depth; }
 
+/* Payloads held by reference count: a struct copy is not a second owner. */
+static int local_rc_tag(int tag) {
+    return tag == PERL_CODE_REF || tag == PERL_REF_ARRAY || tag == PERL_REF_HASH ||
+           tag == PERL_REF_SCALAR || tag == PERL_QR || tag == PERL_BIGINT ||
+           tag == PERL_CPLX_ROW || tag == PERL_PAIR_ELEM;
+}
+#define LOCAL_SAVED_CLONE ((void *)1)
+
 void perl_local_save(PerlValue *pv) {
     if (s_local_depth >= LOCAL_STACK_MAX) return;
+    /* A refcounted value is saved as a real clone (its own reference):
+       the struct snapshot below shared the payload without a count, so
+       the in-scope assignment freed it (`local $SIG{__WARN__} = sub {}`
+       over an existing handler restored a freed closure). */
+    if (local_rc_tag(pv->tag)) {
+        LocalEntry *e = &s_local_stack[s_local_depth];
+        e->type = LOCAL_SCALAR;
+        e->ptr = pv;
+        e->ptr2 = LOCAL_SAVED_CLONE;
+        e->saved2 = perl_clone(pv);
+        memset(&e->saved, 0, sizeof e->saved);
+        s_local_depth++;
+        return;
+    }
+    s_local_stack[s_local_depth].ptr2 = NULL;
     /* D208 (2026-11-07): rows WITH a backing now register the saved copy as
        a real share (its own registry node + refcount) — this fixes a
        pre-D207-era leak/UAF: perl_local_save never shared a FLAT row, so
@@ -577,7 +623,16 @@ void perl_local_restore_to(int depth) {
             PerlHash *cur   = *slot;
             *slot = (PerlHash *)e->saved2;
             if (cur != e->saved2) perl_hash_free(cur);
+        } else if (e->ptr2 == LOCAL_SAVED_CLONE) { /* LOCAL_SCALAR, clone */
+            perl_assign(e->ptr, (PerlValue *)e->saved2);
+            perl_free((PerlValue *)e->saved2);
+            e->saved2 = NULL;
         } else { /* LOCAL_SCALAR */
+            /* a refcounted in-scope value gives its reference back */
+            if (local_rc_tag(e->ptr->tag) && !(e->ptr->flags & PV_FLAG_TIED)) {
+                PerlValue undef_v = { .tag = PERL_UNDEF };
+                perl_assign(e->ptr, &undef_v);
+            }
             /* free any existing string/blessed_class in the target */
             if ((e->ptr->tag == PERL_STRING) && e->ptr->sval) free(e->ptr->sval);
             if ((e->ptr->tag == PERL_FLAT_ARRAY) && e->ptr->pval)
@@ -1034,7 +1089,8 @@ PerlArray *perl_unwrap_list_return_own(PerlValue *pv) {
     if (!pv) return perl_array_new();
     if (pv->tag == PERL_LIST_RESULT && pv->pval) return perl_unwrap_list_return(pv);
     PerlArray *av = perl_array_new();
-    perl_array_push_nc(av, pv);
+    if (pv->flags & (PV_FLAG_IMMORTAL | PV_FLAG_SHARED)) perl_array_push(av, pv);
+    else perl_array_push_nc(av, pv);
     return av;
 }
 
@@ -1096,11 +1152,11 @@ PerlArray *perl_caller(int level) {
     int idx = s_call_depth - 1 - level;
     if (idx < 0) return perl_array_new(); /* out of range → empty list */
     PerlArray *a = perl_array_new();
-    perl_array_push(a, perl_alloc_string(s_call_stack[idx].package
+    perl_array_push_nc(a, perl_alloc_string(s_call_stack[idx].package
                                           ? s_call_stack[idx].package : "main"));
-    perl_array_push(a, perl_alloc_string(s_call_stack[idx].file
+    perl_array_push_nc(a, perl_alloc_string(s_call_stack[idx].file
                                           ? s_call_stack[idx].file : ""));
-    perl_array_push(a, perl_alloc_int(s_call_stack[idx].line));
+    perl_array_push_nc(a, perl_alloc_int(s_call_stack[idx].line));
     return a;
 }
 
@@ -2952,8 +3008,10 @@ HOTX void perl_free(PerlValue *v) {
        recursion, tight numeric loops (nb.pl) — virtually every freed value
        is exactly this, so this turns a branch chain + an extra free()
        into two checks and a pool push. Behaviour-identical: for these
-       tags the slow path frees nothing and also sets flags=0 before pooling. */
-    if (v->tag < PERL_REF_SCALAR) {
+       tags the slow path frees nothing and also sets flags=0 before pooling.
+       PERL_STRING (3) must NOT take it: it owns sval (the old
+       `< PERL_REF_SCALAR` bound leaked every freed string's buffer). */
+    if (v->tag < PERL_STRING) {
         v->flags = 0;
         pv_pool_push(v);
         return;
@@ -3879,6 +3937,12 @@ HOTX void perl_assign(PerlValue *dst, const PerlValue *src) {
         if (tie_obj && dst != s_tie_rmw_cell) tie_scalar_store(dst);
         return;
     }
+    /* Releasing dst's old payload can change dst's own capture count: a
+       closure that captured dst dies with the code ref it held (`undef
+       $f` where $f = sub { ... $f ... }). Take the count as it is now, not
+       as it was on entry, or the cell stays "captured" and never frees. */
+    preserved_flags = (preserved_flags & ~(PV_CAPTURE_MASK | PV_FLAG_CAPTURE_RELEASED)) |
+                      (dst->flags & (PV_CAPTURE_MASK | PV_FLAG_CAPTURE_RELEASED));
     *dst = *src;
     dst->flags = preserved_flags | src_utf8;  /* identity bits + D90 UTF8 value bit */
     if (tie_obj) dst->_pad_reserved = tie_obj;
@@ -5186,6 +5250,39 @@ void perl_array_unshift(PerlArray *a, PerlValue *v) {
     a->len++;
 }
 
+void perl_array_push_list_or_scalar_take(PerlArray *dst, PerlValue *pv) {
+    if (!pv) return;
+    int is_list = pv->tag == PERL_LIST_RESULT;
+    /* an interned boolean / shared cell is never taken: store a copy */
+    if (is_list || dst->tie || (pv->flags & (PV_FLAG_IMMORTAL | PV_FLAG_SHARED))) {
+        perl_array_push_list_or_scalar(dst, pv);   /* frees a list wrapper */
+        if (!is_list) perl_free(pv);
+        return;
+    }
+    perl_array_push_nc(dst, pv);
+}
+
+static PerlValue s_ro_undef = { .tag = PERL_UNDEF, .flags = PV_FLAG_IMMORTAL };
+PerlValue *perl_ro_undef(void) { return &s_ro_undef; }
+
+PerlArray *perl_deref_array_tmp(PerlValue *ref) {
+    PerlArray *av = perl_deref_array(ref);
+    if (ref && ref->tag == PERL_REF_ARRAY && av && ref->pval == av && av->refcount != 1)
+        perl_free(ref);
+    return av;
+}
+
+PerlHash *perl_deref_hash_tmp(PerlValue *ref) {
+    PerlHash *hv = perl_deref_hash(ref);
+    if (ref && ref->tag == PERL_REF_HASH && hv && ref->pval == hv && hv->refcount != 1)
+        perl_free(ref);
+    return hv;
+}
+
+PerlValue *perl_eval_take(PerlValue *v) {
+    return v ? v : perl_alloc_undef();
+}
+
 PerlValue *perl_array_len_raw(PerlArray *a) {
     return perl_alloc_int(a ? a->len : 0);
 }
@@ -5945,7 +6042,7 @@ PerlArray *perl_hash_autoviv_array(PerlHash *h, const char *key) {
             double *dptr = (double *)e->val->pval;
             long long n = e->val->matchpos;
             for (long long i = 0; i < n; i++)
-                perl_array_push(inner, perl_alloc_float(dptr[i]));
+                perl_array_push_nc(inner, perl_alloc_float(dptr[i]));
             perl_free(e->val);
             PerlValue *ref = perl_ref_array(inner);
             e->val = ref;
@@ -5955,8 +6052,8 @@ PerlArray *perl_hash_autoviv_array(PerlHash *h, const char *key) {
         if (e->val->tag == PERL_FLOAT_PAIR) {
             PerlArray *inner = perl_anon_array_new();
             double elem[2]; elem[0] = e->val->fval; elem[1] = (double)(long long)e->val->matchpos;
-            perl_array_push(inner, perl_alloc_float(elem[0]));
-            perl_array_push(inner, perl_alloc_float(elem[1]));
+            perl_array_push_nc(inner, perl_alloc_float(elem[0]));
+            perl_array_push_nc(inner, perl_alloc_float(elem[1]));
             perl_free(e->val);
             PerlValue *ref = perl_ref_array(inner);
             e->val = ref;
@@ -6028,7 +6125,7 @@ PerlArray *perl_array_autoviv_array_from_scalar(PerlValue **slot, long long idx)
         double *dptr = (double *)pv->pval;
         long long n = pv->matchpos;
         for (long long j = 0; j < n; j++)
-            perl_array_push(inner, perl_alloc_float(dptr[j]));
+            perl_array_push_nc(inner, perl_alloc_float(dptr[j]));
         PerlValue *ref = perl_ref_array(inner);
         *slot = ref;
         return inner;
@@ -6037,8 +6134,8 @@ PerlArray *perl_array_autoviv_array_from_scalar(PerlValue **slot, long long idx)
     if (pv && pv->tag == PERL_FLOAT_PAIR) {
         PerlArray *inner = perl_anon_array_new();
         double elem[2]; elem[0] = pv->fval; elem[1] = (double)(long long)pv->matchpos;
-        perl_array_push(inner, perl_alloc_float(elem[0]));
-        perl_array_push(inner, perl_alloc_float(elem[1]));
+        perl_array_push_nc(inner, perl_alloc_float(elem[0]));
+        perl_array_push_nc(inner, perl_alloc_float(elem[1]));
         PerlValue *ref = perl_ref_array(inner);
         *slot = ref;
         return inner;
@@ -6071,7 +6168,7 @@ PerlArray *perl_hash_autoviv_array_idx(PerlHash *parent, const char *key) {
             double *dptr = (double *)pv->pval;
             long long n = pv->matchpos;
             for (long long j = 0; j < n; j++)
-                perl_array_push(inner, perl_alloc_float(dptr[j]));
+                perl_array_push_nc(inner, perl_alloc_float(dptr[j]));
             PerlValue *ref = perl_ref_array(inner);
             *slot = ref;
             return inner;
@@ -6080,8 +6177,8 @@ PerlArray *perl_hash_autoviv_array_idx(PerlHash *parent, const char *key) {
         if (pv && pv->tag == PERL_FLOAT_PAIR) {
             PerlArray *inner = perl_anon_array_new();
             double elem2[2]; elem2[0] = pv->fval; elem2[1] = (double)(long long)pv->matchpos;
-            perl_array_push(inner, perl_alloc_float(elem2[0]));
-            perl_array_push(inner, perl_alloc_float(elem2[1]));
+            perl_array_push_nc(inner, perl_alloc_float(elem2[0]));
+            perl_array_push_nc(inner, perl_alloc_float(elem2[1]));
             PerlValue *ref = perl_ref_array(inner);
             *slot = ref;
             return inner;
@@ -6122,7 +6219,7 @@ PerlHash *perl_array_autoviv_hash_idx(PerlArray *parent, long long idx) {
     long long i = idx < 0 ? idx + parent->len : idx;
     if (i < 0 || i >= parent->len) {
         while ((long long)parent->len <= i)
-            perl_array_push(parent, perl_alloc_undef());
+            perl_array_push_nc(parent, perl_alloc_undef());
     }
     PerlValue **elem = &parent->elems[i];
     PerlValue *pv = *elem;
@@ -6134,7 +6231,7 @@ PerlHash *perl_array_autoviv_hash_idx(PerlArray *parent, long long idx) {
         double *dptr = (double *)pv->pval;
         long long n = pv->matchpos;
         for (long long j = 0; j < n; j++)
-            perl_array_push(tmp, perl_alloc_float(dptr[j]));
+            perl_array_push_nc(tmp, perl_alloc_float(dptr[j]));
         PerlValue *ref = perl_ref_array(tmp);
         *elem = ref;
         pv = ref;
@@ -6142,8 +6239,8 @@ PerlHash *perl_array_autoviv_hash_idx(PerlArray *parent, long long idx) {
     if (pv && pv->tag == PERL_FLOAT_PAIR) {
         PerlArray *tmp = perl_anon_array_new();
         double elem2[2]; elem2[0] = pv->fval; elem2[1] = (double)(long long)pv->matchpos;
-        perl_array_push(tmp, perl_alloc_float(elem2[0]));
-        perl_array_push(tmp, perl_alloc_float(elem2[1]));
+        perl_array_push_nc(tmp, perl_alloc_float(elem2[0]));
+        perl_array_push_nc(tmp, perl_alloc_float(elem2[1]));
         PerlValue *ref = perl_ref_array(tmp);
         *elem = ref;
         pv = ref;
@@ -6170,7 +6267,7 @@ PerlArray *perl_array_autoviv_array_idx(PerlArray *parent, long long idx) {
     if (i < 0 || i >= parent->len) {
         /* Index out of bounds — create undef slot, then autoviv */
         while ((long long)parent->len <= i)
-            perl_array_push(parent, perl_alloc_undef());
+            perl_array_push_nc(parent, perl_alloc_undef());
     }
     PerlValue **elem = &parent->elems[i];
     return perl_array_autoviv_array_from_scalar(elem, idx);
@@ -6192,7 +6289,7 @@ PerlHash *perl_hash_autoviv_hash_idx(PerlHash *parent, const char *key) {
             double *dptr = (double *)pv->pval;
             long long n = pv->matchpos;
             for (long long j = 0; j < n; j++)
-                perl_array_push(tmp, perl_alloc_float(dptr[j]));
+                perl_array_push_nc(tmp, perl_alloc_float(dptr[j]));
             PerlValue *ref = perl_ref_array(tmp);
             *slot = ref;
             pv = ref;
@@ -6200,8 +6297,8 @@ PerlHash *perl_hash_autoviv_hash_idx(PerlHash *parent, const char *key) {
         if (pv && pv->tag == PERL_FLOAT_PAIR) {
             PerlArray *tmp = perl_anon_array_new();
             double elem2[2]; elem2[0] = pv->fval; elem2[1] = (double)(long long)pv->matchpos;
-            perl_array_push(tmp, perl_alloc_float(elem2[0]));
-            perl_array_push(tmp, perl_alloc_float(elem2[1]));
+            perl_array_push_nc(tmp, perl_alloc_float(elem2[0]));
+            perl_array_push_nc(tmp, perl_alloc_float(elem2[1]));
             PerlValue *ref = perl_ref_array(tmp);
             *slot = ref;
             pv = ref;
@@ -6240,7 +6337,7 @@ PerlHash *perl_array_autoviv_hash_from_scalar(PerlValue **slot, long long idx) {
         double *dptr = (double *)pv->pval;
         long long n = pv->matchpos;
         for (long long j = 0; j < n; j++)
-            perl_array_push(tmp, perl_alloc_float(dptr[j]));
+            perl_array_push_nc(tmp, perl_alloc_float(dptr[j]));
         PerlValue *ref = perl_ref_array(tmp);
         *slot = ref;
         pv = ref;
@@ -6249,8 +6346,8 @@ PerlHash *perl_array_autoviv_hash_from_scalar(PerlValue **slot, long long idx) {
     if (pv && pv->tag == PERL_FLOAT_PAIR) {
         PerlArray *tmp = perl_anon_array_new();
         double elem[2]; elem[0] = pv->fval; elem[1] = (double)(long long)pv->matchpos;
-        perl_array_push(tmp, perl_alloc_float(elem[0]));
-        perl_array_push(tmp, perl_alloc_float(elem[1]));
+        perl_array_push_nc(tmp, perl_alloc_float(elem[0]));
+        perl_array_push_nc(tmp, perl_alloc_float(elem[1]));
         PerlValue *ref = perl_ref_array(tmp);
         *slot = ref;
         pv = ref;
@@ -7224,13 +7321,20 @@ static void *thread_wrapper(void *arg) {
     /* call the closure/code-ref with the supplied args */
     PerlValue *result = perl_call_code_ref(ta->code_pv, ta->args);
     ta->thread->result = result ? perl_clone(result) : perl_alloc_undef();
+    /* the result is cloned above; drop it unless it is an argument cell
+       or a list (which may wrap the argument array itself) */
+    int aliased = !result || result->tag == PERL_LIST_RESULT;
+    for (long long i = 0; !aliased && ta->args && i < ta->args->len; i++)
+        if (ta->args->elems[i] == result) aliased = 1;
     perl_array_free(ta->args);
+    if (!aliased) perl_free(result);
+    PerlThread *self = ta->thread;   /* ta is freed next */
     free(ta);
     /* remove from live registry */
     pthread_mutex_lock(&thread_registry_mu);
     for (int i = 0; i < thread_registry_count; i++) {
         PerlThread *t = (PerlThread *)thread_registry[i]->pval;
-        if (t == ta->thread) {
+        if (t == self) {
             thread_registry[i] = thread_registry[--thread_registry_count];
             break;
         }
@@ -7301,7 +7405,7 @@ PerlArray *perl_threads_list(void) {
     PerlArray *out = perl_array_new();
     pthread_mutex_lock(&thread_registry_mu);
     for (int i = 0; i < thread_registry_count; i++)
-        perl_array_push(out, perl_clone(thread_registry[i]));
+        perl_array_push_nc(out, perl_clone(thread_registry[i]));
     pthread_mutex_unlock(&thread_registry_mu);
     return out;
 }
@@ -8563,7 +8667,7 @@ PerlValue *perl_dispatch_method(PerlValue *obj, const char *method, PerlArray *a
             PerlValue *code_pv = args->elems[0];
             PerlArray *thread_args = perl_array_new();
             for (long long i = 1; i < args->len; i++)
-                perl_array_push(thread_args, perl_clone(args->elems[i]));
+                perl_array_push_nc(thread_args, perl_clone(args->elems[i]));
             return perl_threads_create(code_pv, thread_args);
         }
     }
@@ -8858,7 +8962,7 @@ PerlArray *perl_hash_pairs_array(PerlValue *pv) {
     if (!hv) return out;
     for (int b = 0; b < PERL_HASH_BUCKETS; b++) {
         for (PerlHashEntry *e = hv->buckets[b]; e; e = e->next) {
-            perl_array_push(out,
+            perl_array_push_nc(out,
                 perl_alloc_string_len(e->key ? e->key : "",
                                       (long long)(e->key ? strlen(e->key) : 0)));
             perl_array_push(out, e->val);
@@ -9603,6 +9707,13 @@ static char *appendDieLocation(char *msg, const char *filename, int line) {
      return buf;
  }
 
+/* die with an owned message: perl_die frees it once $@ holds its copy. */
+static __thread PerlValue *s_die_owned_msg;
+void perl_die_owned(PerlValue *msg, const char *filename, int line) {
+    s_die_owned_msg = msg;
+    perl_die(msg, filename, line);
+}
+
 void perl_die(PerlValue *msg, const char *filename, int line) {
      /* D102: die REF / die $blessed_obj propagates the reference itself,
         unmodified — confirmed directly against real Perl that no
@@ -9642,6 +9753,7 @@ void perl_die(PerlValue *msg, const char *filename, int line) {
              perl_assign(&s_dollar_at, &pv);
          }
          free(full);
+         if (msg && s_die_owned_msg == msg) { s_die_owned_msg = NULL; perl_free(msg); }
          perl_local_restore_to(s_eval_local_depth[s_eval_depth - 1]);
          longjmp(*s_eval_stack[s_eval_depth - 1], 1);
      }
@@ -10116,7 +10228,7 @@ static void json_encode_value(JsonBuf *b, PerlValue *v, int depth) {
             }
         } else {
             for (long long i = 0; i < n; i++)
-                perl_array_push(tmp, perl_alloc_undef());
+                perl_array_push_nc(tmp, perl_alloc_undef());
         }
         json_encode_array(b, tmp, depth);
         perl_array_free(tmp);
@@ -11221,16 +11333,16 @@ void perl_fpath_collect(PerlArray *dirs, PerlValue *pv) {
     if (pv->tag == PERL_REF_ARRAY && pv->pval) {
         PerlArray *av = (PerlArray *)pv->pval;
         for (long long i = 0; i < av->len; i++)
-            perl_array_push(dirs, perl_clone(av->elems[i]));
+            perl_array_push_nc(dirs, perl_clone(av->elems[i]));
         return;
     }
     if (pv->tag == PERL_LIST_RESULT && pv->pval) {
         PerlArray *av = (PerlArray *)pv->pval;
         for (long long i = 0; i < av->len; i++)
-            perl_array_push(dirs, perl_clone(av->elems[i]));
+            perl_array_push_nc(dirs, perl_clone(av->elems[i]));
         return;
     }
-    perl_array_push(dirs, perl_clone(pv));
+    perl_array_push_nc(dirs, perl_clone(pv));
 }
 
 /* make_path/mkpath core: mkdir each missing component; verbose prints
@@ -11252,7 +11364,7 @@ static void fpath_make_one(PerlArray *created, const char *dir) {
                 if (mv && mv->tag != PERL_UNDEF) mode = (mode_t)perl_to_int(mv);
                 if (mkdir(tmp, mode) == 0) {
                     fpath_verbose("mkdir %s\n", tmp);
-                    perl_array_push(created, perl_alloc_string(tmp));
+                    perl_array_push_nc(created, perl_alloc_string(tmp));
                 }
                 errno = 0;
             }
@@ -11267,7 +11379,7 @@ static void fpath_make_one(PerlArray *created, const char *dir) {
         if (mv && mv->tag != PERL_UNDEF) mode = (mode_t)perl_to_int(mv);
         if (mkdir(tmp, mode) == 0) {
             fpath_verbose("mkdir %s\n", tmp);
-            perl_array_push(created, perl_alloc_string(tmp));
+            perl_array_push_nc(created, perl_alloc_string(tmp));
         }
         errno = 0;
     }
@@ -11375,7 +11487,7 @@ PerlValue *perl_remove_tree(PerlArray *dirs, PerlValue *opts_pv, int ctx) {
     }
     /* real File::Path::remove_tree returns ONE total count in BOTH
        contexts (list ctx = (TOTAL), scalar ctx = TOTAL) — probed. */
-    perl_array_push(counts, perl_alloc_int(total));
+    perl_array_push_nc(counts, perl_alloc_int(total));
     s_fpath_opts = NULL; s_fpath_verbose = 0;
     return fpath_list_or_count(counts, total, ctx);
 }
@@ -11430,7 +11542,7 @@ PerlArray *perl_readdir_all(PerlValue *dh) {
     if (!dh || dh->tag != PERL_DIRHANDLE || !dh->pval) return a;
     struct dirent *e;
     while ((e = readdir((DIR*)dh->pval)) != NULL)
-        perl_array_push(a, perl_alloc_string(e->d_name));
+        perl_array_push_nc(a, perl_alloc_string(e->d_name));
     return a;
 }
 
@@ -11912,7 +12024,7 @@ PerlArray *perl_unpack_to_array(PerlValue *fmt_pv, PerlValue *str_pv) {
             /* D85: 'a' (raw bytes) extraction may itself contain embedded
                NULs — perl_alloc_string(s) would silently re-truncate what
                was just correctly extracted above via perl_alloc_string_len. */
-            perl_array_push(result, perl_alloc_string_len(s, (long long)end));
+            perl_array_push_nc(result, perl_alloc_string_len(s, (long long)end));
             free(s);
             continue;
         }
@@ -11960,10 +12072,10 @@ PerlArray *perl_unpack_to_array(PerlValue *fmt_pv, PerlValue *str_pv) {
             size_bytes = 4;
             if (starCount) count = (long long)((slen - strpos) / size_bytes);
             for (long long c = 0; c < count; c++) {
-                if (strpos + 4 > slen) { perl_array_push(result, perl_alloc_undef()); continue; }
+                if (strpos + 4 > slen) { perl_array_push_nc(result, perl_alloc_undef()); continue; }
                 float fv;
                 memcpy(&fv, str + strpos, 4);
-                perl_array_push(result, perl_alloc_float((double)fv));
+                perl_array_push_nc(result, perl_alloc_float((double)fv));
                 strpos += 4;
             }
             continue;
@@ -11971,10 +12083,10 @@ PerlArray *perl_unpack_to_array(PerlValue *fmt_pv, PerlValue *str_pv) {
             size_bytes = 8;
             if (starCount) count = (long long)((slen - strpos) / size_bytes);
             for (long long c = 0; c < count; c++) {
-                if (strpos + 8 > slen) { perl_array_push(result, perl_alloc_undef()); continue; }
+                if (strpos + 8 > slen) { perl_array_push_nc(result, perl_alloc_undef()); continue; }
                 double dv;
                 memcpy(&dv, str + strpos, 8);
-                perl_array_push(result, perl_alloc_float(dv));
+                perl_array_push_nc(result, perl_alloc_float(dv));
                 strpos += 8;
             }
             continue;
@@ -11985,7 +12097,7 @@ PerlArray *perl_unpack_to_array(PerlValue *fmt_pv, PerlValue *str_pv) {
         if (starCount) count = (size_bytes > 0) ? (long long)((slen - strpos) / size_bytes) : 0;
         for (long long c = 0; c < count; c++) {
             if (strpos + size_bytes > slen) {
-                perl_array_push(result, perl_alloc_undef());
+                perl_array_push_nc(result, perl_alloc_undef());
                 continue;
             }
             unsigned char *bp = (unsigned char *)(str + strpos);
@@ -12016,7 +12128,7 @@ PerlArray *perl_unpack_to_array(PerlValue *fmt_pv, PerlValue *str_pv) {
                     val &= ((1LL << (size_bytes * 8)) - 1);
                 }
             }
-            perl_array_push(result, perl_alloc_int(val));
+            perl_array_push_nc(result, perl_alloc_int(val));
             strpos += size_bytes;
         }
     }
@@ -12267,7 +12379,7 @@ PerlValue *perl_oct_val(PerlValue *v) {
 PerlArray *perl_reverse_array(PerlArray *a) {
     PerlArray *r = perl_array_new();
     for (long long i = a->len - 1; i >= 0; i--)
-        perl_array_push(r, perl_clone(a->elems[i]));
+        perl_array_push_nc(r, perl_clone(a->elems[i]));
     return r;
 }
 
@@ -12494,7 +12606,7 @@ static void sort_stable_elems(PerlValue **elems, long long n,
 static PerlArray *sort_copy_with(PerlArray *a, int(*cmp)(const void*, const void*)) {
     PerlArray *r = perl_array_new();
     if (!a) return r;
-    for (long long i = 0; i < a->len; i++) perl_array_push(r, perl_clone(a->elems[i]));
+    for (long long i = 0; i < a->len; i++) perl_array_push_nc(r, perl_clone(a->elems[i]));
     sort_stable_elems(r->elems, r->len, cmp, 1, NULL, NULL);
     return r;
 }
@@ -12539,9 +12651,7 @@ PerlArray *perl_range(PerlValue *from, PerlValue *to) {
     long long lo = perl_to_int(from);
     long long hi = perl_to_int(to);
     for (long long i = lo; i <= hi; i++) {
-        PerlValue *pv = perl_alloc_int(i);
-        perl_array_push(a, pv);
-        perl_free(pv);
+        perl_array_push_nc(a, perl_alloc_int(i));
     }
     return a;
 }
@@ -15320,30 +15430,30 @@ PerlValue *perl_time_val(void) {
 static PerlArray *_broken_time(time_t t) {
     struct tm *tm = localtime(&t);
     PerlArray *a = perl_array_new();
-    perl_array_push(a, perl_alloc_int(tm->tm_sec));
-    perl_array_push(a, perl_alloc_int(tm->tm_min));
-    perl_array_push(a, perl_alloc_int(tm->tm_hour));
-    perl_array_push(a, perl_alloc_int(tm->tm_mday));
-    perl_array_push(a, perl_alloc_int(tm->tm_mon));
-    perl_array_push(a, perl_alloc_int(tm->tm_year));
-    perl_array_push(a, perl_alloc_int(tm->tm_wday));
-    perl_array_push(a, perl_alloc_int(tm->tm_yday));
-    perl_array_push(a, perl_alloc_int(tm->tm_isdst));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_sec));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_min));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_hour));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_mday));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_mon));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_year));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_wday));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_yday));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_isdst));
     return a;
 }
 
 static PerlArray *_broken_time_gm(time_t t) {
     struct tm *tm = gmtime(&t);
     PerlArray *a = perl_array_new();
-    perl_array_push(a, perl_alloc_int(tm->tm_sec));
-    perl_array_push(a, perl_alloc_int(tm->tm_min));
-    perl_array_push(a, perl_alloc_int(tm->tm_hour));
-    perl_array_push(a, perl_alloc_int(tm->tm_mday));
-    perl_array_push(a, perl_alloc_int(tm->tm_mon));
-    perl_array_push(a, perl_alloc_int(tm->tm_year));
-    perl_array_push(a, perl_alloc_int(tm->tm_wday));
-    perl_array_push(a, perl_alloc_int(tm->tm_yday));
-    perl_array_push(a, perl_alloc_int(tm->tm_isdst));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_sec));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_min));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_hour));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_mday));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_mon));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_year));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_wday));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_yday));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_isdst));
     return a;
 }
 
@@ -15408,8 +15518,8 @@ PerlArray *perl_hires_gettimeofday_list(void) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     PerlArray *a = perl_array_new();
-    perl_array_push(a, perl_alloc_int((long long)ts.tv_sec));
-    perl_array_push(a, perl_alloc_int((long long)(ts.tv_nsec / 1000)));
+    perl_array_push_nc(a, perl_alloc_int((long long)ts.tv_sec));
+    perl_array_push_nc(a, perl_alloc_int((long long)(ts.tv_nsec / 1000)));
     return a;
 }
 
@@ -15631,7 +15741,7 @@ PerlArray *perl_uniq_list(PerlArray *a) {
                marker PerlValue* can be reused across every insertion here
                without being consumed or invalidated. */
             perl_hash_set_str(seen, s, marker);
-            perl_array_push(res, perl_clone(a->elems[i]));
+            perl_array_push_nc(res, perl_clone(a->elems[i]));
         }
         free(s);
     }
@@ -15670,7 +15780,7 @@ static PerlArray *sort_custom_impl(PerlArray *a, PerlSortCmpFn cmp,
     if (!a) { perl_sort_release_captures(captures); return res; }
     /* copy element pointers (shallow) */
     for (long long i = 0; i < a->len; i++)
-        perl_array_push(res, perl_clone(a->elems[i]));
+        perl_array_push_nc(res, perl_clone(a->elems[i]));
     /* D61: install the comparator's closure captures (if any) via the same
        s_current_captures context a closure call already uses, so the
        compiled comparator can read them with perl_get_capture(idx) — save
@@ -16328,7 +16438,7 @@ static void dumper_value(DumperBuf *b, PerlValue *v) {
             }
         } else {
             for (long long i = 0; i < n; i++)
-                perl_array_push(tmp, perl_alloc_undef());
+                perl_array_push_nc(tmp, perl_alloc_undef());
         }
         dumper_array(b, tmp);
         perl_array_free(tmp);
@@ -16662,8 +16772,18 @@ PerlValue *perl_abs_path(PerlValue *pathPV) {
                 p = *q ? q + 1 : q;
             }
         }
-        if (dirpart[0] == '\0') { strcpy(dirpart, "/"); }
+        if (dirpart[0] == '\0') { free(dirpart); dirpart = strdup("/"); }
         PerlValue *dirPV = perl_alloc_string(dirpart);
+        /* the tail-".." case below needs dirpart's parent; take it before
+           dirpart is freed (it was read after the free) */
+        char *parentPre = NULL;
+        {
+            char *ds = strrchr(dirpart, '/');
+            if (ds) {
+                parentPre = fspec_strndup(dirpart, ds - dirpart);
+                if (parentPre[0] == '\0') { free(parentPre); parentPre = strdup("/"); }
+            }
+        }
         free(dirpart);
         PerlValue *dirAbs = perl_abs_path(dirPV);
         perl_free(dirPV);
@@ -16681,12 +16801,9 @@ PerlValue *perl_abs_path(PerlValue *pathPV) {
                it — result is the realpath of dirpart with its OWN last
                component dropped (probed: "/tmp/x/.." with x a plain file →
                "/tmp"; "/tmp/.." → "/"). */
-            char *dslash = strrchr(dirpart, '/');
-            if (!dslash) { free(path); return perl_alloc_undef(); }
-            char *parentDir = fspec_strndup(dirpart, dslash - dirpart);
-            if (parentDir[0] == '\0') { strcpy(parentDir, "/"); }
-            PerlValue *pPV = perl_alloc_string(parentDir);
-            free(parentDir);
+            if (!parentPre) { free(path); return perl_alloc_undef(); }
+            PerlValue *pPV = perl_alloc_string(parentPre);
+            free(parentPre);
             PerlValue *parentAbs = perl_abs_path(pPV);
             perl_free(pPV);
             perl_free(dirAbs);
@@ -16697,6 +16814,7 @@ PerlValue *perl_abs_path(PerlValue *pathPV) {
             perl_free(parentAbs);
             return perl_alloc_string(parentS);
         }
+        free(parentPre);
         if (!parentAllDir) {
             free(path);
             return perl_alloc_undef();
@@ -17244,11 +17362,11 @@ PerlValue *perl_fspec_catfile(PerlArray *args) {
 PerlArray *perl_fspec_splitpath(PerlValue *pathPV, PerlValue *nofilePV) {
     PerlArray *r = perl_array_new();
     if (nofilePV && perl_is_true(nofilePV)) {
-        perl_array_push(r, perl_alloc_string(""));
+        perl_array_push_nc(r, perl_alloc_string(""));
         char *p = perl_to_string_dup(pathPV);
-        perl_array_push(r, perl_alloc_string(p));
+        perl_array_push_nc(r, perl_alloc_string(p));
         free(p);
-        perl_array_push(r, perl_alloc_string(""));
+        perl_array_push_nc(r, perl_alloc_string(""));
         return r;
     }
     char *p = perl_to_string_dup(pathPV);
@@ -17276,9 +17394,9 @@ PerlArray *perl_fspec_splitpath(PerlValue *pathPV, PerlValue *nofilePV) {
        anchored to the end by the dir group's /-terminated prefix); if the
        tail contains '/', the dir group covers it instead. dirEnd is already
        the last '/' so the tail is slash-free. */
-    perl_array_push(r, perl_alloc_string(""));           /* volume */
-    perl_array_push(r, perl_alloc_string_len(dir, dirlen));
-    perl_array_push(r, perl_alloc_string(file));
+    perl_array_push_nc(r, perl_alloc_string(""));           /* volume */
+    perl_array_push_nc(r, perl_alloc_string_len(dir, dirlen));
+    perl_array_push_nc(r, perl_alloc_string(file));
     free(p);
     return r;
 }
@@ -17587,7 +17705,7 @@ PerlValue *perl_fspec_abs2rel(PerlValue *pathPV, PerlValue *basePV) {
             } else {
                 /* unshift @reverse_base, pop @common */
                 PerlValue *c = common->elems[common->len - 1];
-                perl_array_push(out, perl_clone(c));
+                perl_array_push_nc(out, perl_clone(c));
                 perl_array_pop(common);
             }
         }
@@ -17925,17 +18043,17 @@ static PerlValue *tp_new_from_epoch(time_t epoch, int is_local) {
     struct tm tmbuf;
     struct tm *tm = is_local ? localtime_r(&epoch, &tmbuf) : gmtime_r(&epoch, &tmbuf);
     PerlArray *a = perl_anon_array_new();
-    perl_array_push(a, perl_alloc_int(tm->tm_sec));
-    perl_array_push(a, perl_alloc_int(tm->tm_min));
-    perl_array_push(a, perl_alloc_int(tm->tm_hour));
-    perl_array_push(a, perl_alloc_int(tm->tm_mday));
-    perl_array_push(a, perl_alloc_int(tm->tm_mon));
-    perl_array_push(a, perl_alloc_int(tm->tm_year + 1900));
-    perl_array_push(a, perl_alloc_int(tm->tm_wday));
-    perl_array_push(a, perl_alloc_int(tm->tm_yday));
-    perl_array_push(a, perl_alloc_int(tm->tm_isdst));
-    perl_array_push(a, perl_alloc_int((long long)epoch));
-    perl_array_push(a, perl_alloc_int(is_local));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_sec));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_min));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_hour));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_mday));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_mon));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_year + 1900));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_wday));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_yday));
+    perl_array_push_nc(a, perl_alloc_int(tm->tm_isdst));
+    perl_array_push_nc(a, perl_alloc_int((long long)epoch));
+    perl_array_push_nc(a, perl_alloc_int(is_local));
     PerlValue *r = perl_ref_array(a);
     r->blessed_class = strdup("Time::Piece");
     return r;
@@ -18297,13 +18415,13 @@ static int csv_parse_line(const CsvOpts *o, const char *buf, long long len,
         switch (state) {
         case ST_START:
             if (is_end) {
-                perl_array_push(out, perl_alloc_string_len(field, flen));
-                if (quoted_flags) perl_array_push(quoted_flags, perl_alloc_int(field_quoted));
+                perl_array_push_nc(out, perl_alloc_string_len(field, flen));
+                if (quoted_flags) perl_array_push_nc(quoted_flags, perl_alloc_int(field_quoted));
                 i++; break;
             }
             if (o->has_quote && c == o->quote) { state = ST_Q; field_quoted = 1; i++; break; }
             if (o->allow_whitespace && (c == ' ' || c == '\t')) { i++; break; }
-            if (c == o->sep) { perl_array_push(out, perl_alloc_string_len(field, flen)); flen = 0; i++; break; }
+            if (c == o->sep) { perl_array_push_nc(out, perl_alloc_string_len(field, flen)); flen = 0; i++; break; }
             state = ST_UNQ; field[flen++] = c; i++; break;
         case ST_UNQ:
             if (is_end || c == o->sep) {
@@ -18311,8 +18429,8 @@ static int csv_parse_line(const CsvOpts *o, const char *buf, long long len,
                 if (o->allow_whitespace)
                     while (pushlen > 0 && (field[pushlen - 1] == ' ' || field[pushlen - 1] == '\t'))
                         pushlen--;
-                perl_array_push(out, perl_alloc_string_len(field, pushlen));
-                if (quoted_flags) perl_array_push(quoted_flags, perl_alloc_int(field_quoted));
+                perl_array_push_nc(out, perl_alloc_string_len(field, pushlen));
+                if (quoted_flags) perl_array_push_nc(quoted_flags, perl_alloc_int(field_quoted));
                 flen = 0; field_quoted = 0; state = ST_START; i++; break;
             }
             if (o->has_quote && c == o->quote && !o->allow_loose_quotes) {
@@ -18335,8 +18453,8 @@ static int csv_parse_line(const CsvOpts *o, const char *buf, long long len,
             field[flen++] = c; i++; break;
         case ST_AFTERQ:
             if (is_end || c == o->sep) {
-                perl_array_push(out, perl_alloc_string_len(field, flen));
-                if (quoted_flags) perl_array_push(quoted_flags, perl_alloc_int(field_quoted));
+                perl_array_push_nc(out, perl_alloc_string_len(field, flen));
+                if (quoted_flags) perl_array_push_nc(quoted_flags, perl_alloc_int(field_quoted));
                 flen = 0; field_quoted = 0; state = ST_START; i++; break;
             }
             if (o->allow_whitespace && (c == ' ' || c == '\t')) { i++; break; }
@@ -19476,7 +19594,7 @@ PerlValue *perl_list_moreutils(const char *name, PerlArray *args) {
                     }
                 } else {
                     for (long long j = 0; j < ne; j++)
-                        perl_array_push(tmp, perl_alloc_undef());
+                        perl_array_push_nc(tmp, perl_alloc_undef());
                 }
                 avs[i] = tmp;
                 flatTmps[i] = tmp;
@@ -19487,7 +19605,7 @@ PerlValue *perl_list_moreutils(const char *name, PerlArray *args) {
         for (long long i = 0; i < max; i++)
             for (long long a = 0; a < n; a++) {
                 if (avs[a] && i < avs[a]->len) perl_array_push(out, avs[a]->elems[i]);
-                else perl_array_push(out, perl_alloc_undef());
+                else perl_array_push_nc(out, perl_alloc_undef());
             }
         free(avs);
         for (long long f = 0; f < n; f++)
@@ -19502,8 +19620,8 @@ PerlValue *perl_list_moreutils(const char *name, PerlArray *args) {
         PerlArray *src = perl_anon_array_new();
         for (long long i = 1; args && i < args->len; i++) perl_array_push(src, args->elems[i]);
         PerlArray *state = perl_anon_array_new();
-        perl_array_push(state, perl_alloc_int(0));
-        perl_array_push(state, perl_alloc_int(n));
+        perl_array_push_nc(state, perl_alloc_int(0));
+        perl_array_push_nc(state, perl_alloc_int(n));
         perl_array_push(state, perl_ref_array(src));
         PerlValue *stref = perl_ref_array(state);
         PerlArray *caps = perl_array_new();
@@ -19620,7 +19738,7 @@ PerlValue *perl_list_moreutils(const char *name, PerlArray *args) {
         for (long long i = 1; args && i < args->len; i++) {
             PerlValue *r = lmu_call_block(block, args->elems[i]);
             int t = perl_is_true(r); if (r) perl_free(r);
-            if (t) perl_array_push(out, perl_alloc_int(i - 1));
+            if (t) perl_array_push_nc(out, perl_alloc_int(i - 1));
         }
         if (wa) return perl_array_to_list_return(out);
         return perl_alloc_int(out->len);
@@ -20198,7 +20316,7 @@ PerlValue *perl_encode_call(const char *name, PerlArray *args) {
         PerlArray *a = perl_anon_array_new();
         const char *encs[] = {"utf8","UTF-8","ascii","US-ASCII","iso-8859-1","latin1",
                               "UTF-16","UTF-16LE","UTF-16BE","UTF-32", NULL};
-        for (int i = 0; encs[i]; i++) perl_array_push(a, perl_alloc_string(encs[i]));
+        for (int i = 0; encs[i]; i++) perl_array_push_nc(a, perl_alloc_string(encs[i]));
         if (perl_current_wantarray_ctx()) return perl_array_to_list_return(a);
         return perl_alloc_int(a->len);
     }
@@ -20254,7 +20372,7 @@ PerlValue *perl_encode_method(PerlValue *obj, const char *m, PerlArray *args) {
         return perl_alloc_string(enc);
     if (!strcmp(m, "encode")) {
         PerlArray *a = perl_array_new();
-        perl_array_push(a, perl_alloc_string(enc));
+        perl_array_push_nc(a, perl_alloc_string(enc));
         if (args && args->len > 0) perl_array_push_nc(a, args->elems[0]);
         PerlValue *r = perl_encode_call("encode", a);
         perl_array_free_nc(a);
@@ -20262,7 +20380,7 @@ PerlValue *perl_encode_method(PerlValue *obj, const char *m, PerlArray *args) {
     }
     if (!strcmp(m, "decode")) {
         PerlArray *a = perl_array_new();
-        perl_array_push(a, perl_alloc_string(enc));
+        perl_array_push_nc(a, perl_alloc_string(enc));
         if (args && args->len > 0) perl_array_push_nc(a, args->elems[0]);
         PerlValue *r = perl_encode_call("decode", a);
         perl_array_free_nc(a);
@@ -20308,19 +20426,19 @@ PerlValue *perl_binmode_fh(PerlValue *fh, PerlValue *layer) {
 
 static PerlArray *_stat_to_array(struct stat *st) {
     PerlArray *a = perl_array_new();
-    perl_array_push(a, perl_alloc_int((long long)st->st_dev));
-    perl_array_push(a, perl_alloc_int((long long)st->st_ino));
-    perl_array_push(a, perl_alloc_int((long long)st->st_mode));
-    perl_array_push(a, perl_alloc_int((long long)st->st_nlink));
-    perl_array_push(a, perl_alloc_int((long long)st->st_uid));
-    perl_array_push(a, perl_alloc_int((long long)st->st_gid));
-    perl_array_push(a, perl_alloc_int((long long)st->st_rdev));
-    perl_array_push(a, perl_alloc_int((long long)st->st_size));
-    perl_array_push(a, perl_alloc_int((long long)st->st_blksize));
-    perl_array_push(a, perl_alloc_int((long long)st->st_blocks));
-    perl_array_push(a, perl_alloc_int((long long)st->st_atime));
-    perl_array_push(a, perl_alloc_int((long long)st->st_mtime));
-    perl_array_push(a, perl_alloc_int((long long)st->st_ctime));
+    perl_array_push_nc(a, perl_alloc_int((long long)st->st_dev));
+    perl_array_push_nc(a, perl_alloc_int((long long)st->st_ino));
+    perl_array_push_nc(a, perl_alloc_int((long long)st->st_mode));
+    perl_array_push_nc(a, perl_alloc_int((long long)st->st_nlink));
+    perl_array_push_nc(a, perl_alloc_int((long long)st->st_uid));
+    perl_array_push_nc(a, perl_alloc_int((long long)st->st_gid));
+    perl_array_push_nc(a, perl_alloc_int((long long)st->st_rdev));
+    perl_array_push_nc(a, perl_alloc_int((long long)st->st_size));
+    perl_array_push_nc(a, perl_alloc_int((long long)st->st_blksize));
+    perl_array_push_nc(a, perl_alloc_int((long long)st->st_blocks));
+    perl_array_push_nc(a, perl_alloc_int((long long)st->st_atime));
+    perl_array_push_nc(a, perl_alloc_int((long long)st->st_mtime));
+    perl_array_push_nc(a, perl_alloc_int((long long)st->st_ctime));
     return a;
 }
 
@@ -20368,7 +20486,7 @@ PerlArray *perl_glob_val(PerlValue *pattern) {
     glob_t g;
     if (glob(pat, GLOB_TILDE | GLOB_BRACE, NULL, &g) == 0) {
         for (size_t i = 0; i < g.gl_pathc; i++)
-            perl_array_push(res, perl_alloc_string(g.gl_pathv[i]));
+            perl_array_push_nc(res, perl_alloc_string(g.gl_pathv[i]));
         globfree(&g);
     }
     free(pat);
@@ -20407,7 +20525,7 @@ PerlArray *perl_bsd_glob_val(PerlValue *pattern, PerlValue *flagsArg) {
     glob_t g;
     if (glob(pat, libcFlags, NULL, &g) == 0) {
         for (size_t i = 0; i < g.gl_pathc; i++)
-            perl_array_push(res, perl_alloc_string(g.gl_pathv[i]));
+            perl_array_push_nc(res, perl_alloc_string(g.gl_pathv[i]));
         globfree(&g);
     }
     free(pat);
@@ -20637,10 +20755,8 @@ PerlArray *perl_each_hash(PerlHash *h) {
         int pos = 0;
         while (e) {
             if (pos >= skip) {
-                PerlValue *kv = perl_alloc_string(e->key);
-                PerlValue *vv = perl_clone(e->val);
-                perl_array_push(out, kv);
-                perl_array_push(out, vv);
+                perl_array_push_nc(out, perl_alloc_string(e->key));
+                perl_array_push_nc(out, perl_clone(e->val));
                 if (e->next) {
                     iters[idx].bucket = b;
                     iters[idx].chain = pos + 1;
@@ -22213,7 +22329,7 @@ void perl_array_ensure_slot(PerlArray *parent, long long idx) {
     long long i = idx < 0 ? idx + parent->len : idx;
     if (i < 0 || i >= parent->len) {
         while ((long long)parent->len <= i)
-            perl_array_push(parent, perl_alloc_undef());
+            perl_array_push_nc(parent, perl_alloc_undef());
     }
     PerlValue *pv = parent->elems[i];
     if (!pv || pv->tag == PERL_UNDEF) {

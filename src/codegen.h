@@ -666,9 +666,20 @@ private:
     bool hasScalarTie_ = false;
     bool hasContainerTie_ = false; /* program ties an array or hash */
     bool noTieSync_ = false;       /* emitArrayPtr: skip the tied-array sync */
+    std::unordered_set<std::string> escapedCtrs_; /* lexical containers never freed */
+    std::unordered_map<const Node *, std::unordered_set<std::string>> escapedCtrsByFn_;
+    std::unordered_set<const Node *> ctrFnBodies_;
+    std::unordered_set<const Node *> ctrFnWithClosure_;
+    std::unordered_map<llvm::Value *, bool> ctrSlotIsHash_; /* scope slot -> is hash */
+    const Node *programRoot_ = nullptr;
+    const Node *ctrFnOverride_ = nullptr; /* anon sub body being emitted */
     bool noTieFetch_ = false;
     bool inTieRmw_ = false;
     llvm::Value *emitTieContainer(const Node &n, bool &isHash);
+    void pushListOrScalar(llvm::Value *arr, llvm::Value *v);
+    llvm::Value *derefTemp(llvm::Value *ref, bool isHash);
+    void freeScopeEntry(llvm::Value *v);
+    void trackLexicalContainer(const std::string &nm, llvm::Value *ctr, bool isHash);
     llvm::Value *emitTieRawCell(const Node &n);
     /* List ownership. isFreshArrayValue: v is a PerlArray* this site just
        built (a call to a known array-building runtime function) and not a
