@@ -676,6 +676,12 @@ private:
     std::unordered_map<llvm::Value *, unsigned> declSeq_; /* declaration order (captures) */
     unsigned declSeqCounter_ = 0;
     unsigned evalSubCounter_ = 0;          /* eval-defined closure subs */
+    llvm::Function *destructFn_ = nullptr;   /* __perlc_destruct (D290) */
+    /* main program's file-scope `my` globals in declaration order: (slot, kind 0/1/2) */
+    std::vector<std::pair<llvm::Value *, int>> mainLexicals_;
+    std::unordered_set<std::string> mainKeep_;   /* names a named sub / END uses */
+    std::unordered_set<llvm::Value *> evalClearSlots_;  /* D290 eval-only capture cells */
+    std::unordered_set<llvm::Value *> captureSlots_;    /* closure capture allocas */
     std::vector<std::unique_ptr<Node>> pendingEvalNodes_;  /* keep desugared eval nodes alive */
     std::unordered_map<llvm::Value *, bool> ctrSlotIsHash_; /* scope slot -> is hash */
     const Node *programRoot_ = nullptr;
@@ -687,6 +693,9 @@ private:
     llvm::Value *derefTemp(llvm::Value *ref, bool isHash);
     void freeScopeEntry(llvm::Value *v);
     void registerCleanup(llvm::Value *p, int kind);
+    void noteMainLexical(llvm::Value *slot, int kind, const std::string &nm, bool lexical);
+    void freeScopeEntries(const std::vector<llvm::Value *> &entries);
+    void noteEvalOnlyCapture(const std::string &nm, llvm::Value *cell);
     void truncateCleanup(size_t from);
     bool dieCleanup_ = false;                       /* program can catch a die */
     std::unordered_set<llvm::Value *> cleanupMarkers_; /* cleanup-depth slots in pvScopes_ */

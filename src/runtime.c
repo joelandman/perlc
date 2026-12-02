@@ -1199,6 +1199,14 @@ static void cleanup_unwind_to(long depth) {
     }
 }
 
+/* exit / uncaught die (D290): perl unwinds every frame before END blocks
+   and global destruction — sub lexicals are freed (their DESTROY runs)
+   and `local` values are restored. */
+static void perl_exit_unwind(void) {
+    perl_local_restore_to(0);
+    cleanup_unwind_to(0);
+}
+
 void perl_eval_push(jmp_buf *jb) {
     if (s_eval_depth < EVAL_STACK_MAX) {
         s_eval_cleanup_depth[s_eval_depth] = s_cleanup_n;
@@ -3015,6 +3023,9 @@ static void perl_native_destroy_dispatch(PerlValue *self) {
     if (r) perl_free(r);
 }
 
+static char *obj_unregister(void *obj, int *tag);
+static void obj_destroy_if_registered(void *obj);
+
 HOTX void perl_free(PerlValue *v) {
     if (!v) return;
     /* Shared vars are program-lifetime: never returned to the pv pool and
@@ -3090,6 +3101,8 @@ HOTX void perl_free(PerlValue *v) {
     if (v->tag == PERL_REF_ARRAY && v->pval) {
         PerlArray *av = (PerlArray *)v->pval;
         /* call DESTROY on blessed array objects */
+        if (av->refcount == 1 && v->blessed_class)
+            free(obj_unregister(av, NULL));   /* destroyed here, not at exit */
         if (av->refcount == 1 && v->blessed_class && s_destroy_depth < 100) {
             PerlSubFnCtx fn = perl_find_method(v->blessed_class, "DESTROY");
             if (fn) {
@@ -3116,6 +3129,8 @@ HOTX void perl_free(PerlValue *v) {
     if (v->tag == PERL_REF_HASH && v->pval) {
         PerlHash *hv = (PerlHash *)v->pval;
         /* call DESTROY before the hash is freed */
+        if (hv->refcount == 1 && v->blessed_class)
+            free(obj_unregister(hv, NULL));   /* destroyed here, not at exit */
         if (hv->refcount == 1 && v->blessed_class && s_destroy_depth < 100) {
             PerlSubFnCtx fn = perl_find_method(v->blessed_class, "DESTROY");
             s_destroy_depth++;
@@ -3910,6 +3925,8 @@ HOTX void perl_assign(PerlValue *dst, const PerlValue *src) {
            matching the hash-ref branch below and perl_free's own array
            handling — reassigning a blessed array object must destroy the
            old array if this was its final reference. */
+        if (av->refcount == 1 && dst->blessed_class)
+            free(obj_unregister(av, NULL));   /* destroyed here, not at exit */
         if (av->refcount == 1 && dst->blessed_class && s_destroy_depth < 100) {
             PerlSubFnCtx fn = perl_find_method(dst->blessed_class, "DESTROY");
             if (fn) {
@@ -3936,6 +3953,8 @@ HOTX void perl_assign(PerlValue *dst, const PerlValue *src) {
     if (dst->tag == PERL_REF_HASH && dst->pval) {
         PerlHash *hv = (PerlHash *)dst->pval;
         /* trigger DESTROY when last reference is being released */
+        if (hv->refcount == 1 && dst->blessed_class)
+            free(obj_unregister(hv, NULL));   /* destroyed here, not at exit */
         if (hv->refcount == 1 && dst->blessed_class && s_destroy_depth < 100) {
             PerlSubFnCtx fn = perl_find_method(dst->blessed_class, "DESTROY");
             if (fn) {
@@ -4743,6 +4762,55 @@ static PerlValue *selected_handle_pv(void) {
     return perl_get_stdout();
 }
 
+/* $| (autoflush of the selected handle). The cell is written through the
+   generic lvalue path ($| = 1, $|++, local $|), so it is applied lazily:
+   every print to a stream first brings that stream's buffering in line
+   (unbuffered while on, as IO::Handle::autoflush does). select() saves the
+   cell for the old handle and loads the new handle's setting. */
+static PerlValue s_dollar_pipe = { .tag = PERL_INT, .ival = 0 };
+typedef struct { FILE *fp; int on; } AfEnt;
+static AfEnt s_af[32];
+static int s_af_n;
+static int s_af_used;              /* $| was ever named: prints check it */
+/* perl reads $| as 0 or 1 whatever was stored ($| = 5, $|++ twice) */
+static void dollar_pipe_norm(void) {
+    int on = perl_is_true(&s_dollar_pipe);
+    if (s_dollar_pipe.tag != PERL_INT || s_dollar_pipe.ival != on) {
+        PerlValue nv = { .tag = PERL_INT, .ival = on };
+        perl_assign(&s_dollar_pipe, &nv);
+    }
+}
+PerlValue *perl_get_dollar_pipe(void) {
+    s_af_used = 1;
+    dollar_pipe_norm();
+    return &s_dollar_pipe;
+}
+
+static int af_get(FILE *fp) {
+    for (int i = 0; i < s_af_n; i++) if (s_af[i].fp == fp) return s_af[i].on;
+    return 0;
+}
+static void af_apply(FILE *fp, int on) {
+    if (af_get(fp) == on) return;
+    int i;
+    for (i = 0; i < s_af_n && s_af[i].fp != fp; i++) ;
+    if (i == s_af_n) { if (s_af_n == 32) return; s_af[s_af_n].fp = fp; s_af_n++; }
+    s_af[i].on = on;
+    fflush(fp);
+    if (on) {
+        setvbuf(fp, NULL, _IONBF, 0);
+    } else {
+        /* glibc ignores a NULL buffer once a stream is unbuffered */
+        char *buf = malloc(BUFSIZ);
+        if (buf) setvbuf(fp, buf, isatty(fileno(fp)) ? _IOLBF : _IOFBF, BUFSIZ);
+    }
+}
+/* before a write to fp: apply $| if fp is the selected handle */
+static inline void af_sync(FILE *fp) {
+    if (__builtin_expect(!s_af_used, 1)) return;
+    if (fp == perl_selected_fp()) af_apply(fp, perl_is_true(&s_dollar_pipe));
+}
+
 void perl_print(const PerlValue *v) {
     /* D85: fwrite the true byte length instead of fputs — fputs stops at
        the first embedded NUL, silently truncating output for e.g. a
@@ -4755,7 +4823,9 @@ void perl_print(const PerlValue *v) {
     }
     long long n;
     char *s = perl_to_string_dup_len(v, &n);
-    fwrite(s, 1, (size_t)n, perl_selected_fp());
+    FILE *fp = perl_selected_fp();
+    af_sync(fp);
+    fwrite(s, 1, (size_t)n, fp);
     free(s);
 }
 
@@ -4883,6 +4953,7 @@ PerlArray *perl_anon_array_new(void) {
 
 void perl_array_free(PerlArray *a) {
     if (!a) return;
+    obj_destroy_if_registered(a);   /* a blessed container whose scope held the last share */
     if (__builtin_expect(a->tie != NULL, 0)) {
         PerlTie *t = a->tie;
         tie_av_drop_cells(a, 0);
@@ -4927,10 +4998,38 @@ void perl_array_replace(PerlArray *dst, PerlArray *src) {
     if (src) perl_array_extend(dst, src);
 }
 
+/* D291: grow a `: shared` array's element vector without freeing the old
+   one. perl_array_get_ref borrows without a lock; a realloc under a writer
+   would leave a reader on freed memory. Old vectors are retired (kept
+   reachable, never freed); growth is geometric, so they total at most the
+   final size. Caller holds a->mu. */
+static void **s_retired_vecs;
+static long s_retired_n, s_retired_cap;
+static void shared_grow(PerlArray *a, long long need) {
+    if (need <= a->cap) return;
+    long long ncap = a->cap ? a->cap : 8;
+    while (ncap < need) ncap *= 2;
+    PerlValue **nv = malloc((size_t)ncap * sizeof(PerlValue *));
+    memcpy(nv, a->elems, (size_t)a->len * sizeof(PerlValue *));
+    if (s_retired_n == s_retired_cap) {
+        s_retired_cap = s_retired_cap ? s_retired_cap * 2 : 16;
+        s_retired_vecs = realloc(s_retired_vecs, (size_t)s_retired_cap * sizeof(void *));
+    }
+    s_retired_vecs[s_retired_n++] = a->elems;
+    __atomic_store_n(&a->elems, nv, __ATOMIC_RELEASE);
+    a->cap = ncap;
+}
+
 void perl_array_make_shared(PerlArray *a) {
     if (!a || a->mu) return;
     a->mu = malloc(sizeof(pthread_mutex_t));
-    pthread_mutex_init(a->mu, NULL);
+    /* recursive: push/pop/shift/unshift take it (D291) inside a user's
+       lock(@a), which holds it too */
+    pthread_mutexattr_t at;
+    pthread_mutexattr_init(&at);
+    pthread_mutexattr_settype(&at, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(a->mu, &at);
+    pthread_mutexattr_destroy(&at);
 }
 
 void perl_lock_array(PerlArray *a) {
@@ -4947,6 +5046,15 @@ void perl_array_push(PerlArray *a, PerlValue *v) {
     if (__builtin_expect(a->tie != NULL, 0)) {
         PerlValue *argv[1] = { v };
         perl_free(tie_callv(a->tie->obj, "PUSH", argv, 1, 0));
+        return;
+    }
+    /* D291: one push on a `: shared` array is atomic, as in perl */
+    if (__builtin_expect(a->mu != NULL, 0)) {
+        PerlValue *c = perl_clone(v);
+        pthread_mutex_lock(a->mu);
+        shared_grow(a, a->len + 1);
+        a->elems[a->len++] = c;
+        pthread_mutex_unlock(a->mu);
         return;
     }
     if (a->len == a->cap) {
@@ -5000,6 +5108,12 @@ void perl_array_free_nc(PerlArray *a) {
 PerlValue *perl_array_pop(PerlArray *a) {
     if (__builtin_expect(a->tie != NULL, 0))
         return tie_callv(a->tie->obj, "POP", NULL, 0, 0);
+    if (__builtin_expect(a->mu != NULL, 0)) {   /* D291: atomic on a shared array */
+        pthread_mutex_lock(a->mu);
+        PerlValue *v = a->len ? a->elems[--a->len] : NULL;
+        pthread_mutex_unlock(a->mu);
+        return v ? v : perl_alloc_undef();
+    }
     if (a->len == 0) return perl_alloc_undef();
     return a->elems[--a->len];
 }
@@ -5011,6 +5125,12 @@ PerlValue *perl_array_get(PerlArray *a, long long idx) {
         return tie_call_idx(a->tie->obj, "FETCH", idx, NULL);
     }
     if (idx < 0) idx += a->len;
+    if (__builtin_expect(a->mu != NULL, 0)) {   /* D291: consistent with set */
+        pthread_mutex_lock(a->mu);
+        PerlValue *c = (idx >= 0 && idx < a->len) ? perl_clone(a->elems[idx]) : NULL;
+        pthread_mutex_unlock(a->mu);
+        return c ? c : perl_alloc_undef();
+    }
     if (idx < 0 || idx >= a->len) return perl_alloc_undef();
     return perl_clone(a->elems[idx]);
 }
@@ -5068,6 +5188,24 @@ static void perl_array_set_impl(PerlArray *a, long long idx, PerlValue *v,
             fprintf(stderr, "ST45set: slot=%p idx=%lld tag=%d len=%lld\n",
                     (void *)a, idx, v->tag, v->matchpos);
         }
+    }
+    if (__builtin_expect(a->mu != NULL, 0)) {
+        /* D291: a store into a `: shared` array is atomic and keeps the
+           element's cell (assigned in place): another thread may hold a
+           borrowed pointer to it */
+        PerlValue *c = perl_clone(v);
+        pthread_mutex_lock(a->mu);
+        shared_grow(a, idx + 1);
+        if (a->len <= idx) {
+            while (a->len < idx) a->elems[a->len++] = perl_alloc_undef();
+            a->elems[a->len++] = c;
+            c = NULL;
+        } else if (a->elems[idx] != v) {
+            perl_assign(a->elems[idx], c);
+        }
+        pthread_mutex_unlock(a->mu);
+        if (c) perl_free(c);
+        return;
     }
     /* extend if needed */
     while (idx >= a->cap) {
@@ -5281,6 +5419,19 @@ void perl_array_sort_str(PerlArray *a) {
 PerlValue *perl_array_shift(PerlArray *a) {
     if (__builtin_expect(a->tie != NULL, 0))
         return tie_callv(a->tie->obj, "SHIFT", NULL, 0, 0);
+    if (__builtin_expect(a->mu != NULL, 0)) {
+        /* D291: two threads shifting one shared array each get their own
+           element (both took elems[0] before, and freed it twice) */
+        pthread_mutex_lock(a->mu);
+        PerlValue *v = NULL;
+        if (a->len) {
+            v = a->elems[0];
+            memmove(a->elems, a->elems + 1, (size_t)(a->len - 1) * sizeof(PerlValue *));
+            a->len--;
+        }
+        pthread_mutex_unlock(a->mu);
+        return v ? v : perl_alloc_undef();
+    }
     if (a->len == 0) return perl_alloc_undef();
     PerlValue *v = a->elems[0];
     memmove(a->elems, a->elems + 1, (size_t)(a->len - 1) * sizeof(PerlValue *));
@@ -5294,13 +5445,19 @@ void perl_array_unshift(PerlArray *a, PerlValue *v) {
         perl_free(tie_callv(a->tie->obj, "UNSHIFT", argv, 1, 0));
         return;
     }
+    PerlValue *c = perl_clone(v);
+    if (__builtin_expect(a->mu != NULL, 0)) {   /* D291 */
+        pthread_mutex_lock(a->mu);
+        shared_grow(a, a->len + 1);
+    }
     if (a->len == a->cap) {
         a->cap *= 2;
         a->elems = realloc(a->elems, (size_t)a->cap * sizeof(PerlValue *));
     }
     memmove(a->elems + 1, a->elems, (size_t)a->len * sizeof(PerlValue *));
-    a->elems[0] = perl_clone(v);
+    a->elems[0] = c;
     a->len++;
+    if (__builtin_expect(a->mu != NULL, 0)) pthread_mutex_unlock(a->mu);
 }
 
 void perl_array_push_list_or_scalar_take(PerlArray *dst, PerlValue *pv) {
@@ -5826,6 +5983,7 @@ PerlHash *perl_anon_hash_new(void) {
 
 void perl_hash_free(PerlHash *h) {
     if (!h) return;
+    obj_destroy_if_registered(h);
     if (__builtin_expect(h->tie != NULL, 0)) {
         PerlTie *t = h->tie;
         h->tie = NULL;
@@ -7578,11 +7736,214 @@ PerlValue *perl_get_capture(long long idx) {
 
 /* ── OOP / bless / method dispatch ──────────────────────────────────────── */
 
+/* ── live objects with DESTROY (global destruction, D290) ───────────────────
+   A blessed array/hash whose class has a DESTROY is recorded here (keyed by
+   the referent). Every path that destroys it unregisters it: the ref-free
+   path that runs DESTROY, and perl_array_free / perl_hash_free (which run
+   DESTROY themselves when the last owner was the scope, not a ref). At
+   exit, perl_global_destruct runs DESTROY once on whatever is still
+   alive, in bless order, as perl's global destruction does. */
+typedef struct { void *obj; int tag; char *cls; } ObjEnt;
+static ObjEnt *s_objs;
+static long s_objs_n, s_objs_cap, s_objs_live;
+static long *s_objmap;            /* open addressing: index+1, 0 empty, -1 tombstone */
+static long s_objmap_cap;
+static pthread_mutex_t s_objs_mu = PTHREAD_MUTEX_INITIALIZER;
+static PerlSubFnCtx perl_find_method(const char *class_name, const char *method);
+
+static unsigned long obj_hash(void *p) {
+    return (unsigned long)(((uintptr_t)p >> 4) * 0x9E3779B97F4A7C15ULL);
+}
+
+static long objmap_slot(void *p) {   /* slot of p, or -1; mutex held */
+    if (!s_objmap_cap) return -1;
+    unsigned long m = (unsigned long)s_objmap_cap - 1, i = obj_hash(p) & m;
+    for (unsigned long k = 0; k <= m; k++, i = (i + 1) & m) {
+        long v = s_objmap[i];
+        if (v == 0) return -1;
+        if (v > 0 && s_objs[v - 1].obj == p) return (long)i;
+    }
+    return -1;
+}
+
+static void objmap_insert(void *p, long idx) {
+    if ((s_objs_live + 1) * 2 > s_objmap_cap) {
+        long ncap = s_objmap_cap ? s_objmap_cap * 2 : 256;
+        long *nm = calloc((size_t)ncap, sizeof *nm);
+        for (long i = 0; i < s_objs_n; i++) {
+            if (!s_objs[i].obj) continue;
+            unsigned long j = obj_hash(s_objs[i].obj) & (unsigned long)(ncap - 1);
+            while (nm[j] > 0) j = (j + 1) & (unsigned long)(ncap - 1);
+            nm[j] = i + 1;
+        }
+        free(s_objmap);
+        s_objmap = nm;
+        s_objmap_cap = ncap;
+    }
+    unsigned long m = (unsigned long)s_objmap_cap - 1, i = obj_hash(p) & m;
+    while (s_objmap[i] > 0) i = (i + 1) & m;
+    s_objmap[i] = idx + 1;
+}
+
+static void obj_register(void *obj, int tag, const char *cls) {
+    pthread_mutex_lock(&s_objs_mu);
+    long sl = objmap_slot(obj);
+    if (sl >= 0) {                        /* re-bless: new class */
+        ObjEnt *e = &s_objs[s_objmap[sl] - 1];
+        free(e->cls);
+        e->cls = strdup(cls);
+    } else {
+        /* compact (bless order kept) once dead entries dominate */
+        if (s_objs_n == s_objs_cap && s_objs_n >= 256 && s_objs_live * 2 < s_objs_n) {
+            long w = 0;
+            for (long r = 0; r < s_objs_n; r++)
+                if (s_objs[r].obj) s_objs[w++] = s_objs[r];
+            s_objs_n = w;
+            memset(s_objmap, 0, (size_t)s_objmap_cap * sizeof *s_objmap);
+            for (long i = 0; i < s_objs_n; i++) {
+                unsigned long m = (unsigned long)s_objmap_cap - 1, j = obj_hash(s_objs[i].obj) & m;
+                while (s_objmap[j] > 0) j = (j + 1) & m;
+                s_objmap[j] = i + 1;
+            }
+        }
+        if (s_objs_n == s_objs_cap) {
+            s_objs_cap = s_objs_cap ? s_objs_cap * 2 : 256;
+            s_objs = realloc(s_objs, (size_t)s_objs_cap * sizeof *s_objs);
+        }
+        s_objs[s_objs_n].obj = obj;
+        s_objs[s_objs_n].tag = tag;
+        s_objs[s_objs_n].cls = strdup(cls);
+        objmap_insert(obj, s_objs_n);
+        s_objs_n++;
+        __atomic_add_fetch(&s_objs_live, 1, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&s_objs_mu);
+}
+
+/* Remove obj; returns its class (caller frees) or NULL if not registered. */
+static char *obj_unregister(void *obj, int *tag) {
+    if (!__atomic_load_n(&s_objs_live, __ATOMIC_RELAXED)) return NULL;
+    pthread_mutex_lock(&s_objs_mu);
+    char *cls = NULL;
+    long sl = objmap_slot(obj);
+    if (sl >= 0) {
+        ObjEnt *e = &s_objs[s_objmap[sl] - 1];
+        cls = e->cls;
+        if (tag) *tag = e->tag;
+        e->obj = NULL;
+        e->cls = NULL;
+        s_objmap[sl] = -1;
+        __atomic_sub_fetch(&s_objs_live, 1, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&s_objs_mu);
+    return cls;
+}
+
+/* has_destroy cache per class name (classes are few) */
+static int class_has_destroy(const char *cls) {
+    static __thread struct { char *cls; int has; } cache[64];
+    static __thread int ncache;
+    for (int i = 0; i < ncache; i++)
+        if (!strcmp(cache[i].cls, cls)) return cache[i].has;
+    int has = perl_find_method(cls, "DESTROY") != NULL;
+    if (ncache < 64) { cache[ncache].cls = strdup(cls); cache[ncache].has = has; ncache++; }
+    return has;
+}
+
+/* Run cls::DESTROY on a referent being destroyed (or still alive at exit). */
+static void obj_run_destroy(void *obj, int tag, const char *cls) {
+    PerlSubFnCtx fn = perl_find_method(cls, "DESTROY");
+    if (!fn || s_destroy_depth >= 100) return;
+    s_destroy_depth++;
+    PerlValue tmp;
+    memset(&tmp, 0, sizeof tmp);
+    tmp.tag = tag;
+    tmp.pval = obj;
+    tmp.blessed_class = (char *)cls;
+    PerlArray *args = perl_array_new();
+    PerlValue *self = perl_clone(&tmp);
+    perl_array_push_nc(args, self);
+    PerlValue *ret = fn(args, perl_push_wantarray(0));
+    perl_pop_wantarray();
+    perl_free(ret);
+    perl_array_free(args);
+    s_destroy_depth--;
+}
+
+/* The scope (not a ref) held the last share of a blessed container. */
+static void obj_destroy_if_registered(void *obj) {
+    int tag = 0;
+    char *cls = obj_unregister(obj, &tag);
+    if (!cls) return;
+    obj_run_destroy(obj, tag, cls);
+    free(cls);
+}
+
+/* END blocks, run last-registered first from the exit handler (D290). */
+static void (**s_end_fns)(void);
+static int s_end_n, s_end_cap;
+void perl_register_end(void (*fn)(void)) {
+    if (s_end_n == s_end_cap) {
+        s_end_cap = s_end_cap ? s_end_cap * 2 : 8;
+        s_end_fns = realloc(s_end_fns, (size_t)s_end_cap * sizeof *s_end_fns);
+    }
+    s_end_fns[s_end_n++] = fn;
+}
+void perl_run_end_blocks(void) {
+    while (s_end_n > 0) s_end_fns[--s_end_n]();
+}
+
+void perl_global_destruct(void) {
+    for (long i = 0; i < s_objs_n; i++) {
+        void *obj = s_objs[i].obj;
+        if (!obj) continue;
+        int tag = 0;
+        char *cls = obj_unregister(obj, &tag);
+        if (!cls) continue;
+        obj_run_destroy(obj, tag, cls);
+        free(cls);
+    }
+}
+
+/* Main program epilogue (D290): perl releases the main program's file-scoped
+   lexicals in reverse declaration order before global destruction. The
+   cell or container stays valid (emptied), since a DESTROY that runs later
+   may still name it. */
+/* Scope exit for a lexical a closure captured only for an eval string
+   (D290): perl never captured it, so the slot is cleared in place. */
+void perl_eval_capture_clear(PerlValue *v) {
+    if (!v || (v->flags & (PV_FLAG_SHARED | PV_FLAG_IMMORTAL | PV_FLAG_TIED))) return;
+    PerlValue u = { .tag = PERL_UNDEF };
+    perl_assign(v, &u);
+}
+
+void perl_main_lexical_drop(void *p, int kind) {
+    if (!p) return;
+    if (kind == 0) {
+        PerlValue *v = (PerlValue *)p;
+        if (v->flags & (PV_FLAG_SHARED | PV_FLAG_IMMORTAL | PV_FLAG_TIED)) return;
+        if (pv_capture_count(v)) return;      /* a live closure still holds it */
+        PerlValue u = { .tag = PERL_UNDEF };
+        perl_assign(v, &u);
+    } else if (kind == 1) {
+        PerlArray *a = (PerlArray *)p;
+        if (a->tie || a->mu || a->refcount > 1) return;   /* tied, shared, or referenced */
+        perl_array_clear(a);
+    } else {
+        PerlHash *h = (PerlHash *)p;
+        if (h->tie || h->mu || h->refcount > 1) return;
+        perl_hash_clear(h);
+    }
+}
+
 PerlValue *perl_bless(PerlValue *ref, PerlValue *class_pv) {
     if (!ref) return perl_alloc_undef();
     char *cls = perl_to_string_dup(class_pv);
     if (ref->blessed_class) free(ref->blessed_class);
     ref->blessed_class = cls;
+    if ((ref->tag == PERL_REF_HASH || ref->tag == PERL_REF_ARRAY) && ref->pval &&
+        class_has_destroy(cls))
+        obj_register(ref->pval, ref->tag, cls);
     return ref;
 }
 
@@ -7761,6 +8122,14 @@ static PerlValue *perl_dispatch_overload(const PerlValue *obj, const char *op,
 }
 
 void perl_register_method(const char *key, PerlSubFnCtx fn) {
+    /* D290: a later definition of the same name wins (a sub redefined by a
+       string eval / do FILE); lookups return the first match, so replace
+       in place rather than append. */
+    for (int i = 0; i < s_method_count; i++)
+        if (s_method_table[i].key && strcmp(s_method_table[i].key, key) == 0) {
+            s_method_table[i].fn = fn;
+            return;
+        }
     if (s_method_count < METHOD_TABLE_MAX) {
         s_method_table[s_method_count].key = strdup(key);
         s_method_table[s_method_count].fn  = fn;
@@ -9711,6 +10080,7 @@ PerlValue *perl_utf8_decode(PerlValue *v) {
 }
 
 static void fwrite_fh_bytes(PerlValue *fh, const PerlValue *v, FILE *fp) {
+    af_sync(fp);
     long long n;
     char *s = perl_to_string_dup_len(v, &n);
     int fh_utf = fh && (fh->flags & PV_FLAG_UTF8);
@@ -9875,6 +10245,7 @@ void perl_die(PerlValue *msg, const char *filename, int line) {
      }
      fputs(full, stderr);
      free(full);
+     perl_exit_unwind();
      /* Real perl exits 255 on an uncaught top-level die (verified:
         `perl -e 'die "x"'` → 255). */
      exit(255);
@@ -14473,6 +14844,7 @@ PerlValue *perl_exec(PerlArray *args) {
 
 void perl_exit_n(PerlValue *code) {
     int n = code ? (int)perl_to_int(code) : 0;
+    perl_exit_unwind();
     exit(n);
 }
 
@@ -14957,6 +15329,13 @@ PerlValue *perl_select_fh(PerlValue *newfh) {
     old->pval = s_selected_fh.pval;
     old->_pad_reserved = s_selected_fh._pad_reserved;
     if (newfh && newfh->tag == PERL_FILEHANDLE) {
+        /* $| belongs to the handle being deselected; load the new one's */
+        if (s_af_used) {
+            if (s_selected_fh.pval)
+                af_apply((FILE *)s_selected_fh.pval, perl_is_true(&s_dollar_pipe));
+            PerlValue nv = { .tag = PERL_INT, .ival = newfh->pval ? af_get((FILE *)newfh->pval) : 0 };
+            perl_assign(&s_dollar_pipe, &nv);
+        }
         s_selected_fh.tag = PERL_FILEHANDLE;
         s_selected_fh.pval = newfh->pval;
         s_selected_fh._pad_reserved = newfh->_pad_reserved;

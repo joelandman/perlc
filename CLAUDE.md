@@ -11,9 +11,9 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
                                        runtime.c
 ```
 
-## Open (2026-12-01)
+## Open (2026-12-02)
 
-`make test-all` is 857/857 (and `make test-opt2` 857/857), then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 869/869 (and `make test-opt2` 869/869), then `D271_OK`, `D276_OK`, and `D259_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
@@ -32,12 +32,19 @@ use and free captured containers, bare blocks are run-once loops, `sort
 keys` sorted twice), and D288 (refcounted lexical containers: `\@a`,
 blessed `\@self`, string-eval closures no longer pin), and D289
 (anonymous `sub {}` statements, eval-defined subs over lexicals, forward
-declarations). Still open:
+declarations), and D290 (DESTROY at global destruction in perl's order,
+`exit`/uncaught `die` unwind sub frames, `$|` autoflush, eval
+redefinition latest-wins, eval-only closure names), and D291 (atomic
+push/pop/shift/unshift/element store on `: shared` arrays). Still open:
 
 - Element args are not aliased through `@_`; `foreach` over a slice does
   not alias. A container whose name is `local`ized, used by a named sub,
-  or passed to a `\@` prototype stays allocated. No DESTROY during
-  global destruction. Details in TESTS.md "Open".
+  or passed to a `\@` prototype stays allocated. Details in TESTS.md
+  "Open".
+- Not open, a design note (D290): program exit runs one handler,
+  `__perlc_destruct`: main lexicals (reverse order), END blocks
+  (`perl_register_end`), then DESTROY on the registered live objects.
+  Do not register END blocks with `atexit` directly.
 - Not open, a design note (D288): lexical containers are refcounted. Code
   that wraps a named container in a ref must take a share
   (`perl_ref_array_counted`, or `perl_ref_array_share` for a closure

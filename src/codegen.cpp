@@ -296,6 +296,33 @@ static bool hasContainerTieStmt(const Node &n) {
 
 /* True if anything in the program can catch a die (eval BLOCK / STRING,
    try). Without one a die ends the process, so no die cleanup is needed. */
+static bool definesDestroy(const Node &n) {
+    if (n.kind == NK::SubDef && (n.name == "DESTROY" ||
+        (n.name.size() > 9 && n.name.compare(n.name.size() - 9, 9, "::DESTROY") == 0)))
+        return true;
+    if (n.body && definesDestroy(*n.body)) return true;
+    for (auto &a : n.args) if (a && definesDestroy(*a)) return true;
+    return false;
+}
+
+static bool callsExitOrDie(const Node &n) {
+    if (n.kind == NK::DieStmt || (n.kind == NK::Call && (n.name == "exit" || n.name == "die" ||
+        n.name == "croak" || n.name == "confess")))
+        return true;
+    if (n.left && callsExitOrDie(*n.left)) return true;
+    if (n.right && callsExitOrDie(*n.right)) return true;
+    if (n.cond && callsExitOrDie(*n.cond)) return true;
+    if (n.body && callsExitOrDie(*n.body)) return true;
+    if (n.init && callsExitOrDie(*n.init)) return true;
+    if (n.step && callsExitOrDie(*n.step)) return true;
+    for (auto &b : n.branches) {
+        if (b.cond && callsExitOrDie(*b.cond)) return true;
+        if (b.body && callsExitOrDie(*b.body)) return true;
+    }
+    for (auto &a : n.args) if (a && callsExitOrDie(*a)) return true;
+    return false;
+}
+
 static bool canCatchDie(const Node &n) {
     if (n.kind == NK::EvalBlock) return true;
     if (n.kind == NK::Call && (n.name == "eval" || n.name == "try" ||
@@ -1256,6 +1283,8 @@ void CodeGen::declareRuntime() {
     RT("perl_local_restore_to", voidTy, Type::getInt32Ty(ctx_));
     /* special globals */
     RT("perl_get_input_sep",    pv);
+    RT("perl_get_dollar_pipe",  pv);
+    RT("perl_eval_capture_clear", voidTy, pv);
     RT("perl_get_dollar_bang",  pv);
     RT("perl_set_dollar_bang",  voidTy, pv);
     RT("perl_push_wantarray", i32, i32);
@@ -1552,6 +1581,10 @@ RT("perl_clear_named_captures", voidTy);
     RT("perl_capture_temp",       pv, pv);
     RT("perl_ref_array_counted",  pv, av);
     RT("perl_ref_hash_counted",   pv, av);
+    RT("perl_main_lexical_drop",  voidTy, pv, i32);
+    RT("perl_global_destruct",    voidTy);
+    RT("perl_run_end_blocks",     voidTy);
+    RT("perl_register_end",       voidTy, i8p);
     RT("perl_untie",              voidTy, pv);
     /* Phase 3: atomic primitives for shared scalars.  perl_atomic_load
        takes a pv and returns the same pointer (the load is the
@@ -1678,8 +1711,7 @@ void CodeGen::popScope() {
     /* free stable PerlValue*s for my-vars going out of scope, unless in dead block */
     auto *bb = builder_.GetInsertBlock();
     if (bb && !bb->getTerminator() && !pvScopes_.empty()) {
-        for (Value *pv : pvScopes_.back())
-            freeScopeEntry(pv);
+        freeScopeEntries(pvScopes_.back());
         truncateCleanup(pvScopes_.size() - 1);
     }
     scopes_.pop_back(); arrayScopes_.pop_back();
@@ -1875,6 +1907,15 @@ void CodeGen::emitEvalPadBind() {
         callRT("perl_eval_pad_pin", {});
 }
 
+/* A main-program file-scope `my` (package main, not a do-lib): released at
+   exit before global destruction, in reverse declaration order. */
+void CodeGen::noteMainLexical(Value *slot, int kind, const std::string &nm, bool lexical) {
+    if (!lexical || asDoLib_ || asEvalPad_ || !destructFn_) return;
+    if (!currentPackage_.empty() && currentPackage_ != "main") return;
+    if (mainKeep_.count(nm)) return;   /* a named sub / END block holds it */
+    mainLexicals_.push_back({slot, kind});
+}
+
 void CodeGen::trackPv(Value *pv) {
     registerCleanup(pv, 0);
     if (!pvScopes_.empty()) pvScopes_.back().push_back(pv);
@@ -1882,9 +1923,43 @@ void CodeGen::trackPv(Value *pv) {
 
 void CodeGen::emitScopeCleanup() {
     for (int i = (int)pvScopes_.size() - 1; i >= 0; i--)
-        for (Value *pv : pvScopes_[i])
-            freeScopeEntry(pv);
+        freeScopeEntries(pvScopes_[i]);
     truncateCleanup(0);
+}
+
+/* One scope's exit: eval-only captures are cleared first (their cell may be
+   freed by the scope's own entry when no closure holds it any more). */
+void CodeGen::freeScopeEntries(const std::vector<Value *> &entries) {
+    for (Value *pv : entries)
+        if (evalClearSlots_.count(pv)) {
+            Value *cell = builder_.CreateLoad(perlPtrTy_, pv, "evalclr");
+            callRT("perl_eval_capture_clear", {cell});
+        }
+    for (Value *pv : entries)
+        if (!evalClearSlots_.count(pv)) freeScopeEntry(pv);
+}
+
+/* A closure captured `nm` only for an eval string inside it (D290): the
+   scope that declared `nm` clears the cell on exit, as perl's scope exit
+   does to a slot no closure captured. Lexicals of an enclosing closure
+   (relayed captures) and file-scope globals are left alone. */
+void CodeGen::noteEvalOnlyCapture(const std::string &nm, Value *cell) {
+    int depth = -1;
+    Value *slot = nullptr;
+    for (int i = (int)scopes_.size() - 1; i >= 0; i--) {
+        auto it = scopes_[i].find(nm);
+        if (it != scopes_[i].end()) { depth = i; slot = it->second; break; }
+    }
+    if (depth < 0 || depth >= (int)pvScopes_.size()) return;
+    if (llvm::isa<GlobalVariable>(slot) || captureSlots_.count(slot)) return;
+    auto *clr = createEntryAlloca(perlPtrTy_, nullptr, nm + ".evalclr");
+    {
+        IRBuilder<> eb(clr->getNextNode());
+        eb.CreateStore(ConstantPointerNull::get(perlPtrTy_), clr);
+    }
+    builder_.CreateStore(cell, clr);
+    evalClearSlots_.insert(clr);
+    pvScopes_[depth].push_back(clr);
 }
 
 /* A scope entry is a scalar cell, or the entry-block slot of a lexical
@@ -1915,8 +1990,7 @@ void CodeGen::emitLoopScopeCleanup(BasicBlock *loopExit) {
     auto it = loopExitDepth_.find(loopExit);
     if (it == loopExitDepth_.end()) return;
     for (size_t i = pvScopes_.size(); i > it->second; i--)
-        for (Value *pv : pvScopes_[i - 1])
-            freeScopeEntry(pv);
+        freeScopeEntries(pvScopes_[i - 1]);
     truncateCleanup(it->second);
 }
 
@@ -7827,7 +7901,9 @@ void CodeGen::compile(const Node &program, const std::string &modName,
         ctrCapturedAny_ = std::move(info.capturedAny);
     }
     programRoot_ = &program;
-    dieCleanup_ = canCatchDie(program);
+    /* D290: exit and an uncaught die unwind the cleanup stack too, which
+       is observable only through DESTROY */
+    dieCleanup_ = canCatchDie(program) || (definesDestroy(program) && callsExitOrDie(program));
     if (hasContainerTie_)
         for (const char *st : {"autopar", "mappar", "sortpar", "outerpar",
                                "cplxrow", "st41", "st39", "packflat",
@@ -8238,6 +8314,41 @@ void CodeGen::compile(const Node &program, const std::string &modName,
            FindBin, autodie, local-depth, closure pre-scan) runs first. */
         builder_.CreateCall(initFn, {mainFn->getArg(0), mainFn->getArg(1)});
 
+        /* D290: one exit handler, __perlc_destruct, for return, exit() and
+           an uncaught die: main lexicals, END blocks, global destruction,
+           then perl_cleanup. */
+        {
+            auto *atexitFnTy = FunctionType::get(Type::getInt32Ty(ctx_),
+                                                 {PointerType::getUnqual(ctx_)}, false);
+            auto atexitFn = mod_->getOrInsertFunction("atexit", atexitFnTy);
+            destructFn_ = Function::Create(FunctionType::get(Type::getVoidTy(ctx_), false),
+                                           Function::InternalLinkage, "__perlc_destruct", mod_.get());
+            builder_.CreateCall(cast<Function>(atexitFn.getCallee()), {destructFn_});
+            /* a named sub or END block that names a main lexical keeps it
+               alive until global destruction, as perl's CV capture does */
+            std::function<void(const Node &)> walk = [&](const Node &x) {
+                if (x.kind == NK::EndBlock && x.body) {
+                    std::set<std::string> sc;
+                    collectAllScalarNames(*x.body, sc);
+                    mainKeep_.insert(sc.begin(), sc.end());
+                    ctrNamesIn(*x.body, mainKeep_);
+                }
+                if (x.left)  walk(*x.left);
+                if (x.right) walk(*x.right);
+                if (x.body)  walk(*x.body);
+                for (auto &a : x.args) if (a) walk(*a);
+                for (auto &b : x.branches) if (b.body) walk(*b.body);
+            };
+            walk(program);
+            for (auto *sd : subs_) {
+                if (!sd || !sd->body) continue;
+                std::set<std::string> sc;
+                collectAllScalarNames(*sd->body, sc);
+                mainKeep_.insert(sc.begin(), sc.end());
+                ctrNamesIn(*sd->body, mainKeep_);
+            }
+        }
+
         /* capture local() save depth at function entry */
         localDepthAlloca_ = createEntryAlloca(i32Ty, nullptr, "local.depth");
         builder_.CreateStore(callRT("perl_local_save_depth", {}), localDepthAlloca_);
@@ -8260,17 +8371,26 @@ void CodeGen::compile(const Node &program, const std::string &modName,
         }
         popScope();
 
-        /* Register perl_cleanup via atexit so valgrind reports zero leaks. */
-        {
-            auto *atexitFnTy = FunctionType::get(Type::getInt32Ty(ctx_),
-                                                 {PointerType::getUnqual(ctx_)}, false);
-            auto atexitFn = mod_->getOrInsertFunction("atexit", atexitFnTy);
-            auto *perlCleanupFn = mod_->getFunction("perl_cleanup");
-            if (perlCleanupFn)
-                builder_.CreateCall(cast<Function>(atexitFn.getCallee()), {perlCleanupFn});
-        }
-
         builder_.CreateRet(ConstantInt::get(i32Ty, 0));
+
+        /* __perlc_destruct body: main lexicals in reverse declaration order, END
+           blocks, then every object still alive (perl_destruct order). */
+        {
+            auto *dbb = BasicBlock::Create(ctx_, "entry", destructFn_);
+            IRBuilder<> db(dbb);
+            auto *i32 = Type::getInt32Ty(ctx_);
+            for (auto it = mainLexicals_.rbegin(); it != mainLexicals_.rend(); ++it) {
+                Value *v = db.CreateLoad(perlPtrTy_, it->first);
+                db.CreateCall(getRTFunc("perl_main_lexical_drop"),
+                              {v, ConstantInt::get(i32, it->second)});
+            }
+            db.CreateCall(getRTFunc("perl_run_end_blocks"), {});
+            db.CreateCall(getRTFunc("perl_global_destruct"), {});
+            /* frees runtime state so valgrind reports zero leaks */
+            db.CreateCall(mod_->getOrInsertFunction("perl_cleanup",
+                FunctionType::get(Type::getVoidTy(ctx_), false)), {});
+            db.CreateRetVoid();
+        }
     } else {
         /* D24: emit `PerlValue *__perlc_do_run(PerlArray *args, int ctx)` —
            a `do FILE`-loadable entry point instead of `main`. No @ARGV/$0
@@ -12777,6 +12897,7 @@ void CodeGen::emitStmtInner(const Node &n) {
                     gv = new GlobalVariable(*mod_, perlPtrTy_, false,
                         GlobalValue::InternalLinkage,
                         Constant::getNullValue(perlPtrTy_), "g.hash." + nm);
+                    noteMainLexical(gv, 2, nm, atFileScope && !isOur);
                     fileHashGlobals_[qualKey] = gv;
                     if (!fileHashGlobals_.count(nm))
                         fileHashGlobals_[nm] = gv;
@@ -12876,6 +12997,7 @@ void CodeGen::emitStmtInner(const Node &n) {
                     gv = new GlobalVariable(*mod_, perlPtrTy_, false,
                         GlobalValue::InternalLinkage,
                         Constant::getNullValue(perlPtrTy_), "g.arr." + nm);
+                    noteMainLexical(gv, 1, nm, atFileScope && !isOur);
                     fileArrayGlobals_[qualKey] = gv;
                     if (!fileArrayGlobals_.count(nm))
                         fileArrayGlobals_[nm] = gv;
@@ -13125,6 +13247,7 @@ void CodeGen::emitStmtInner(const Node &n) {
                        ${"name"} finds it either way. */
                     Value *shared = perlUndef();
                     builder_.CreateStore(shared, newGv);
+                    noteMainLexical(newGv, 0, nm, atFileScope && !isOur);
                     if (currentPackage_.empty() || currentPackage_ == "main") {
                         Value *bareKey = builder_.CreateGlobalStringPtr(
                             std::string("main::") + nm);
@@ -14817,6 +14940,7 @@ void CodeGen::emitStmtInner(const Node &n) {
         else if (n.name == "\\") pv = callRT("perl_get_dollar_bsl", {});
         else if (n.name == "&") pv = callRT("perl_get_dollar_amp",  {});
         else if (n.name == "?") pv = callRT("perl_get_dollar_question", {});
+        else if (n.name == "|") pv = callRT("perl_get_dollar_pipe", {});
         else {
             Value *slot = lookupVar(n.name);
             if (!slot) {
@@ -14912,11 +15036,9 @@ void CodeGen::emitStmtInner(const Node &n) {
         if (!builder_.GetInsertBlock()->getTerminator())
             builder_.CreateRetVoid();
         builder_.SetInsertPoint(savedBB);
-        /* call atexit with the END function */
-        auto *atexitFnTy = FunctionType::get(Type::getInt32Ty(ctx_),
-            {PointerType::get(endFnTy, 0)}, false);
-        auto *atexitFn = mod_->getOrInsertFunction("atexit", atexitFnTy).getCallee();
-        builder_.CreateCall(cast<Function>(atexitFn), {endFn});
+        /* D290: END blocks run from the exit handler, after the main
+           lexicals are released and before global destruction */
+        callRT("perl_register_end", {endFn});
         break;
     }
 
@@ -15264,6 +15386,7 @@ Value *CodeGen::emitExpr(const Node &n) {
     case NK::ScalarVar: {
         if (n.name == "!")  return callRT("perl_get_dollar_bang",  {});
         if (n.name == "/")  return callRT("perl_get_input_sep",    {});
+        if (n.name == "|")  return callRT("perl_get_dollar_pipe",  {});
         if (n.name == ".")  return callRT("perl_get_dollar_dot",   {});
         if (n.name == ",")  return callRT("perl_get_dollar_comma", {});
         if (n.name == "\\") return callRT("perl_get_dollar_bsl",   {});
@@ -19647,6 +19770,7 @@ Value *CodeGen::emitExpr(const Node &n) {
         /* Phase 1: collect captures from outer scopes */
         std::set<std::string> usedNames;
         collectAllScalarNames(*n.body, usedNames);
+        const std::set<std::string> namedInBody = usedNames;
         /* eval EXPR inside the closure can name outer lexicals that don't
            appear as ScalarVar nodes in this AST (they're inside the string).
            Capture every visible scalar so the eval pad can find them. */
@@ -19666,6 +19790,11 @@ Value *CodeGen::emitExpr(const Node &n) {
                 captureNames.push_back(nm);
                 captureVals.push_back(builder_.CreateLoad(perlPtrTy_, slot));
                 captureSigils.push_back('$');
+                /* D290: perl's closure does not capture a name that appears
+                   only in an eval string; the eval sees the outer slot, which
+                   the declaring scope clears on exit. */
+                if (!namedInBody.count(nm) && !capturedNamesInCurrentFn_.count(nm))
+                    noteEvalOnlyCapture(nm, captureVals.back());
             } else {
                 /* Check int/float unboxed scopes — unboxed vars are stored
                    in intScopes_/floatScopes_, not in scopes_.  We need to
@@ -19830,6 +19959,7 @@ Value *CodeGen::emitExpr(const Node &n) {
                 auto *alloca = createEntryAlloca(perlPtrTy_, nullptr, captureNames[i]);
                 builder_.CreateStore(pv, alloca);
                 declareVar(captureNames[i], alloca);
+                captureSlots_.insert(alloca);
             }
         }
         currentSubBody_ = n.body.get();
@@ -20552,6 +20682,7 @@ Value *CodeGen::emitLValue(const Node &n) {
             {".",   "perl_get_dollar_dot"},
             {"&",   "perl_get_dollar_amp"},
             {"?",   "perl_get_dollar_question"},
+            {"|",   "perl_get_dollar_pipe"},
             {"AUTOLOAD", "perl_get_autoload_name"},
             {"0",   "perl_get_dollar0"},
         };

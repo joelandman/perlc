@@ -338,6 +338,14 @@ void perl_hash_release(struct PerlHash *h);
 PerlValue *perl_capture_temp(PerlValue *v);
 PerlValue *perl_ref_array_counted(PerlArray *a);
 PerlValue *perl_ref_hash_counted(struct PerlHash *h);
+/* Program exit (D290): drop a main-program lexical (kind 0 scalar cell,
+   1 array, 2 hash), then DESTROY every object still alive. */
+void perl_main_lexical_drop(void *p, int kind);
+void perl_global_destruct(void);
+PerlValue *perl_get_dollar_pipe(void);   /* $| cell */
+void perl_eval_capture_clear(PerlValue *v);
+void perl_register_end(void (*fn)(void));
+void perl_run_end_blocks(void);
 /* A shared, immortal undef: a placeholder that is never freed or written. */
 PerlValue *perl_ro_undef(void);
 /* Deref an owned temp ref and release it when the container has another

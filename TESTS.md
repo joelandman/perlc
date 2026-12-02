@@ -255,6 +255,65 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D291 (2026-12-02): `: shared` array operations are atomic.** Found by
+the ASan sweep (`tests/tree.pl`, about 1 run in 20 under load): a shared
+array's mutex was taken only by an explicit `lock(@a)`, so two threads
+running `shift @queue` both took `elems[0]` and freed it twice (the
+committed build segfaults on `tests/shared_array_ops_deep.pl` every run),
+and `$a[$i] = ...` freed the element cell another thread was reading.
+`push`/`pop`/`shift`/`unshift`, element store and `perl_array_get` now
+take the array's mutex (recursive, so they nest inside `lock(@a)`). An
+element store into a shared array assigns in place, so a cell another
+thread borrowed stays valid, and the element vector grows by retiring the
+old vector instead of `realloc` (lock-free borrowed reads never see a
+freed vector; retired vectors total at most the final size). Not covered,
+still MVP blocker #14: `splice`, slices and whole-array assignment on a
+shared array, and shared hashes. Tests: `tests/shared_array_ops_{smoke,deep}.pl`.
+
+**D290 (2026-12-02): global destruction; `exit` unwinds; `$|`; eval
+redefinition and eval-only closure names.** Five pre-existing bugs:
+- No DESTROY ran for objects still referenced at program end (a lexical
+  in the main program, a package variable, a cycle). Perl's order is now
+  matched, from one exit handler (`__perlc_destruct`, also run by
+  `exit` and an uncaught `die`): the main program's file-scope `my`
+  variables are released in reverse declaration order (one a named sub
+  or END block names is kept, as perl's CV capture keeps it; one a live
+  closure or a ref still holds is left to its owner), then END blocks
+  (now a runtime list, last first, instead of separate `atexit`
+  entries), then DESTROY on every object still alive, in bless order.
+  The runtime keeps a registry of blessed containers whose class has a
+  DESTROY; every DESTROY path unregisters. Perl visits the objects of
+  that last phase in memory-arena order, so tests keep at most one
+  object alive into it.
+- `exit` and an uncaught `die` left every sub frame unfreed: perl
+  unwinds first (sub lexicals are freed, their DESTROY runs, `local`
+  values are restored) before END. Both now restore `local` and unwind
+  the cleanup stack; the stack is kept in programs that define DESTROY
+  and call `exit`/`die`, as it already was in programs with `eval`.
+- `$| = 1` had no effect (a plain variable); merged STDOUT/STDERR came
+  out in the wrong order. `$|` is a runtime cell (assign, `$|++`,
+  `local $|`, `"$|"`), read as 0/1; a print first syncs the selected
+  handle's buffering with it (unbuffered while on, as
+  `IO::Handle::autoflush`), and `select` saves it for the old handle
+  and loads the new handle's setting.
+- A sub redefined by a later string eval that also runs other statements
+  (the runtime-compiled path) kept its first definition: the method
+  table appended and lookups take the first match. A registration of an
+  existing name now replaces it (latest wins).
+- A closure that names a lexical only inside an eval string captured it,
+  so the eval kept seeing the value after the declaring scope exited.
+  Perl does not capture it; the eval sees the outer slot, live while the
+  scope runs and cleared after. The declaring scope now clears such a
+  cell at exit (before its own frees). Still open: when another closure
+  captures the same variable by name, perl's eval closure sees a fresh
+  undef while perlc's still sees the value.
+Tests: `tests/global_destruct_{smoke,deep}.pl`,
+`tests/global_destruct_cycle_smoke.pl`, `tests/global_destruct_exit_deep.pl`,
+`tests/autoflush_var_{smoke,deep}.pl`, `tests/eval_redefine_{smoke,deep}.pl`,
+`tests/eval_closure_scope_{smoke,deep}.pl`. With D290 and D291: `make
+test-all` 869/869 (+ D271/D276/D259 OK), `make test-opt2` 869/869, `make
+bench-regress` PASS, TSan clean (setarch -R), `tools/asan_sweep.sh` clean.
+
 **D289 (2026-12-02): anonymous sub statements; eval-defined subs close
 over lexicals; forward declarations.** Three pre-existing bugs:
 - `sub { ... }` (or `sub (...) { ... }`) at statement start was a parse
@@ -950,12 +1009,11 @@ Still open:
   - Lexical containers are refcounted (D288) and freed with their last
     reference. Still pinned: a name `local`ized, used by a named sub that
     does not declare it, or passed to a `\@`-prototype argument.
-  - An eval string inside a closure sees the closure's captured lexicals
-    (perl does not capture names that appear only in an eval string). An
-    eval that defines subs and also runs other statements keeps the first
-    definition on redefinition. No DESTROY runs during global
-    destruction. (Eval-defined subs over lexicals, anonymous sub
-    statements and forward declarations: closed by D289.)
+  - An eval-only name in a closure that another closure also captures
+    by name stays visible after its scope exits (perl: undef). (Global
+    destruction, `exit` unwinding, `$|`, eval redefinition and eval-only
+    closure names: closed by D290; eval-defined subs over lexicals,
+    anonymous sub statements and forward declarations: D289.)
   - Element arguments are not aliased through `@_`: `sub inc { $_[0]++ }
     inc($a[1])` / `inc($h{k})` / `inc($r->[0])` leave the element alone
     (perl increments it). Plain scalars are aliased.
