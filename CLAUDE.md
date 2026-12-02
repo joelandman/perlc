@@ -13,7 +13,7 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
 
 ## Open (2026-12-01)
 
-`make test-all` is 853/853 (and `make test-opt2` 853/853), then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 857/857 (and `make test-opt2` 857/857), then `D271_OK`, `D276_OK`, and `D259_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
@@ -30,14 +30,14 @@ freed at scope exit; dozens of dropped temporaries), and its leftovers
 (D287: frees on last/next/redo and die, closures capture only what they
 use and free captured containers, bare blocks are run-once loops, `sort
 keys` sorted twice), and D288 (refcounted lexical containers: `\@a`,
-blessed `\@self`, string-eval closures no longer pin). Still open:
+blessed `\@self`, string-eval closures no longer pin), and D289
+(anonymous `sub {}` statements, eval-defined subs over lexicals, forward
+declarations). Still open:
 
 - Element args are not aliased through `@_`; `foreach` over a slice does
   not alias. A container whose name is `local`ized, used by a named sub,
-  or passed to a `\@` prototype stays allocated. An eval-defined named sub
-  does not see the enclosing sub's lexicals; a statement-level anonymous
-  `sub {}` as a sub's last expression is a parse error. Details in
-  TESTS.md "Open".
+  or passed to a `\@` prototype stays allocated. No DESTROY during
+  global destruction. Details in TESTS.md "Open".
 - Not open, a design note (D288): lexical containers are refcounted. Code
   that wraps a named container in a ref must take a share
   (`perl_ref_array_counted`, or `perl_ref_array_share` for a closure

@@ -675,6 +675,8 @@ private:
     std::unordered_set<llvm::Value *> ctrSlotShared_;   /* refcounted container slots */
     std::unordered_map<llvm::Value *, unsigned> declSeq_; /* declaration order (captures) */
     unsigned declSeqCounter_ = 0;
+    unsigned evalSubCounter_ = 0;          /* eval-defined closure subs */
+    std::vector<std::unique_ptr<Node>> pendingEvalNodes_;  /* keep desugared eval nodes alive */
     std::unordered_map<llvm::Value *, bool> ctrSlotIsHash_; /* scope slot -> is hash */
     const Node *programRoot_ = nullptr;
     const Node *ctrFnOverride_ = nullptr; /* anon sub body being emitted */

@@ -255,6 +255,34 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D289 (2026-12-02): anonymous sub statements; eval-defined subs close
+over lexicals; forward declarations.** Three pre-existing bugs:
+- `sub { ... }` (or `sub (...) { ... }`) at statement start was a parse
+  error ("expected { but got ..."): `parseStmt` sent every `sub` to the
+  named-sub parser. Only `sub NAME` goes there now; an anonymous sub is
+  an expression statement, so a sub whose last statement is `sub { ... }`
+  returns the closure, and `sub { ... }->()` runs it.
+- A named sub defined by a constant string eval inside a sub
+  (`my @keep; eval 'sub show { scalar @keep }'`) did not see that sub's
+  lexicals: the "self-contained" test looked at scalars only, so the sub
+  was compiled as an ordinary named sub reading package globals, and a
+  bareword call to it died "Undefined subroutine". When such an eval only
+  defines subs (`use`/`no` pragmas allowed) and a sub uses an enclosing
+  lexical, each sub is emitted as a closure installed under its name at
+  the eval (`*NAME = sub BODY`), which bareword calls reach through the
+  runtime sub table; a later eval redefines it (latest wins).
+- A forward declaration `sub NAME;` followed by the definition compiled
+  the body-less declaration instead: every call returned nothing. The
+  declaration is dropped when a definition exists.
+Still open: an eval that defines subs and also runs other statements
+uses the runtime-compiled path, where a redefinition keeps the first
+definition; perlc runs no DESTROY during global destruction (objects
+still referenced at program end). Tests:
+`tests/anon_sub_statement_{smoke,deep}.pl`,
+`tests/eval_defined_sub_{smoke,deep}.pl`. With D289: `make test-all`
+857/857 (+ D271/D276/D259 OK), `make test-opt2` 857/857, `make
+bench-regress` PASS, TSan clean (setarch -R), `tools/asan_sweep.sh` clean.
+
 **D288 (2026-12-02): refcounted lexical containers.** Every tracked
 lexical `my @a` / `my %h` now carries a reference count: its scope holds
 one share (`perl_ctr_share_init`), and scope exit (fall-through, jumps,
@@ -922,10 +950,12 @@ Still open:
   - Lexical containers are refcounted (D288) and freed with their last
     reference. Still pinned: a name `local`ized, used by a named sub that
     does not declare it, or passed to a `\@`-prototype argument.
-  - A named sub defined by a string eval inside a sub does not see that
-    sub's lexicals; an eval string inside a closure sees the closure's
-    captured lexicals (perl does not); a statement-level anonymous
-    `sub { ... }` as a sub's last expression is a parse error.
+  - An eval string inside a closure sees the closure's captured lexicals
+    (perl does not capture names that appear only in an eval string). An
+    eval that defines subs and also runs other statements keeps the first
+    definition on redefinition. No DESTROY runs during global
+    destruction. (Eval-defined subs over lexicals, anonymous sub
+    statements and forward declarations: closed by D289.)
   - Element arguments are not aliased through `@_`: `sub inc { $_[0]++ }
     inc($a[1])` / `inc($h{k})` / `inc($r->[0])` leave the element alone
     (perl increments it). Plain scalars are aliased.

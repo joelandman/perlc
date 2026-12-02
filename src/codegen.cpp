@@ -7837,6 +7837,16 @@ void CodeGen::compile(const Node &program, const std::string &modName,
     dynamicGlobAssign_ = false;
     dynamicCodeRef_ = false;
     collectSubDefs(program, subs_);
+    /* A forward declaration (`sub NAME;`) followed by the definition: keep
+       the definition only (the body-less entry used to win, compiling to
+       an empty sub). A declaration with no definition stays. */
+    {
+        std::unordered_set<std::string> defined;
+        for (auto *sd : subs_) if (sd && sd->body) defined.insert(sd->name);
+        subs_.erase(std::remove_if(subs_.begin(), subs_.end(), [&](const Node *sd) {
+            return sd && !sd->body && defined.count(sd->name);
+        }), subs_.end());
+    }
     collectGlobNames(program, globNames_);
     scanDynamicGlobs(program, dynamicGlobAssign_, dynamicCodeRef_);
 
@@ -21730,6 +21740,71 @@ Value *CodeGen::emitCall(const Node &n) {
                         if (!subIsSelfContained(*stmt)) return false;
                     return true;
                 };
+                /* A pure sub-def eval whose subs use the enclosing scope's
+                   lexicals (`my @keep; eval 'sub show { scalar @keep }'`):
+                   each sub becomes a closure installed under its name at
+                   this point (`*NAME = sub BODY`), so it sees the lexicals
+                   alive when the eval ran, and bareword calls reach it
+                   through the runtime sub table. */
+                auto subUsesOuterLexical = [&](const Node &sd) -> bool {
+                    if (sd.kind != NK::SubDef || !sd.body) return false;
+                    std::set<std::string> scal, decls;
+                    collectAllScalarNames(*sd.body, scal);
+                    collectLocalDecls(*sd.body, decls);
+                    for (const auto &nm : scal)
+                        if (nm != "_" && !decls.count(nm) && lookupVar(nm) &&
+                            !fileScalarGlobals_.count(nm))
+                            return true;
+                    std::unordered_set<std::string> ctr, cdecl;
+                    ctrNamesIn(*sd.body, ctr, true);
+                    ctrDeclaredIn(*sd.body, cdecl);
+                    for (const auto &nm : ctr)
+                        if (!cdecl.count(nm) && (lookupArrayScoped(nm) || lookupHashScoped(nm)))
+                            return true;
+                    return false;
+                };
+                /* `use`/`no` pragmas (a Block of WarningsStmt) don't count */
+                std::function<bool(const Node &)> isPragma = [&](const Node &st) {
+                    if (st.kind == NK::WarningsStmt) return true;
+                    if (st.kind != NK::Block && st.kind != NK::FlatBlock) return false;
+                    for (auto &a : st.args) if (!a || !isPragma(*a)) return false;
+                    return true;
+                };
+                bool allSubDefs = body && !body->args.empty();
+                bool anySubDef = false;
+                if (allSubDefs)
+                    for (auto &stmt : body->args) {
+                        if (stmt->kind == NK::SubDef) anySubDef = true;
+                        else if (!isPragma(*stmt)) allSubDefs = false;
+                    }
+                allSubDefs = allSubDefs && anySubDef;
+                bool anyOuter = false;
+                if (allSubDefs)
+                    for (auto &stmt : body->args)
+                        if (subUsesOuterLexical(*stmt)) anyOuter = true;
+                if (allSubDefs && anyOuter) {
+                    for (auto &stmt : body->args) {
+                        if (stmt->kind != NK::SubDef) continue;
+                        auto anon = std::make_unique<Node>();
+                        anon->kind = NK::AnonSub;
+                        anon->line = stmt->line;
+                        anon->name = "__evalsub_" + std::to_string(++evalSubCounter_);
+                        anon->sval = stmt->sval;
+                        anon->body = std::move(stmt->body);
+                        Node glob;
+                        glob.kind = NK::Typeglob;
+                        glob.name = stmt->name;
+                        Node assign;
+                        assign.kind = NK::Assign;
+                        assign.line = stmt->line;
+                        assign.left = std::make_unique<Node>(std::move(glob));
+                        assign.right = std::move(anon);
+                        freeIfOwned(emitExpr(assign));
+                        pendingEvalNodes_.push_back(std::make_unique<Node>(std::move(assign)));
+                    }
+                    pendingEvalBodies_.push_back(std::move(body));
+                    return perlUndef();
+                }
                 if (body && isPureSelfContainedSubDefs(body.get()) &&
                     noNameCollision(body.get())) {
                     const size_t subsBefore = subs_.size();

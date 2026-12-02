@@ -960,7 +960,12 @@ NodePtr Parser::parseStmt() {
         match(TK::SEMI);
         return blk;
     }
-    if (check(TK::KW_SUB))    return parseSub();
+    /* `sub NAME` declares a sub; `sub {` / `sub (` at statement start is an
+       anonymous sub expression (a sub's last expression returns it). */
+    if (check(TK::KW_SUB) &&
+        !(pos_ + 1 < toks_.size() &&
+          (toks_[pos_ + 1].kind == TK::LBRACE || toks_[pos_ + 1].kind == TK::LPAREN)))
+        return parseSub();
     if (check(TK::KW_PRINT))  { return parseModifier(parsePrint(false), line); }
     if (check(TK::KW_SAY))    { return parseModifier(parsePrint(true),  line); }
     if (check(TK::KW_PRINTF)) {
