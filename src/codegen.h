@@ -670,6 +670,9 @@ private:
     std::unordered_map<const Node *, std::unordered_set<std::string>> escapedCtrsByFn_;
     std::unordered_set<const Node *> ctrFnBodies_;
     std::unordered_set<const Node *> ctrFnWithClosure_;
+    std::unordered_map<const Node *, std::unordered_set<std::string>> ctrCapturedByFn_;
+    std::unordered_set<std::string> ctrCapturedAny_;
+    std::unordered_set<llvm::Value *> ctrSlotShared_;   /* refcounted container slots */
     std::unordered_map<llvm::Value *, bool> ctrSlotIsHash_; /* scope slot -> is hash */
     const Node *programRoot_ = nullptr;
     const Node *ctrFnOverride_ = nullptr; /* anon sub body being emitted */
@@ -679,6 +682,14 @@ private:
     void pushListOrScalar(llvm::Value *arr, llvm::Value *v);
     llvm::Value *derefTemp(llvm::Value *ref, bool isHash);
     void freeScopeEntry(llvm::Value *v);
+    void registerCleanup(llvm::Value *p, int kind);
+    void truncateCleanup(size_t from);
+    bool dieCleanup_ = false;                       /* program can catch a die */
+    std::unordered_set<llvm::Value *> cleanupMarkers_; /* cleanup-depth slots in pvScopes_ */
+    void emitLoopJump(const Node &n, bool isLast);
+    void emitLoopScopeCleanup(llvm::BasicBlock *loopExit);
+    std::unordered_map<llvm::BasicBlock *, size_t> loopExitDepth_; /* pvScopes_ depth at loop entry */
+    std::string pendingBareLabel_; /* label of the bare block about to be emitted */
     void trackLexicalContainer(const std::string &nm, llvm::Value *ctr, bool isHash);
     llvm::Value *emitTieRawCell(const Node &n);
     /* List ownership. isFreshArrayValue: v is a PerlArray* this site just

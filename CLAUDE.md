@@ -13,7 +13,7 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
 
 ## Open (2026-12-01)
 
-`make test-all` is 847/847 (and `make test-opt2` 847/847), then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 851/851 (and `make test-opt2` 851/851), then `D271_OK`, `D276_OK`, and `D259_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
@@ -26,12 +26,22 @@ and `Class->can` (D283), tied arrays and hashes (D284), and `$#a = N`,
 subs ending in `splice`/`each`, `scalar keys %$r`, `exists $_[0]->{k}`
 (D285), and the memory leaks behind 30 MB-1.2 GB growth per 100k calls
 (D286: freed strings leaked their buffer; lexical `my @a`/`my %h` are now
-freed at scope exit; dozens of dropped temporaries). Still open:
+freed at scope exit; dozens of dropped temporaries), and its leftovers
+(D287: frees on last/next/redo and die, closures capture only what they
+use and free captured containers, bare blocks are run-once loops, `sort
+keys` sorted twice). Still open:
 
-- A sub that creates any closure never frees its own lexical containers
-  (closures capture every visible array/hash); `last`/`next`/`die` out of
-  a scope skip its frees; element args are not aliased through `@_`;
-  `foreach` over a slice does not alias. Details in TESTS.md "Open".
+- Element args are not aliased through `@_`; `foreach` over a slice does
+  not alias. A container a string-eval closure can see, or whose name
+  escapes (`\@a`, `local`, named sub), stays allocated. Details in
+  TESTS.md "Open".
+- Not open, a design note (D287): a bare block is a run-once loop
+  (parser `sval "bare"`). In a program with an eval, scope lexicals and
+  call arguments are registered with the runtime cleanup stack so `die`
+  frees them; every normal scope exit must truncate it (`truncateCleanup`)
+  right after its frees. A closure captures only the containers it names;
+  a captured container is refcounted (`perl_ref_array_share` /
+  `perl_array_release`).
 - Not open, a design note (D286): a codegen value is freed by its consumer
   only if `isOwnedTemp` knows its callee returns a fresh value. A new
   runtime function that returns a fresh `PerlValue*` must be added to that

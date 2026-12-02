@@ -688,6 +688,7 @@ void perl_local_save_hash(PerlHash **slot) {
 #define EVAL_STACK_MAX 64
 static __thread jmp_buf *s_eval_stack[EVAL_STACK_MAX];
 static __thread int      s_eval_local_depth[EVAL_STACK_MAX]; /* local()-stack depth at eval entry */
+static __thread long     s_eval_cleanup_depth[EVAL_STACK_MAX]; /* cleanup-stack depth at eval entry */
 static __thread int      s_eval_depth = 0;
  static __thread PerlValue s_dollar_at; /* $@ — zero-initialized = UNDEF per thread */
 /* W29: the global $_ — stable cell for `local $_`/`local *_` and bare
@@ -1160,8 +1161,47 @@ PerlArray *perl_caller(int level) {
     return a;
 }
 
+/* ── scope cleanup stack (die unwinding) ────────────────────────────────────
+   Generated code registers each lexical a scope will free (a scalar cell
+   or a my-container) and truncates back to the scope's entry depth on
+   every normal exit. A die that longjmps to an eval skips those exits, so
+   perl_die frees whatever is above the eval's entry depth. Only programs
+   that can catch a die (contain an eval) register anything. */
+typedef struct { void *p; int kind; } CleanupEnt;   /* 0 scalar, 1/2 free array/hash, 3/4 release array/hash */
+static __thread CleanupEnt *s_cleanup;
+static __thread long s_cleanup_n, s_cleanup_cap;
+
+long perl_cleanup_depth(void) { return s_cleanup_n; }
+
+void perl_cleanup_push(void *p, int kind) {
+    if (!p) return;
+    if (s_cleanup_n == s_cleanup_cap) {
+        s_cleanup_cap = s_cleanup_cap ? s_cleanup_cap * 2 : 64;
+        s_cleanup = realloc(s_cleanup, (size_t)s_cleanup_cap * sizeof *s_cleanup);
+    }
+    s_cleanup[s_cleanup_n].p = p;
+    s_cleanup[s_cleanup_n].kind = kind;
+    s_cleanup_n++;
+}
+
+void perl_cleanup_truncate(long depth) {
+    if (depth >= 0 && depth < s_cleanup_n) s_cleanup_n = depth;
+}
+
+static void cleanup_unwind_to(long depth) {
+    while (s_cleanup_n > depth && s_cleanup_n > 0) {
+        CleanupEnt e = s_cleanup[--s_cleanup_n];
+        if (e.kind == 1) perl_array_free((PerlArray *)e.p);
+        else if (e.kind == 2) perl_hash_free((PerlHash *)e.p);
+        else if (e.kind == 3) perl_array_release((PerlArray *)e.p);
+        else if (e.kind == 4) perl_hash_release((PerlHash *)e.p);
+        else perl_free((PerlValue *)e.p);
+    }
+}
+
 void perl_eval_push(jmp_buf *jb) {
     if (s_eval_depth < EVAL_STACK_MAX) {
+        s_eval_cleanup_depth[s_eval_depth] = s_cleanup_n;
         s_eval_local_depth[s_eval_depth] = perl_local_save_depth();
         s_eval_stack[s_eval_depth++] = jb;
     }
@@ -3251,7 +3291,8 @@ PerlHash *perl_eval_pad_get_hash_or_new(const char *name) {
 static void perl_closure_release(PerlClosure *cl) {
     if (!cl) return;
     if (--cl->refcount > 0) return;
-    for (int i = 0; i < cl->ncaptures; i++) perl_release_capture(cl->captures[i]);
+    /* last captured first, like perl freeing a pad from the top */
+    for (int i = cl->ncaptures - 1; i >= 0; i--) perl_release_capture(cl->captures[i]);
     free(cl->captures);
     free(cl);
 }
@@ -5277,6 +5318,54 @@ PerlHash *perl_deref_hash_tmp(PerlValue *ref) {
     if (ref && ref->tag == PERL_REF_HASH && hv && ref->pval == hv && hv->refcount != 1)
         perl_free(ref);
     return hv;
+}
+
+/* Refcounted lexical containers (D287): a my-container captured by a
+   closure starts with refcount 1 (its scope's share). A closure capture
+   takes a share; the scope's exit and the closure's death each drop one,
+   and the last drop frees it. A container with refcount 0 (the ordinary
+   scope-managed kind) is wrapped without a share, exactly as before. */
+/* The ref a capture holds has no other owner: it is born "released", so
+   the last perl_release_capture (closure death, end of sort) frees it and
+   drops the container share it took. */
+PerlValue *perl_ref_array_share(PerlArray *a) {
+    if (a && a->refcount > 0) a->refcount++;
+    PerlValue *r = perl_ref_array(a);
+    r->flags |= PV_FLAG_CAPTURE_RELEASED;
+    return r;
+}
+
+PerlValue *perl_ref_hash_share(PerlHash *h) {
+    if (h && h->refcount > 0) h->refcount++;
+    PerlValue *r = perl_ref_hash(h);
+    r->flags |= PV_FLAG_CAPTURE_RELEASED;
+    return r;
+}
+
+/* A value boxed only to be captured (an unboxed int/float the closure
+   reads): no other owner, so the last capture release frees it. */
+PerlValue *perl_capture_temp(PerlValue *v) {
+    if (v && !(v->flags & (PV_FLAG_SHARED | PV_FLAG_IMMORTAL)))
+        v->flags |= PV_FLAG_CAPTURE_RELEASED;
+    return v;
+}
+
+void perl_ctr_share_init(void *ctr, int is_hash) {
+    if (!ctr) return;
+    if (is_hash) ((PerlHash *)ctr)->refcount = 1;
+    else ((PerlArray *)ctr)->refcount = 1;
+}
+
+void perl_array_release(PerlArray *a) {
+    if (!a) return;
+    if (a->refcount > 1) { a->refcount--; return; }
+    perl_array_free(a);
+}
+
+void perl_hash_release(PerlHash *h) {
+    if (!h) return;
+    if (h->refcount > 1) { h->refcount--; return; }
+    perl_hash_free(h);
 }
 
 PerlValue *perl_eval_take(PerlValue *v) {
@@ -9755,6 +9844,8 @@ void perl_die(PerlValue *msg, const char *filename, int line) {
          free(full);
          if (msg && s_die_owned_msg == msg) { s_die_owned_msg = NULL; perl_free(msg); }
          perl_local_restore_to(s_eval_local_depth[s_eval_depth - 1]);
+         /* the scopes the die leaves never run their frees */
+         cleanup_unwind_to(s_eval_cleanup_depth[s_eval_depth - 1]);
          longjmp(*s_eval_stack[s_eval_depth - 1], 1);
      }
      fputs(full, stderr);
@@ -13170,8 +13261,24 @@ PerlValue *perl_regex_subst_r(PerlValue *str, const char *pattern,
 }
 
 /* D38c: s///e — call eval_fn once per match with $1/$& installed. */
+static long long regex_subst_e_impl(PerlValue *str, const char *pattern, const char *flags,
+                                    PerlSubstEvalFn eval_fn, PerlArray *captures);
+
+/* s///e: the replacement closure's captures are released afterwards (they
+   used to leak, with any container share they held). */
 long long perl_regex_subst_e(PerlValue *str, const char *pattern, const char *flags,
                              PerlSubstEvalFn eval_fn, PerlArray *captures) {
+    long long r = regex_subst_e_impl(str, pattern, flags, eval_fn, captures);
+    if (captures) {
+        for (long long i = 0; i < captures->len; i++)
+            perl_release_capture(captures->elems[i]);
+        perl_array_free_nc(captures);
+    }
+    return r;
+}
+
+static long long regex_subst_e_impl(PerlValue *str, const char *pattern, const char *flags,
+                                    PerlSubstEvalFn eval_fn, PerlArray *captures) {
     int global = 0;
     char clean[64]; int ci = 0;
     for (const char *fp = flags; *fp; fp++) {

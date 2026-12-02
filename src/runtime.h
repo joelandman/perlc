@@ -325,6 +325,17 @@ void       perl_array_push_list_or_scalar_take(PerlArray *dst, PerlValue *pv);
    died before storing one. */
 PerlValue *perl_eval_take(PerlValue *v);
 void       perl_die_owned(PerlValue *msg, const char *filename, int line);
+/* Scope cleanup stack: kind 0 scalar cell, 1 PerlArray, 2 PerlHash. */
+long perl_cleanup_depth(void);
+void perl_cleanup_push(void *p, int kind);
+void perl_cleanup_truncate(long depth);
+/* Refcounted lexical containers (closure-captured my @a / my %h). */
+PerlValue *perl_ref_array_share(PerlArray *a);
+PerlValue *perl_ref_hash_share(struct PerlHash *h);
+void perl_ctr_share_init(void *ctr, int is_hash);
+void perl_array_release(PerlArray *a);
+void perl_hash_release(struct PerlHash *h);
+PerlValue *perl_capture_temp(PerlValue *v);
 /* A shared, immortal undef: a placeholder that is never freed or written. */
 PerlValue *perl_ro_undef(void);
 /* Deref an owned temp ref and release it when the container has another

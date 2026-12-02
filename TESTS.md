@@ -255,6 +255,52 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D287 (2026-12-02): cleanup on last/next/redo and die; bare blocks;
+closure captures.** The D286 leftovers:
+- `last`/`next`/`redo` (labelled or not) free the lexicals of every scope
+  they leave (`emitLoopJump` / `emitLoopScopeCleanup`; each loop records
+  its `pvScopes_` depth in `loopExitDepth_`).
+- `die` into an `eval` frees the lexicals of the scopes it unwinds. In a
+  program that can catch a die (`canCatchDie`: eval BLOCK/STRING, try),
+  each tracked lexical is registered with a per-thread runtime cleanup
+  stack (`perl_cleanup_push`). A scope saves the stack depth at its first
+  registration (a marker slot at the front of its `pvScopes_` entry) and
+  every normal exit truncates to it; `perl_eval_push` records the depth
+  and `perl_die` frees what is above it before the longjmp. A call's
+  argument array is registered for the call's duration. Programs without
+  an eval emit none of this.
+- Found while testing: a bare block was not a loop. `last`/`next` inside
+  `{ ... }` left the enclosing loop (or ran on), `redo` did nothing, and
+  `LABEL: { ... last LABEL; }` (the SWITCH idiom) fell through. A
+  statement-level bare block (parser `sval "bare"`) is now a loop that
+  runs once.
+- `sort keys %h` sorted the keys twice (an in-place sort, then the sort's
+  copy).
+- Closures captured every visible block-scoped array/hash, so a sub that
+  made any closure freed none of its containers. A closure now captures
+  only the containers its body names (all of them only when the body
+  evals a string). A captured container (not otherwise escaping) is
+  refcounted: its scope holds one share (`perl_ctr_share_init`), a capture
+  takes one (`perl_ref_array_share`), scope exit and the closure's death
+  drop one (`perl_array_release`), the last drop frees it. Capture refs
+  and values boxed only for a capture are born `CAPTURE_RELEASED`, so the
+  last capture release frees them; `s///e` releases its captures (they
+  leaked); a closure releases its captures last-first.
+- More dropped temporaries: list repetition `(LIST) x N`, a custom sort
+  comparator's result.
+Tests: `tests/scope_cleanup_{smoke,deep}.pl` (DESTROY order vs perl for
+jumps, die unwinding, closure captures), `tests/bare_block_loop_{smoke,
+deep}.pl`, and new cases in `tests/leak_closures_deep.pl` /
+`tests/leak_subs_deep.pl`.
+With D287: `make test-all` 851/851 (+ D271/D276/D259 OK), `make
+test-opt2` 851/851, `make bench-regress` PASS, TSan clean (setarch -R),
+`tools/asan_sweep.sh` clean.
+Still open: a closure whose body has a string `eval` captures every
+visible container, which then stay allocated; a container both captured
+and referenced (`\@a`) is never freed; DESTROY order among several
+containers captured by one closure follows capture order, not
+declaration order.
+
 **D286 (2026-12-01): memory leaks; lexical containers freed at scope
 exit.** A probe of 19 common shapes (100000 calls each) showed perl flat
 and perlc growing 30 MB to 1.2 GB in every one. Causes and fixes:
@@ -327,9 +373,8 @@ iterations, < 1 MB growth; perl prints "ok" too):
 With D286: `make test-all` 847/847 (+ D271/D276/D259 OK), `make
 test-opt2` 847/847, `make bench-regress` PASS, TSan clean (setarch -R),
 `tools/asan_sweep.sh` clean over the corpus.
-Still leaks: a sub that creates any closure never frees its own lexical
-containers (closures over-capture every visible array/hash); `last`/`next`
-out of a block and `die` out of a scope skip that scope's frees.
+The three leftovers (closures over-capturing, last/next, die) were
+closed by D287.
 
 **D284 (2026-12-01): tied arrays and hashes.** `tie @a`/`tie %h`
 (also `tie my @a`, `tie @$r`, `tie %$r`) used to call
@@ -843,12 +888,11 @@ Still open:
 - Scalar `FETCH` / `STORE`: closed by D277 (2026-11-30). Tied arrays
   and hashes: closed by D284 (2026-12-01).
 - Found while landing D284, not fixed:
-  - Lexical containers are freed at scope exit since D286, except in a
-    sub that creates any closure (closures capture every visible
-    array/hash), or when the name escapes (`\@a`, closure use, `local`,
-    string eval). `last`/`next`/`die` out of a scope skip its frees. A
-    precise fix needs closures that capture only what they use, plus
-    refcounted named containers.
+  - Lexical containers are freed at scope exit (D286), on last/next/redo
+    and die (D287), and closure-captured ones when the closure dies
+    (D287). Still kept: a container whose name escapes another way
+    (`\@a`, `local`, a named sub, a string eval in the sub), and every
+    container visible to a closure that evals a string.
   - Element arguments are not aliased through `@_`: `sub inc { $_[0]++ }
     inc($a[1])` / `inc($h{k})` / `inc($r->[0])` leave the element alone
     (perl increments it). Plain scalars are aliased.

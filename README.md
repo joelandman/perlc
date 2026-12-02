@@ -76,8 +76,8 @@ A passing run ends with:
 
 ```text
 === Summary ===
-Total compared: 847
-PASS: 847
+Total compared: 851
+PASS: 851
 FAIL: 0
 All compared tests match perl output (within tolerance where applicable).
 ```
@@ -482,10 +482,11 @@ Current as of 2026-12-01. The open-item ledger is TESTS.md ("Open"); the
 fixed-defect write-ups live there too.
 
 - `tie` works for scalars, arrays, hashes, and filehandles.
-- A lexical `my @a`/`my %h` is freed at scope exit (objects in it run
-  `DESTROY` then), except in a sub that creates a closure, or when its
-  name escapes (`\@a`, used by a closure, `local`, string `eval`). Those
-  stay allocated. `last`/`next`/`die` out of a block skip its frees.
+- A lexical `my @a`/`my %h` is freed when its scope is left (normally,
+  by `last`/`next`/`redo`, or by `die` into an `eval`), and a container
+  captured by a closure when the closure dies; objects in them run
+  `DESTROY` then. A container whose name escapes another way (`\@a`,
+  `local`, a named sub, a string `eval`) stays allocated.
 - Element arguments are not aliased through `@_` (`sub inc { $_[0]++ }
   inc($a[1])` leaves `$a[1]` alone), and `foreach` over an array slice
   does not alias.

@@ -2,7 +2,8 @@
 # Leak check, deep: named subs with argument unpacking, list and scalar
 # returns, lexical arrays/hashes in subs, loops and bare blocks, nested
 # data, string ops, regex, sprintf, sort/map/grep, eval/die, local, hash
-# ops, splice/each, wantarray. Each case: 2000 warm-up iterations, then
+# ops, splice/each, wantarray, last/next/redo out of blocks, die into
+# eval through nested subs, sort keys. Each case: 2000 warm-up iterations, then
 # 100000; RSS must grow by less than 1 MB.
 use strict;
 use warnings;
@@ -56,3 +57,10 @@ leak_check('die_object', sub { trap_obj() });
 leak_check('local', sub { localized() });
 leak_check('reverse', sub { reversed() });
 leak_check('join_keys', sub { length joined() });
+sub thrower { my @deep = (1, 2, 3); my %d = (k => [1]); die "deep\n" }
+leak_check('next_last', sub { my $t = 0; for my $i (1 .. 6) { my @x = ($i) x 3; my %y = (k => $i); next if $i % 2; last if $i > 4; $t += @x } $t });
+leak_check('labelled_next', sub { my $t = 0; OUT: for my $i (1 .. 3) { my @o = ($i); for my $j (1 .. 3) { my %in = (j => $j); next OUT if $j == 2; $t++ } } $t });
+leak_check('bare_block_last', sub { my $r = 0; { my @a = (1 .. 5); last if @a > 2; $r = 1 } $r });
+leak_check('die_unwind', sub { my $r = eval { my @a = (1 .. 5); thrower(); 1 }; defined $r ? 1 : 0 });
+leak_check('die_in_loop', sub { my $n = 0; for my $i (1 .. 3) { eval { my %h = (i => $i); die "x\n" if $i == 2; $n++ } } $n });
+leak_check('sort_keys', sub { my %h = (b => 2, a => 1, c => 3); my @k = sort keys %h; scalar @k });

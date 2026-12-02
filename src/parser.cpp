@@ -1044,7 +1044,12 @@ NodePtr Parser::parseStmt() {
             es->line = eline;
             return parseModifier(std::move(es), eline);
         }
-        return parseBlock();
+        /* A bare block is a loop that runs once: last/next leave it, redo
+           restarts it. Codegen keys on this mark (if/loop bodies are
+           Blocks too, and last there targets the enclosing loop). */
+        auto blk = parseBlock();
+        if (blk && blk->kind == NK::Block && blk->sval.empty()) blk->sval = "bare";
+        return blk;
     }
     if (check(TK::KW_DIE) || check(TK::KW_WARN)) {
         bool isDie = check(TK::KW_DIE); advance();
@@ -5025,8 +5030,9 @@ NodePtr Parser::parsePrimary() {
         NodeList elems;
         /* sort (list) or sort list-expr */
         if (check(TK::KW_KEYS) || check(TK::KW_VALUES)) {
+            /* the SortFunc sorts a copy; the keys/values list needs no
+               pre-sort of its own (it used to be sorted twice) */
             auto inner = parsePrimary();
-            inner->sval = "sort";
             auto n = std::make_unique<Node>(); n->kind = NK::SortFunc;
             n->left = std::move(inner); n->sval = sortMode; n->line = line;
             n->body = std::move(sortBlock); n->name = sortSubName;
