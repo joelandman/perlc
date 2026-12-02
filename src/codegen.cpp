@@ -342,6 +342,11 @@ static bool hasScalarTieStmt(const Node &n) {
 /* True if the program ties an array or hash (`tie @a`, `tie %$h`, ...). */
 static bool hasContainerTieStmt(const Node &n) {
     if (n.kind == NK::TieStmt && (n.ival == 1 || n.ival == 2)) return true;
+    /* D297: a `: shared` array/hash is read through the runtime as well
+       (a locked copy), never by inline element loads */
+    if (n.kind == NK::My && (n.ival & 1) && !n.name.empty() &&
+        (n.name[0] == '@' || n.name[0] == '%'))
+        return true;
     if (n.left && hasContainerTieStmt(*n.left)) return true;
     if (n.right && hasContainerTieStmt(*n.right)) return true;
     if (n.cond && hasContainerTieStmt(*n.cond)) return true;

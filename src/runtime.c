@@ -2048,8 +2048,16 @@ PerlArray *perl_array_tie_sync(PerlArray *a) {
     return t->snap;
 }
 
+static PerlValue *shared_ring_copy(const PerlValue *src);
 PerlValue *perl_array_get_ref_t(PerlArray *a, long long idx) {
     if (a && a->tie) return tie_av_fetch_cell(a, idx);
+    if (a && a->mu) {                       /* D297: a locked copy */
+        pthread_mutex_lock(a->mu);
+        long long i = idx < 0 ? idx + a->len : idx;
+        PerlValue *c = shared_ring_copy(i >= 0 && i < a->len ? a->elems[i] : NULL);
+        pthread_mutex_unlock(a->mu);
+        return c;
+    }
     return perl_array_get_ref(a, idx);
 }
 
@@ -2162,7 +2170,7 @@ PerlValue *perl_tied_hash(PerlHash *hv) {
     return tie_hv_obj(hv) ? perl_clone(hv->tie->obj) : perl_alloc_undef();
 }
 
-void perl_array_set_last(PerlArray *a, PerlValue *last) {
+static void perl_array_set_last__nolock(PerlArray *a, PerlValue *last) {
     if (!a) return;
     long long n = perl_to_int(last) + 1;
     if (n < 0) n = 0;
@@ -2181,7 +2189,18 @@ void perl_array_set_last(PerlArray *a, PerlValue *last) {
     }
 }
 
-int perl_array_exists(PerlArray *a, long long idx) {
+/* D297: one operation on a `: shared` container is atomic */
+void perl_array_set_last(PerlArray *a, PerlValue *last) {
+    if (__builtin_expect(a && a->mu != NULL, 0)) {
+        pthread_mutex_lock(a->mu);
+        perl_array_set_last__nolock(a, last);
+        pthread_mutex_unlock(a->mu);
+        return;
+    }
+    perl_array_set_last__nolock(a, last);
+}
+
+static int perl_array_exists__nolock(PerlArray *a, long long idx) {
     if (!a) return 0;
     if (a->tie) {
         idx = tie_av_index(a, idx);
@@ -2196,7 +2215,18 @@ int perl_array_exists(PerlArray *a, long long idx) {
            a->elems[idx]->tag != PERL_UNDEF;
 }
 
-PerlValue *perl_hash_keys_count(PerlHash *h) {
+/* D297: one operation on a `: shared` container is atomic */
+int perl_array_exists(PerlArray *a, long long idx) {
+    if (__builtin_expect(a && a->mu != NULL, 0)) {
+        pthread_mutex_lock(a->mu);
+        int r = perl_array_exists__nolock(a, idx);
+        pthread_mutex_unlock(a->mu);
+        return r;
+    }
+    return perl_array_exists__nolock(a, idx);
+}
+
+static PerlValue * perl_hash_keys_count__nolock(PerlHash *h) {
     if (h && h->tie) {
         PerlArray *k = tie_hv_keys(h);
         long long n = k->len;
@@ -2204,6 +2234,17 @@ PerlValue *perl_hash_keys_count(PerlHash *h) {
         return perl_alloc_int(n);
     }
     return perl_alloc_int(h ? h->size : 0);
+}
+
+/* D297: one operation on a `: shared` container is atomic */
+PerlValue * perl_hash_keys_count(PerlHash *h) {
+    if (__builtin_expect(h && h->mu != NULL, 0)) {
+        pthread_mutex_lock(h->mu);
+        PerlValue * r = perl_hash_keys_count__nolock(h);
+        pthread_mutex_unlock(h->mu);
+        return r;
+    }
+    return perl_hash_keys_count__nolock(h);
 }
 
 /* An element cell's FETCH/STORE goes to its container. Once the container
@@ -5042,7 +5083,7 @@ void perl_array_free(PerlArray *a) {
     pa_pool_push(a);
 }
 
-void perl_array_clear(PerlArray *a) {
+static void perl_array_clear__nolock(PerlArray *a) {
     if (!a) return;
     if (__builtin_expect(a->tie != NULL, 0)) {
         perl_free(tie_callv(a->tie->obj, "CLEAR", NULL, 0, 0));
@@ -5059,7 +5100,18 @@ void perl_array_clear(PerlArray *a) {
     a->len = 0;
 }
 
-void perl_array_replace(PerlArray *dst, PerlArray *src) {
+/* D297: one operation on a `: shared` container is atomic */
+void perl_array_clear(PerlArray *a) {
+    if (__builtin_expect(a && a->mu != NULL, 0)) {
+        pthread_mutex_lock(a->mu);
+        perl_array_clear__nolock(a);
+        pthread_mutex_unlock(a->mu);
+        return;
+    }
+    perl_array_clear__nolock(a);
+}
+
+static void perl_array_replace__nolock(PerlArray *dst, PerlArray *src) {
     if (!dst) return;
     if (__builtin_expect(dst->tie != NULL, 0)) {
         /* perl: CLEAR, EXTEND n, STORE 0..n-1. src may be dst itself. */
@@ -5079,6 +5131,17 @@ void perl_array_replace(PerlArray *dst, PerlArray *src) {
     }
     perl_array_clear(dst);
     if (src) perl_array_extend(dst, src);
+}
+
+/* D297: one operation on a `: shared` container is atomic */
+void perl_array_replace(PerlArray *dst, PerlArray *src) {
+    if (__builtin_expect(dst && dst->mu != NULL, 0)) {
+        pthread_mutex_lock(dst->mu);
+        perl_array_replace__nolock(dst, src);
+        pthread_mutex_unlock(dst->mu);
+        return;
+    }
+    perl_array_replace__nolock(dst, src);
 }
 
 /* D291: grow a `: shared` array's element vector without freeing the old
@@ -5424,7 +5487,7 @@ void perl_array_set_loc(PerlArray *a, long long idx, PerlValue *v,
 
 /* Stage 46 (mappar): pre-size a result array with undef slots so parallel
    workers can perl_array_set disjoint indices without realloc/len races. */
-void perl_array_fill_undef(PerlArray *a, long long n) {
+static void perl_array_fill_undef__nolock(PerlArray *a, long long n) {
     if (!a || n <= 0 || a->tie) return;
     if (n <= a->len) return;
     if (a->cap <= 0) a->cap = 8;
@@ -5436,10 +5499,21 @@ void perl_array_fill_undef(PerlArray *a, long long n) {
         a->elems[a->len++] = perl_alloc_undef();
 }
 
+/* D297: one operation on a `: shared` container is atomic */
+void perl_array_fill_undef(PerlArray *a, long long n) {
+    if (__builtin_expect(a && a->mu != NULL, 0)) {
+        pthread_mutex_lock(a->mu);
+        perl_array_fill_undef__nolock(a, n);
+        pthread_mutex_unlock(a->mu);
+        return;
+    }
+    perl_array_fill_undef__nolock(a, n);
+}
+
 /* D81: array-element delete. Returns a clone of the prior value (undef if
    out of range). Replaces the slot with undef, then drops trailing undef
    elements so `delete $a[-1]` / `delete @a[N]` at the end shrinks @a. */
-PerlValue *perl_array_delete(PerlArray *a, long long idx) {
+static PerlValue * perl_array_delete__nolock(PerlArray *a, long long idx) {
     if (!a) return perl_alloc_undef();
     if (__builtin_expect(a->tie != NULL, 0)) {
         idx = tie_av_index(a, idx);
@@ -5460,9 +5534,20 @@ PerlValue *perl_array_delete(PerlArray *a, long long idx) {
     return old;
 }
 
+/* D297: one operation on a `: shared` container is atomic */
+PerlValue * perl_array_delete(PerlArray *a, long long idx) {
+    if (__builtin_expect(a && a->mu != NULL, 0)) {
+        pthread_mutex_lock(a->mu);
+        PerlValue * r = perl_array_delete__nolock(a, idx);
+        pthread_mutex_unlock(a->mu);
+        return r;
+    }
+    return perl_array_delete__nolock(a, idx);
+}
+
 /* D41: return a writable PV* for $a[idx], creating/extending slots as undef
    when out of range — same autoviv rules as assignment to $a[idx]. */
-PerlValue *perl_array_lvalue(PerlArray *a, long long idx) {
+static PerlValue * perl_array_lvalue__nolock(PerlArray *a, long long idx) {
     if (!a) return perl_alloc_undef();
     if (__builtin_expect(a->tie != NULL, 0)) return tie_av_fetch_cell(a, idx);
     if (idx < 0) idx += a->len;
@@ -5473,6 +5558,17 @@ PerlValue *perl_array_lvalue(PerlArray *a, long long idx) {
     }
     while (a->len <= idx) a->elems[a->len++] = perl_alloc_undef();
     return a->elems[idx];
+}
+
+/* D297: one operation on a `: shared` container is atomic */
+PerlValue * perl_array_lvalue(PerlArray *a, long long idx) {
+    if (__builtin_expect(a && a->mu != NULL, 0)) {
+        pthread_mutex_lock(a->mu);
+        PerlValue * r = perl_array_lvalue__nolock(a, idx);
+        pthread_mutex_unlock(a->mu);
+        return r;
+    }
+    return perl_array_lvalue__nolock(a, idx);
 }
 
 /* Mutate an existing array element's float value in-place without allocation.
@@ -5516,10 +5612,21 @@ static void tie_av_push_list(PerlArray *dst, PerlArray *vals) {
     perl_free(tie_callv(dst->tie->obj, "PUSH", vals->elems, (int)vals->len, 0));
 }
 
-void perl_array_extend(PerlArray *dst, PerlArray *src) {
+static void perl_array_extend__nolock(PerlArray *dst, PerlArray *src) {
     if (__builtin_expect(dst->tie != NULL, 0)) { tie_av_push_list(dst, src); return; }
     for (long long i = 0; i < src->len; i++)
         perl_array_push(dst, src->elems[i]);
+}
+
+/* D297: one operation on a `: shared` container is atomic */
+void perl_array_extend(PerlArray *dst, PerlArray *src) {
+    if (__builtin_expect(dst && dst->mu != NULL, 0)) {
+        pthread_mutex_lock(dst->mu);
+        perl_array_extend__nolock(dst, src);
+        pthread_mutex_unlock(dst->mu);
+        return;
+    }
+    perl_array_extend__nolock(dst, src);
 }
 
 /* Borrow src's element pointers. dst must be released with
@@ -5744,7 +5851,7 @@ PerlValue *perl_array_len_raw(PerlArray *a) {
     return perl_alloc_int(a ? a->len : 0);
 }
 
-void perl_array_unshift_list(PerlArray *a, PerlArray *vals) {
+static void perl_array_unshift_list__nolock(PerlArray *a, PerlArray *vals) {
     if (!a || !vals) return;
     if (__builtin_expect(a->tie != NULL, 0)) {
         perl_free(tie_callv(a->tie->obj, "UNSHIFT", vals->elems, (int)vals->len, 0));
@@ -5752,6 +5859,17 @@ void perl_array_unshift_list(PerlArray *a, PerlArray *vals) {
     }
     for (long long i = vals->len - 1; i >= 0; i--)
         perl_array_unshift(a, vals->elems[i]);
+}
+
+/* D297: one operation on a `: shared` container is atomic */
+void perl_array_unshift_list(PerlArray *a, PerlArray *vals) {
+    if (__builtin_expect(a && a->mu != NULL, 0)) {
+        pthread_mutex_lock(a->mu);
+        perl_array_unshift_list__nolock(a, vals);
+        pthread_mutex_unlock(a->mu);
+        return;
+    }
+    perl_array_unshift_list__nolock(a, vals);
 }
 
 /* ── string builtins ─────────────────────────────────────────────────────── */
@@ -6194,7 +6312,7 @@ void perl_hash_free(PerlHash *h) {
     free(h);
 }
 
-void perl_hash_clear(PerlHash *h) {
+static void perl_hash_clear__nolock(PerlHash *h) {
     if (!h) return;
     if (__builtin_expect(h->tie != NULL, 0)) {
         /* perl clears the hash's own storage too: untie then shows it empty */
@@ -6219,10 +6337,25 @@ void perl_hash_clear(PerlHash *h) {
     h->size = 0;
 }
 
+/* D297: one operation on a `: shared` container is atomic */
+void perl_hash_clear(PerlHash *h) {
+    if (__builtin_expect(h && h->mu != NULL, 0)) {
+        pthread_mutex_lock(h->mu);
+        perl_hash_clear__nolock(h);
+        pthread_mutex_unlock(h->mu);
+        return;
+    }
+    perl_hash_clear__nolock(h);
+}
+
 void perl_hash_make_shared(PerlHash *h) {
     if (!h || h->mu) return;
     h->mu = malloc(sizeof(pthread_mutex_t));
-    pthread_mutex_init(h->mu, NULL);
+    pthread_mutexattr_t at;                  /* recursive: D297 wrappers nest */
+    pthread_mutexattr_init(&at);
+    pthread_mutexattr_settype(&at, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(h->mu, &at);
+    pthread_mutexattr_destroy(&at);
 }
 
 void perl_lock_hash(PerlHash *h) {
@@ -6277,7 +6410,7 @@ static PerlHashEntry *hash_find(PerlHash *h, const char *key) {
     return NULL;
 }
 
-PerlValue *perl_hash_get_sv(PerlHash *h, PerlValue *key) {
+static PerlValue * perl_hash_get_sv__nolock(PerlHash *h, PerlValue *key) {
     char *ks = perl_to_string_dup(key);
     if (__builtin_expect(h->tie != NULL, 0)) {
         PerlValue *r = tie_call_key(h->tie->obj, "FETCH", ks, NULL);
@@ -6290,12 +6423,31 @@ PerlValue *perl_hash_get_sv(PerlHash *h, PerlValue *key) {
     return e ? perl_clone(e->val) : perl_alloc_undef();
 }
 
+/* D297: one operation on a `: shared` container is atomic */
+PerlValue * perl_hash_get_sv(PerlHash *h, PerlValue *key) {
+    if (__builtin_expect(h && h->mu != NULL, 0)) {
+        pthread_mutex_lock(h->mu);
+        PerlValue * r = perl_hash_get_sv__nolock(h, key);
+        pthread_mutex_unlock(h->mu);
+        return r;
+    }
+    return perl_hash_get_sv__nolock(h, key);
+}
+
 /* Borrow-read: returns raw pointer into hash bucket (no clone, no alloc).
  * Valid until the hash is next modified. Never call perl_free on the result. */
 HOTX PerlValue *perl_hash_get_sv_ref(PerlHash *h, PerlValue *key) {
     char *ks = perl_to_string_dup(key);
     if (__builtin_expect(h->tie != NULL, 0)) {
         PerlValue *c = tie_hv_fetch_cell(h, ks);
+        free(ks);
+        return c;
+    }
+    if (__builtin_expect(h->mu != NULL, 0)) {   /* D297 */
+        pthread_mutex_lock(h->mu);
+        PerlHashEntry *e = hash_find(h, ks);
+        PerlValue *c = shared_ring_copy(e ? e->val : NULL);
+        pthread_mutex_unlock(h->mu);
         free(ks);
         return c;
     }
@@ -6306,14 +6458,35 @@ HOTX PerlValue *perl_hash_get_sv_ref(PerlHash *h, PerlValue *key) {
 }
 
 /* Constant-key variants: key is a C string literal — no strdup/free needed. */
+/* D297: a borrowed read of a `: shared` container is a copy taken under
+   its lock, held in a per-thread ring (valid for the next 64 borrows): a
+   concurrent store/delete never frees what the reader is copying. */
+#define SHARED_RING 64
+static __thread PerlValue *s_shared_ring[SHARED_RING];
+static __thread unsigned s_shared_ring_i;
+static PerlValue *shared_ring_copy(const PerlValue *src) {
+    unsigned i = s_shared_ring_i++ % SHARED_RING;
+    if (!s_shared_ring[i]) s_shared_ring[i] = perl_alloc_undef();
+    if (src) perl_assign(s_shared_ring[i], src);
+    else { PerlValue u = { .tag = PERL_UNDEF }; perl_assign(s_shared_ring[i], &u); }
+    return s_shared_ring[i];
+}
+
 HOTX PerlValue *perl_hash_get_str_ref(PerlHash *h, const char *key) {
     if (__builtin_expect(h->tie != NULL, 0)) return tie_hv_fetch_cell(h, key);
+    if (__builtin_expect(h->mu != NULL, 0)) {
+        pthread_mutex_lock(h->mu);
+        PerlHashEntry *e = hash_find(h, key);
+        PerlValue *c = shared_ring_copy(e ? e->val : NULL);
+        pthread_mutex_unlock(h->mu);
+        return c;
+    }
     if (h->lock) hu_check_read(h, key);
     PerlHashEntry *e = hash_find(h, key);
     return e ? e->val : &pv_undef_sentinel_;
 }
 
-void perl_hash_set_sv(PerlHash *h, PerlValue *key, PerlValue *val) {
+static void perl_hash_set_sv__nolock(PerlHash *h, PerlValue *key, PerlValue *val) {
     char *ks = perl_to_string_dup(key);
     if (__builtin_expect(h->tie != NULL, 0)) {
         perl_free(tie_call_key(h->tie->obj, "STORE", ks, val));
@@ -6347,7 +6520,18 @@ void perl_hash_set_sv(PerlHash *h, PerlValue *key, PerlValue *val) {
     }
 }
 
-HOTX void perl_hash_set_str(PerlHash *h, const char *key, PerlValue *val) {
+/* D297: one operation on a `: shared` container is atomic */
+void perl_hash_set_sv(PerlHash *h, PerlValue *key, PerlValue *val) {
+    if (__builtin_expect(h && h->mu != NULL, 0)) {
+        pthread_mutex_lock(h->mu);
+        perl_hash_set_sv__nolock(h, key, val);
+        pthread_mutex_unlock(h->mu);
+        return;
+    }
+    perl_hash_set_sv__nolock(h, key, val);
+}
+
+static void perl_hash_set_str__nolock(PerlHash *h, const char *key, PerlValue *val) {
     if (__builtin_expect(h->tie != NULL, 0)) {
         perl_free(tie_call_key(h->tie->obj, "STORE", key, val));
         return;
@@ -6373,6 +6557,17 @@ HOTX void perl_hash_set_str(PerlHash *h, const char *key, PerlValue *val) {
     if (h == s_sig_hash) perl_sig_install(key, hash_find(h, key)->val);
 }
 
+/* D297: one operation on a `: shared` container is atomic */
+HOTX void perl_hash_set_str(PerlHash *h, const char *key, PerlValue *val) {
+    if (__builtin_expect(h && h->mu != NULL, 0)) {
+        pthread_mutex_lock(h->mu);
+        perl_hash_set_str__nolock(h, key, val);
+        pthread_mutex_unlock(h->mu);
+        return;
+    }
+    perl_hash_set_str__nolock(h, key, val);
+}
+
 static int tie_hv_exists(PerlHash *h, const char *key) {
     PerlValue *r = tie_call_key(h->tie->obj, "EXISTS", key, NULL);
     int t = perl_is_true(r);
@@ -6380,7 +6575,7 @@ static int tie_hv_exists(PerlHash *h, const char *key) {
     return t;
 }
 
-int perl_hash_exists_sv(PerlHash *h, PerlValue *key) {
+static int perl_hash_exists_sv__nolock(PerlHash *h, PerlValue *key) {
     char *ks = perl_to_string_dup(key);
     if (__builtin_expect(h->tie != NULL, 0)) {
         int t = tie_hv_exists(h, ks);
@@ -6392,14 +6587,36 @@ int perl_hash_exists_sv(PerlHash *h, PerlValue *key) {
     return r;
 }
 
-HOTX int perl_hash_exists_str(PerlHash *h, const char *key) {
+/* D297: one operation on a `: shared` container is atomic */
+int perl_hash_exists_sv(PerlHash *h, PerlValue *key) {
+    if (__builtin_expect(h && h->mu != NULL, 0)) {
+        pthread_mutex_lock(h->mu);
+        int r = perl_hash_exists_sv__nolock(h, key);
+        pthread_mutex_unlock(h->mu);
+        return r;
+    }
+    return perl_hash_exists_sv__nolock(h, key);
+}
+
+static int perl_hash_exists_str__nolock(PerlHash *h, const char *key) {
     if (__builtin_expect(h->tie != NULL, 0)) return tie_hv_exists(h, key);
     return hash_find(h, key) != NULL;
 }
 
+/* D297: one operation on a `: shared` container is atomic */
+HOTX int perl_hash_exists_str(PerlHash *h, const char *key) {
+    if (__builtin_expect(h && h->mu != NULL, 0)) {
+        pthread_mutex_lock(h->mu);
+        int r = perl_hash_exists_str__nolock(h, key);
+        pthread_mutex_unlock(h->mu);
+        return r;
+    }
+    return perl_hash_exists_str__nolock(h, key);
+}
+
 /* Return a writable pointer to $h{key}, creating an undef slot if missing.
    Unlike perl_hash_get_str_ref, never returns the read-only sentinel. */
-PerlValue *perl_hash_lvalue_str(PerlHash *h, const char *key) {
+static PerlValue * perl_hash_lvalue_str__nolock(PerlHash *h, const char *key) {
     if (__builtin_expect(h->tie != NULL, 0)) return tie_hv_fetch_cell(h, key);
     PerlHashEntry *e = hash_find(h, key);
     if (h->lock) hu_check_write(h, key, e);
@@ -6412,10 +6629,32 @@ PerlValue *perl_hash_lvalue_str(PerlHash *h, const char *key) {
     return v;
 }
 
-PerlValue *perl_hash_lvalue_sv(PerlHash *h, PerlValue *key) {
+/* D297: one operation on a `: shared` container is atomic */
+PerlValue * perl_hash_lvalue_str(PerlHash *h, const char *key) {
+    if (__builtin_expect(h && h->mu != NULL, 0)) {
+        pthread_mutex_lock(h->mu);
+        PerlValue * r = perl_hash_lvalue_str__nolock(h, key);
+        pthread_mutex_unlock(h->mu);
+        return r;
+    }
+    return perl_hash_lvalue_str__nolock(h, key);
+}
+
+static PerlValue * perl_hash_lvalue_sv__nolock(PerlHash *h, PerlValue *key) {
     char *ks = perl_to_string_dup(key);
     PerlValue *r = perl_hash_lvalue_str(h, ks);
     free(ks); return r;
+}
+
+/* D297: one operation on a `: shared` container is atomic */
+PerlValue * perl_hash_lvalue_sv(PerlHash *h, PerlValue *key) {
+    if (__builtin_expect(h && h->mu != NULL, 0)) {
+        pthread_mutex_lock(h->mu);
+        PerlValue * r = perl_hash_lvalue_sv__nolock(h, key);
+        pthread_mutex_unlock(h->mu);
+        return r;
+    }
+    return perl_hash_lvalue_sv__nolock(h, key);
 }
 
 /* ── autovivification ────────────────────────────────────────────────────── */
@@ -6849,7 +7088,7 @@ PerlValue *perl_deref_array_auto(PerlValue *ref_pv, long long idx) {
 }
 
 /* Lvalue hash-slice assignment: @h{@keys} = @vals  (zip keys→vals) */
-void perl_hash_assign_slice(PerlHash *h, PerlArray *keys, PerlArray *vals) {
+static void perl_hash_assign_slice__nolock(PerlHash *h, PerlArray *keys, PerlArray *vals) {
     long long n = keys->len < vals->len ? keys->len : vals->len;
     /* Check every key first so a restricted-hash death leaves the hash
        unchanged (real Hash::Util: `@h{qw(a c)} = ...` on a lock_keys hash
@@ -6867,8 +7106,19 @@ void perl_hash_assign_slice(PerlHash *h, PerlArray *keys, PerlArray *vals) {
     }
 }
 
+/* D297: one operation on a `: shared` container is atomic */
+void perl_hash_assign_slice(PerlHash *h, PerlArray *keys, PerlArray *vals) {
+    if (__builtin_expect(h && h->mu != NULL, 0)) {
+        pthread_mutex_lock(h->mu);
+        perl_hash_assign_slice__nolock(h, keys, vals);
+        pthread_mutex_unlock(h->mu);
+        return;
+    }
+    perl_hash_assign_slice__nolock(h, keys, vals);
+}
+
 /* Lvalue array-slice assignment: @a[@indices] = @vals  (zip indices→vals) */
-void perl_array_assign_slice(PerlArray *a, PerlArray *indices, PerlArray *vals) {
+static void perl_array_assign_slice__nolock(PerlArray *a, PerlArray *indices, PerlArray *vals) {
     long long n = indices->len < vals->len ? indices->len : vals->len;
     for (long long i = 0; i < n; i++) {
         long long idx = perl_to_int(indices->elems[i]);
@@ -6876,7 +7126,18 @@ void perl_array_assign_slice(PerlArray *a, PerlArray *indices, PerlArray *vals) 
     }
 }
 
-PerlValue *perl_hash_delete_str(PerlHash *h, const char *key) {
+/* D297: one operation on a `: shared` container is atomic */
+void perl_array_assign_slice(PerlArray *a, PerlArray *indices, PerlArray *vals) {
+    if (__builtin_expect(a && a->mu != NULL, 0)) {
+        pthread_mutex_lock(a->mu);
+        perl_array_assign_slice__nolock(a, indices, vals);
+        pthread_mutex_unlock(a->mu);
+        return;
+    }
+    perl_array_assign_slice__nolock(a, indices, vals);
+}
+
+static PerlValue * perl_hash_delete_str__nolock(PerlHash *h, const char *key) {
     if (__builtin_expect(h->tie != NULL, 0)) return tie_call_key(h->tie->obj, "DELETE", key, NULL);
     unsigned int b = hash_str(key);
     PerlHashEntry **pp = &h->buckets[b];
@@ -6894,7 +7155,18 @@ PerlValue *perl_hash_delete_str(PerlHash *h, const char *key) {
     return perl_alloc_undef();
 }
 
-PerlValue *perl_hash_delete_sv(PerlHash *h, PerlValue *key) {
+/* D297: one operation on a `: shared` container is atomic */
+PerlValue * perl_hash_delete_str(PerlHash *h, const char *key) {
+    if (__builtin_expect(h && h->mu != NULL, 0)) {
+        pthread_mutex_lock(h->mu);
+        PerlValue * r = perl_hash_delete_str__nolock(h, key);
+        pthread_mutex_unlock(h->mu);
+        return r;
+    }
+    return perl_hash_delete_str__nolock(h, key);
+}
+
+static PerlValue * perl_hash_delete_sv__nolock(PerlHash *h, PerlValue *key) {
     char *ks = perl_to_string_dup(key);
     if (__builtin_expect(h->tie != NULL, 0)) {
         PerlValue *r = tie_call_key(h->tie->obj, "DELETE", ks, NULL);
@@ -6919,7 +7191,18 @@ PerlValue *perl_hash_delete_sv(PerlHash *h, PerlValue *key) {
     return perl_alloc_undef();
 }
 
-PerlArray *perl_hash_keys(PerlHash *h) {
+/* D297: one operation on a `: shared` container is atomic */
+PerlValue * perl_hash_delete_sv(PerlHash *h, PerlValue *key) {
+    if (__builtin_expect(h && h->mu != NULL, 0)) {
+        pthread_mutex_lock(h->mu);
+        PerlValue * r = perl_hash_delete_sv__nolock(h, key);
+        pthread_mutex_unlock(h->mu);
+        return r;
+    }
+    return perl_hash_delete_sv__nolock(h, key);
+}
+
+static PerlArray * perl_hash_keys__nolock(PerlHash *h) {
     if (__builtin_expect(h->tie != NULL, 0)) return tie_hv_keys(h);
     PerlArray *a = perl_array_new();
     for (int i = 0; i < PERL_HASH_BUCKETS; i++) {
@@ -6932,8 +7215,19 @@ PerlArray *perl_hash_keys(PerlHash *h) {
     return a;
 }
 
+/* D297: one operation on a `: shared` container is atomic */
+PerlArray * perl_hash_keys(PerlHash *h) {
+    if (__builtin_expect(h && h->mu != NULL, 0)) {
+        pthread_mutex_lock(h->mu);
+        PerlArray * r = perl_hash_keys__nolock(h);
+        pthread_mutex_unlock(h->mu);
+        return r;
+    }
+    return perl_hash_keys__nolock(h);
+}
+
 /* Return array of values for a dynamic list of keys (hash slice) */
-PerlArray *perl_hash_slice(PerlHash *h, PerlArray *keys) {
+static PerlArray * perl_hash_slice__nolock(PerlHash *h, PerlArray *keys) {
     PerlArray *result = perl_array_new();
     for (long long i = 0; i < keys->len; i++) {
         PerlValue *val = perl_hash_get_sv(h, keys->elems[i]);
@@ -6947,6 +7241,17 @@ PerlArray *perl_hash_slice(PerlHash *h, PerlArray *keys) {
         }
     }
     return result;
+}
+
+/* D297: one operation on a `: shared` container is atomic */
+PerlArray * perl_hash_slice(PerlHash *h, PerlArray *keys) {
+    if (__builtin_expect(h && h->mu != NULL, 0)) {
+        pthread_mutex_lock(h->mu);
+        PerlArray * r = perl_hash_slice__nolock(h, keys);
+        pthread_mutex_unlock(h->mu);
+        return r;
+    }
+    return perl_hash_slice__nolock(h, keys);
 }
 
 /* D114: array analog of perl_hash_slice — @x[LIST] where LIST is itself
@@ -6969,7 +7274,7 @@ PerlArray *perl_hash_slice_cells(PerlHash *h, PerlArray *keys) {
     return result;
 }
 
-PerlArray *perl_array_slice(PerlArray *a, PerlArray *idxs) {
+static PerlArray * perl_array_slice__nolock(PerlArray *a, PerlArray *idxs) {
     PerlArray *result = perl_array_new();
     for (long long i = 0; i < idxs->len; i++) {
         long long idx = perl_to_int(idxs->elems[i]);
@@ -6978,7 +7283,18 @@ PerlArray *perl_array_slice(PerlArray *a, PerlArray *idxs) {
     return result;
 }
 
-PerlArray *perl_hash_values(PerlHash *h) {
+/* D297: one operation on a `: shared` container is atomic */
+PerlArray * perl_array_slice(PerlArray *a, PerlArray *idxs) {
+    if (__builtin_expect(a && a->mu != NULL, 0)) {
+        pthread_mutex_lock(a->mu);
+        PerlArray * r = perl_array_slice__nolock(a, idxs);
+        pthread_mutex_unlock(a->mu);
+        return r;
+    }
+    return perl_array_slice__nolock(a, idxs);
+}
+
+static PerlArray * perl_hash_values__nolock(PerlHash *h) {
     if (__builtin_expect(h->tie != NULL, 0)) {
         PerlArray *keys = tie_hv_keys(h);
         PerlArray *vals = perl_array_new();
@@ -6998,7 +7314,18 @@ PerlArray *perl_hash_values(PerlHash *h) {
     return a;
 }
 
-PerlValue *perl_hash_size(PerlHash *h) {
+/* D297: one operation on a `: shared` container is atomic */
+PerlArray * perl_hash_values(PerlHash *h) {
+    if (__builtin_expect(h && h->mu != NULL, 0)) {
+        pthread_mutex_lock(h->mu);
+        PerlArray * r = perl_hash_values__nolock(h);
+        pthread_mutex_unlock(h->mu);
+        return r;
+    }
+    return perl_hash_values__nolock(h);
+}
+
+static PerlValue * perl_hash_size__nolock(PerlHash *h) {
     if (h && h->tie) {
         /* scalar(%h): SCALAR, else whether FIRSTKEY finds a key. */
         PerlValue *obj = h->tie->obj;
@@ -7012,6 +7339,17 @@ PerlValue *perl_hash_size(PerlHash *h) {
         return perl_alloc_int(any);
     }
     return perl_alloc_int(h ? h->size : 0);
+}
+
+/* D297: one operation on a `: shared` container is atomic */
+PerlValue * perl_hash_size(PerlHash *h) {
+    if (__builtin_expect(h && h->mu != NULL, 0)) {
+        pthread_mutex_lock(h->mu);
+        PerlValue * r = perl_hash_size__nolock(h);
+        pthread_mutex_unlock(h->mu);
+        return r;
+    }
+    return perl_hash_size__nolock(h);
 }
 
 void perl_hash_from_list(PerlHash *h, PerlArray *list) {
@@ -14266,6 +14604,7 @@ PerlArray *perl_regex_match_all(PerlValue *str, const char *pattern, const char 
 
 PerlArray *perl_splice(PerlArray *arr, PerlValue *off_pv, PerlValue *len_pv, PerlArray *repl) {
     if (!arr) return perl_array_new();
+    if (arr->mu) perl_die_croak("Splice not implemented for shared arrays");
     if (__builtin_expect(arr->tie != NULL, 0)) {
         /* SPLICE(off, len, LIST); perl passes what the caller gave. */
         PerlArray *argv = perl_array_new();

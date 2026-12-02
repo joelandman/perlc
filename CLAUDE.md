@@ -13,7 +13,7 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
 
 ## Open (2026-12-02)
 
-`make test-all` is 879/879 (and `make test-opt2` 879/879), then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 881/881 (and `make test-opt2` 881/881), then `D271_OK`, `D276_OK`, and `D259_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
@@ -38,13 +38,18 @@ redefinition latest-wins, eval-only closure names), and D291 (atomic
 push/pop/shift/unshift/element store on `: shared` arrays), and
 D292-D296 (`@_` aliases its arguments, `return @arr` leak, `foreach` over
 a slice aliases, container pins scoped and `\@` prototypes pass refs,
-`local` restored on last/next, named subs see their block's lexicals).
-Still open:
+`local` restored on last/next, named subs see their block's lexicals),
+and D297 (`: shared` hashes and the remaining shared-array operations are
+atomic). Still open:
 
-- Shared hashes and the rest of shared-array operations (splice, slices,
-  whole-array assignment) are not atomic (MVP blocker #14). An eval-only
-  name in a closure that another closure also captures stays visible.
-  Details in TESTS.md "Open".
+- An eval-only name in a closure that another closure also captures
+  stays visible. An unlocked `$h{k}++` on a shared hash racing a `delete`
+  of the same key is unsafe (with `lock()` it is fine). Details in
+  TESTS.md "Open".
+- Not open, a design note (D297): every operation on a `: shared`
+  array/hash takes its recursive mutex (the wrappers around the
+  `__nolock` bodies), and borrowed reads return a locked copy from a
+  per-thread ring. New runtime array/hash entry points must do the same.
 - Not open, a design note (D292): a call to a sub that writes `$_[N]`
   passes the caller's cells (`perl_array_push_borrow`, the array's
   `borrow` set). Runtime code that removes an element from an array must
@@ -1658,7 +1663,7 @@ plus `__WARN__`/`__DIE__`); `$?`; Math::BigInt; threads + threads::shared.
 | `TESTS.md` | Test policy + open items |
 | `MVP_ROADMAP.md` | 2026-09-10 multi-agent MVP assessment + CPAN-module plan |
 | `THREADS_SHARED_ATOMIC.md` | Shared-scalar atomic memory model (landed) |
-| `SHARED_ARRAY_HASH_ATOMIC_DESIGN.md` | Lock-free shared array/hash ops — design draft, not implemented (MVP blocker #14) |
+| `SHARED_ARRAY_HASH_ATOMIC_DESIGN.md` | Lock-free shared array/hash ops — design draft; correctness landed with mutexes (D297), lock-free is an optimization |
 | `docs/mvp_blockers.md` | **Authoritative MVP blockers list (#1–#10)** — the work to complete before MVP. Re-verified against the live tree. |
 | `docs/optimization_findings_2026-11-04.md` | Perf round 1: methodology, O-matrix, profiles, item 1/3/4 landings |
 | `docs/optimization_findings_2026-11-04_round2.md` | Perf round 2: root causes E1–E6, measured experiments, landing queue |

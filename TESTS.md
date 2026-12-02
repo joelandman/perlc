@@ -255,6 +255,36 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D297 (2026-12-02): `: shared` hashes and the rest of shared arrays are
+atomic.** Four threads storing, reading, deleting and listing keys in one
+`: shared` hash crashed every run (as did slices and whole-array
+assignment on a shared array next to push/shift). Every hash operation
+(store, fetch, exists, delete, keys/values/size, clear, slices, lvalue)
+and the remaining array operations (delete, clear and `@a = ...`, slices,
+lvalue, `$#a`, exists, extend, unshift of a list) take the container's
+mutex, now recursive so they nest inside `lock(%h)`/`lock(@a)`, which
+takes the same mutex. A borrowed read of a shared container
+(`perl_hash_get_*_ref`, `perl_array_get_ref_t`) returns a copy taken
+under the lock, held in a per-thread ring of 64 cells, so a concurrent
+store or delete never frees what a reader is copying. A program that
+declares a shared array/hash reads elements through the runtime (the
+tied-container route: no inline element loads, no worker-thread stages).
+`splice` on a shared array dies "Splice not implemented for shared
+arrays", as perl's threads::shared does. This closes the correctness
+part of MVP blocker #14 with mutexes; the lock-free CAS design in
+`SHARED_ARRAY_HASH_ATOMIC_DESIGN.md` remains a possible optimization.
+Still open: a read-modify-write on an element (`$h{k}++`, `.=`) writes the
+cell in place without the container lock; perl also needs `lock()` for
+that to be atomic, and with `lock()` it is safe, but an unlocked one
+racing a `delete` of the same key can touch a freed cell. Tests:
+`tests/shared_container_ops_{smoke,deep}.pl`. With D297: `make test-all`
+881/881 (+ markers), `make test-opt2` 881/881, `make bench-regress` PASS,
+TSan clean (setarch -R), `tools/asan_sweep.sh` clean. One gate run failed
+`tests/binary_trees.pl` on perl's side: its unlocked `$checks[$depth] +=
+$check` on a shared element lost an update in perl under harness load
+(perl printed 1798/2413 instead of 1984/2032; perlc printed the exact
+totals, as perl does when unloaded). Three harness reruns passed.
+
 **D292-D296 (2026-12-02): the older open items, and what they exposed.**
 - D292, `@_` aliases its arguments. Writing `$_[N]` in a sub changed
   nothing in the caller (not even a plain scalar: `@_` held copies). A
