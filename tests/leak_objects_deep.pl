@@ -59,4 +59,13 @@ leak_check('in_my_array', sub { my @objs = map { ArrObj->new($_) } 1 .. 3; scala
 leak_check('in_my_hash', sub { my %by = (a => Base->new(name => 'a'), b => Base->new(name => 'b')); $by{a}->name });
 leak_check('loop_create', sub { my $n = 0; for my $i (1 .. 3) { my $o = Base->new(name => $i); $n += length $o->name } $n });
 leak_check('ref_and_isa', sub { my $o = Child->new(name => 'z'); (ref($o) eq 'Child' && $o->isa('Base')) ? 1 : 0 });
+package SelfArr;
+sub new { my @self = (1, 2); bless \@self, $_[0] }
+sub DESTROY { $destroyed++ }
+package main;
+sub mkref { my @a = (1 .. 5); return \@a }
+leak_check('returned_ref', sub { my $r = mkref(); scalar @$r });
+leak_check('blessed_self', sub { my $o = SelfArr->new; ref $o });
+leak_check('ref_in_hash', sub { my %reg; { my @l = (1, 2); $reg{l} = \@l; } delete $reg{l}; 1 });
+leak_check('string_eval_ref', sub { my @v = (1); my $r = eval '\@v'; scalar @$r });
 print 'destroy ran: ', ($destroyed > 0 ? 'yes' : 'no'), "\n";

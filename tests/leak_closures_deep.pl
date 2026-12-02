@@ -54,3 +54,5 @@ leak_check('closure_factory_array', sub { my $mk = sub { my @list = @_; return s
 leak_check('nested_capture', sub { my @l = (1, 2); my $o = sub { my $i = sub { scalar @l }; $i->() }; $o->() });
 leak_check('subst_e_capture', sub { my @rep = ('X', 'Y'); my $i = 0; (my $t = 'a1b2') =~ s/\d/$rep[$i++]/ge; length $t });
 leak_check('sort_capture', sub { my %rank = (a => 2, b => 1, c => 3); my @s = sort { $rank{$a} <=> $rank{$b} } keys %rank; scalar @s });
+leak_check('ref_and_capture', sub { my @x = (1, 2); my $r = \@x; my $c = sub { scalar(@$r) + scalar(@x) }; $c->() });
+leak_check('eval_closure', sub { my %h = (a => 1); my $c = sub { eval '1' }; $c->() + keys %h });

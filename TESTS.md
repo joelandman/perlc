@@ -255,6 +255,37 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D288 (2026-12-02): refcounted lexical containers.** Every tracked
+lexical `my @a` / `my %h` now carries a reference count: its scope holds
+one share (`perl_ctr_share_init`), and scope exit (fall-through, jumps,
+die unwinding) releases it (`perl_array_release` / `perl_hash_release`);
+the last release frees it. `\@a`, `\%h` and `\my @a` take a share
+(`perl_ref_array_counted` / `perl_ref_hash_counted`), so a referenced
+lexical is no longer pinned forever: it lives as long as its refs, as in
+perl, and `bless \@self` / `bless \%self` objects now run DESTROY.
+Glob assignment already took a share (`perl_glob_set_array/hash`), so it
+no longer pins either. String evals no longer pin a sub's containers: a
+sub defined by an eval gives each container in the eval pad a permanent
+share (`perl_eval_pad_pin`), and a closure that evals a string captures
+every visible container with counted shares, freed when it dies. A
+closure captures in order of first use in its body and releases
+last-first, so DESTROY order matches perl. Also fixed: a constant string
+eval's result lost its ownership through the setjmp holding slot
+(`eval '\@r'` leaked the ref), and four runtime sites pushed a fresh ref
+with a cloning push. Still pinned: a name `local`ized, used by a named
+sub that does not declare it, or passed to a `\@` prototype. Found, not
+fixed: a named sub defined by a string eval inside a sub does not see
+that sub's lexicals (and a bareword call to it is "Undefined
+subroutine"); an eval string inside a closure sees the closure's
+captured lexicals (perl does not capture names that appear only in an
+eval string); a statement-level anonymous `sub { ... }` as a sub's last
+expression is a parse error (`return sub { ... }` works).
+Tests: `tests/refcount_containers_{smoke,deep}.pl`, new cases in
+`tests/leak_closures_deep.pl` and `tests/leak_objects_deep.pl`.
+With D288: `make test-all` 853/853 (+ D271/D276/D259 OK), `make
+test-opt2` 853/853, `make bench-regress` PASS, TSan clean (setarch -R),
+`tools/asan_sweep.sh` clean.
+
 **D287 (2026-12-02): cleanup on last/next/redo and die; bare blocks;
 closure captures.** The D286 leftovers:
 - `last`/`next`/`redo` (labelled or not) free the lexicals of every scope
@@ -888,11 +919,13 @@ Still open:
 - Scalar `FETCH` / `STORE`: closed by D277 (2026-11-30). Tied arrays
   and hashes: closed by D284 (2026-12-01).
 - Found while landing D284, not fixed:
-  - Lexical containers are freed at scope exit (D286), on last/next/redo
-    and die (D287), and closure-captured ones when the closure dies
-    (D287). Still kept: a container whose name escapes another way
-    (`\@a`, `local`, a named sub, a string eval in the sub), and every
-    container visible to a closure that evals a string.
+  - Lexical containers are refcounted (D288) and freed with their last
+    reference. Still pinned: a name `local`ized, used by a named sub that
+    does not declare it, or passed to a `\@`-prototype argument.
+  - A named sub defined by a string eval inside a sub does not see that
+    sub's lexicals; an eval string inside a closure sees the closure's
+    captured lexicals (perl does not); a statement-level anonymous
+    `sub { ... }` as a sub's last expression is a parse error.
   - Element arguments are not aliased through `@_`: `sub inc { $_[0]++ }
     inc($a[1])` / `inc($h{k})` / `inc($r->[0])` leave the element alone
     (perl increments it). Plain scalars are aliased.

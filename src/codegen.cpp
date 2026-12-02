@@ -356,6 +356,27 @@ static void ctrNamesIn(const Node &n, std::unordered_set<std::string> &out,
     for (auto &a : n.args) if (a) ctrNamesIn(*a, out, stopAtSubs);
 }
 
+/* First-use position of each variable name in a subtree, in source order. */
+static void ctrFirstUse(const Node &n, std::unordered_map<std::string, unsigned> &pos) {
+    if (!n.name.empty() && n.kind != NK::Call && n.kind != NK::MethodCall &&
+        n.kind != NK::SubDef) {
+        std::string nm = ctrBareName(n.name);
+        if (!pos.count(nm)) { unsigned k = (unsigned)pos.size(); pos[nm] = k; }
+    }
+    if (n.left)  ctrFirstUse(*n.left, pos);
+    if (n.right) ctrFirstUse(*n.right, pos);
+    if (n.cond)  ctrFirstUse(*n.cond, pos);
+    if (n.init)  ctrFirstUse(*n.init, pos);
+    for (auto &a : n.args) if (a) ctrFirstUse(*a, pos);
+    for (auto &b : n.branches) {
+        if (b.cond) ctrFirstUse(*b.cond, pos);
+        if (b.body) ctrFirstUse(*b.body, pos);
+    }
+    if (n.body)  ctrFirstUse(*n.body, pos);
+    if (n.step)  ctrFirstUse(*n.step, pos);
+    if (n.contBlock) ctrFirstUse(*n.contBlock, pos);
+}
+
 static void ctrDeclaredIn(const Node &n, std::unordered_set<std::string> &out) {
     if (n.kind == NK::AnonSub || (n.kind == NK::SubDef)) return;
     if (n.kind == NK::My && !n.name.empty() && n.name[0] != '$')
@@ -402,7 +423,9 @@ static void ctrEscapes(const Node &n, CtrEscapeInfo &info,
                        std::vector<const Node *> &fns) {
     bool pushed = false;
     switch (n.kind) {
-    case NK::RefArray: case NK::RefHash: case NK::RefFunc:
+    /* \@a / \%h take a counted share (D288) and do not pin the name; a
+       glob assignment takes its own share in perl_glob_set_array/hash. */
+    case NK::RefFunc:
     case NK::LocalStmt: case NK::LocalArray: case NK::LocalHash: {
         std::unordered_set<std::string> names;
         ctrNamesIn(n, names);
@@ -418,10 +441,8 @@ static void ctrEscapes(const Node &n, CtrEscapeInfo &info,
         break;
     case NK::AnonSub:
     case NK::SubDef:
-        /* a closure whose body evals a string captures every visible
-           array/hash: nothing in the enclosing subs may be freed */
-        if (n.kind == NK::AnonSub && n.body && hasEvalCall(*n.body))
-            for (const Node *f : fns) info.withClosure.insert(f);
+        /* (a closure whose body evals a string captures every visible
+           array/hash; its captures take counted shares, D288) */
         if (n.body) {
             std::unordered_set<std::string> used, decl, freeNames;
             ctrNamesIn(*n.body, used, true);
@@ -1529,6 +1550,8 @@ RT("perl_clear_named_captures", voidTy);
     RT("perl_array_release",      voidTy, av);
     RT("perl_hash_release",       voidTy, av);
     RT("perl_capture_temp",       pv, pv);
+    RT("perl_ref_array_counted",  pv, av);
+    RT("perl_ref_hash_counted",   pv, av);
     RT("perl_untie",              voidTy, pv);
     /* Phase 3: atomic primitives for shared scalars.  perl_atomic_load
        takes a pv and returns the same pointer (the load is the
@@ -1760,6 +1783,7 @@ bool CodeGen::inlinedParamOwnSlot_(const std::string &nm) const {
 
 void CodeGen::declareVar(const std::string &nm, Value *a) {
     scopes_.back()[nm] = a;
+    declSeq_[a] = ++declSeqCounter_;
 }
 
 void CodeGen::emitEvalPadFill() {
@@ -1918,7 +1942,9 @@ void CodeGen::trackLexicalContainer(const std::string &nm, Value *ctr, bool isHa
     if (pvScopes_.empty()) return;
     const Node *body = ctrFnOverride_ ? ctrFnOverride_
                      : currentSubBody_ ? currentSubBody_ : programRoot_;
-    if (!body || hasEvalCall(*body)) return;
+    /* (a string eval in this sub sees the container through the eval pad;
+       a sub it defines pins it with a share, perl_eval_pad_pin, D288) */
+    if (!body) return;
     if (ctrFnWithClosure_.count(body)) return;
     if (!ctrFnBodies_.count(body) && !ctrFnWithClosure_.empty()) return;
     bool shared = false;
@@ -1930,8 +1956,12 @@ void CodeGen::trackLexicalContainer(const std::string &nm, Value *ctr, bool isHa
     } else if (escapedCtrs_.count(nm) || ctrCapturedAny_.count(nm)) {
         return;   /* an unrecognized body (comparator, worker): be conservative */
     }
-    /* captured by a closure: refcounted, the scope holds one share */
-    if (shared) callRT("perl_ctr_share_init", {ctr, ConstantInt::get(Type::getInt32Ty(ctx_), isHash ? 1 : 0)});
+    /* D288: every tracked lexical container is refcounted; the scope holds
+       one share, a \@a ref or a closure capture takes another, and the
+       last release frees it */
+    (void)shared;
+    shared = true;
+    callRT("perl_ctr_share_init", {ctr, ConstantInt::get(Type::getInt32Ty(ctx_), isHash ? 1 : 0)});
     auto *slot = createEntryAlloca(perlPtrTy_, nullptr, nm + ".ctr");
     {
         IRBuilder<> eb(slot->getNextNode());
@@ -2072,6 +2102,7 @@ Value *CodeGen::undeclaredPackageContainer(const std::string &nm, bool isHash) {
 
 void CodeGen::declareArray(const std::string &nm, Value *ptr) {
     arrayScopes_.back()[nm] = ptr;
+    declSeq_[ptr] = ++declSeqCounter_;
 }
 
 Value *CodeGen::lookupHash(const std::string &nm) {
@@ -2109,6 +2140,7 @@ Value *CodeGen::lookupHash(const std::string &nm) {
 
 void CodeGen::declareHash(const std::string &nm, Value *ptr) {
     hashScopes_.back()[nm] = ptr;
+    declSeq_[ptr] = ++declSeqCounter_;
 }
 
 /* ── helpers ─────────────────────────────────────────────────────────────── */
@@ -3919,7 +3951,7 @@ bool CodeGen::isOwnedTemp(llvm::Value *v) {
         "perl_eval_take", "perl_hash_delete_str", "perl_array_delete",
         "perl_join", "perl_reverse_str", "perl_pack", "perl_unpack",
         "perl_wantarray", "perl_isa_check", "perl_su_reftype", "perl_can_check",
-        "perl_dispatch_method_super",
+        "perl_dispatch_method_super", "perl_ref_array_counted", "perl_ref_hash_counted",
         /* single-arg math/string builtins */
         "perl_alloc_flat_array", "perl_alloc_float_pair", "perl_repeat_flat_array", "perl_flat_fill_pair",
         "perl_abs_val", "perl_int_trunc", "perl_sqrt_val",
@@ -18534,10 +18566,10 @@ Value *CodeGen::emitExpr(const Node &n) {
             std::string nm = n.left->name.substr(1);
             if (n.left->name[0] == '%') {
                 if (Value *hv = lookupHash(nm))
-                    return callRT("perl_ref_hash", {hv});
+                    return callRT("perl_ref_hash_counted", {hv});
             } else {
                 if (Value *av = lookupArray(nm))
-                    return callRT("perl_ref_array", {av});
+                    return callRT("perl_ref_array_counted", {av});
             }
         }
         /* \$h{k} / \$a[i] / \$obj->{k} / \$obj->[i] alias the element
@@ -18558,15 +18590,16 @@ Value *CodeGen::emitExpr(const Node &n) {
     }
 
     case NK::RefArray: {
+        /* a counted lexical (D288) gives the ref its own share */
         Value *av = lookupArray(n.name);
         if (!av) av = callRT("perl_array_new", {});
-        return callRT("perl_ref_array", {av});
+        return callRT("perl_ref_array_counted", {av});
     }
 
     case NK::RefHash: {
         Value *hv = lookupHash(n.name);
         if (!hv) hv = callRT("perl_hash_new", {});
-        return callRT("perl_ref_hash", {hv});
+        return callRT("perl_ref_hash_counted", {hv});
     }
 
     case NK::AnonArray: {
@@ -19685,6 +19718,38 @@ Value *CodeGen::emitExpr(const Node &n) {
                 captureVals.push_back(callRT("perl_ref_hash_share", {kv.second}));
                 captureSigils.push_back('%');
             }
+        }
+
+        /* Captures in order of first use in the body (perl's closure pad
+           order; a closure releases them last-first, so DESTROY runs in
+           perl's order). Names the body never mentions (a string-eval
+           closure's capture-all) follow, in declaration order. */
+        {
+            std::unordered_map<std::string, unsigned> firstUse;
+            if (n.body) ctrFirstUse(*n.body, firstUse);
+            std::vector<unsigned long long> seq(captureNames.size(), 0);
+            for (size_t i = 0; i < captureNames.size(); i++) {
+                const std::string &nm = captureNames[i];
+                auto fu = firstUse.find(nm);
+                if (fu != firstUse.end()) { seq[i] = fu->second; continue; }
+                Value *decl = nullptr;
+                if (captureSigils[i] == '@') decl = lookupArray(nm);
+                else if (captureSigils[i] == '%') decl = lookupHash(nm);
+                else decl = lookupVar(nm);
+                auto it = decl ? declSeq_.find(decl) : declSeq_.end();
+                seq[i] = (1ULL << 32) + (it != declSeq_.end() ? it->second : 0);
+            }
+            std::vector<size_t> order(captureNames.size());
+            for (size_t i = 0; i < order.size(); i++) order[i] = i;
+            std::stable_sort(order.begin(), order.end(),
+                             [&](size_t a, size_t b) { return seq[a] < seq[b]; });
+            std::vector<std::string> n2; std::vector<Value *> v2; std::vector<char> s2;
+            for (size_t i : order) {
+                n2.push_back(captureNames[i]);
+                v2.push_back(captureVals[i]);
+                s2.push_back(captureSigils[i]);
+            }
+            captureNames.swap(n2); captureVals.swap(v2); captureSigils.swap(s2);
         }
 
         /* Phase 2: emit the closure as an internal LLVM function */
@@ -21704,11 +21769,16 @@ Value *CodeGen::emitCall(const Node &n) {
                        is a Call used as a comparison operand). */
                     auto *hold = createEntryAlloca(perlPtrTy_, nullptr, "eval.hold");
                     builder_.CreateStore(r, hold);
-                    return builder_.CreateLoad(perlPtrTy_, hold, "eval.val");
+                    /* perl_eval_take passes the (owned) value through, so the
+                       consumer still sees an owned temp it must free */
+                    return callRT("perl_eval_take",
+                                  {builder_.CreateLoad(perlPtrTy_, hold, "eval.val")});
                 }
             } catch (const std::exception &ex) {
                 std::string msg = std::string(ex.what()) + " at (eval 1) line 1.";
-                callRT("perl_assign", {callRT("perl_get_dollar_at", {}), perlStr(msg)});
+                Value *m = perlStr(msg);
+                callRT("perl_assign", {callRT("perl_get_dollar_at", {}), m});
+                callRT("perl_free", {m});
                 return perlUndef();
             }
             /* SubDef in the string: fall through to runtime compile so the

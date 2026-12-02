@@ -3251,6 +3251,18 @@ void perl_eval_pad_pin(void) {
         if (s_epad[i].kind == 0 && s_epad[i].ptr && !s_epad[i].pinned) {
             epad_bump_scalar((PerlValue *)s_epad[i].ptr);
             s_epad[i].pinned = 1;
+        } else if (s_epad[i].ptr && !s_epad[i].pinned) {
+            /* D288: subs defined by the eval keep the outer container in
+               their module's globals: give it a permanent share so the
+               declaring scope's release does not free it */
+            if (s_epad[i].kind == 1) {
+                PerlArray *a = (PerlArray *)s_epad[i].ptr;
+                if (a->refcount > 0) a->refcount++;
+            } else if (s_epad[i].kind == 2) {
+                PerlHash *h = (PerlHash *)s_epad[i].ptr;
+                if (h->refcount > 0) h->refcount++;
+            }
+            s_epad[i].pinned = 1;
         }
     }
 }
@@ -5325,6 +5337,19 @@ PerlHash *perl_deref_hash_tmp(PerlValue *ref) {
    takes a share; the scope's exit and the closure's death each drop one,
    and the last drop frees it. A container with refcount 0 (the ordinary
    scope-managed kind) is wrapped without a share, exactly as before. */
+/* \@a / \%h on a counted container takes a share (an ordinary ref the
+   holder frees); a count-0 container (package global, pinned lexical) is
+   wrapped exactly as before. */
+PerlValue *perl_ref_array_counted(PerlArray *a) {
+    if (a && a->refcount > 0) a->refcount++;
+    return perl_ref_array(a);
+}
+
+PerlValue *perl_ref_hash_counted(PerlHash *h) {
+    if (h && h->refcount > 0) h->refcount++;
+    return perl_ref_hash(h);
+}
+
 /* The ref a capture holds has no other owner: it is born "released", so
    the last perl_release_capture (closure death, end of sort) frees it and
    drops the container share it took. */
@@ -19502,7 +19527,7 @@ PerlValue *perl_csv_function(PerlArray *args) {
                     PerlArray *copy = perl_anon_array_new();
                     PerlArray *src = (PerlArray *)fld->pval;
                     for (long long k = 0; k < src->len; k++) perl_array_push(copy, src->elems[k]);
-                    perl_array_push(rows, perl_ref_array(copy));
+                    perl_array_push_nc(rows, perl_ref_array(copy));
                 } else if (fld && fld->tag == PERL_REF_ARRAY) {
                     perl_array_push(rows, fld);
                 }
@@ -19524,7 +19549,7 @@ PerlValue *perl_csv_function(PerlArray *args) {
                     if (fa) {
                         PerlArray *copy = perl_anon_array_new();
                         for (long long k = 0; k < fa->len; k++) perl_array_push(copy, fa->elems[k]);
-                        perl_array_push(rows, perl_ref_array(copy));
+                        perl_array_push_nc(rows, perl_ref_array(copy));
                     }
                 }
                 start = i + 1;
@@ -19729,7 +19754,7 @@ PerlValue *perl_list_moreutils(const char *name, PerlArray *args) {
         PerlArray *state = perl_anon_array_new();
         perl_array_push_nc(state, perl_alloc_int(0));
         perl_array_push_nc(state, perl_alloc_int(n));
-        perl_array_push(state, perl_ref_array(src));
+        perl_array_push_nc(state, perl_ref_array(src));
         PerlValue *stref = perl_ref_array(state);
         PerlArray *caps = perl_array_new();
         perl_array_push_nc(caps, stref);
@@ -19918,7 +19943,7 @@ PerlValue *perl_list_moreutils(const char *name, PerlArray *args) {
             long long idx = r ? perl_to_int(r) : 0;
             if (r) perl_free(r);
             if (idx < 0) continue;
-            while (buckets->len <= idx) perl_array_push(buckets, perl_ref_array(perl_anon_array_new()));
+            while (buckets->len <= idx) perl_array_push_nc(buckets, perl_ref_array(perl_anon_array_new()));
             PerlArray *bkt = (PerlArray *)buckets->elems[idx]->pval;
             perl_array_push(bkt, args->elems[i]);
         }

@@ -673,6 +673,8 @@ private:
     std::unordered_map<const Node *, std::unordered_set<std::string>> ctrCapturedByFn_;
     std::unordered_set<std::string> ctrCapturedAny_;
     std::unordered_set<llvm::Value *> ctrSlotShared_;   /* refcounted container slots */
+    std::unordered_map<llvm::Value *, unsigned> declSeq_; /* declaration order (captures) */
+    unsigned declSeqCounter_ = 0;
     std::unordered_map<llvm::Value *, bool> ctrSlotIsHash_; /* scope slot -> is hash */
     const Node *programRoot_ = nullptr;
     const Node *ctrFnOverride_ = nullptr; /* anon sub body being emitted */

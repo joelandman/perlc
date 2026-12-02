@@ -336,6 +336,8 @@ void perl_ctr_share_init(void *ctr, int is_hash);
 void perl_array_release(PerlArray *a);
 void perl_hash_release(struct PerlHash *h);
 PerlValue *perl_capture_temp(PerlValue *v);
+PerlValue *perl_ref_array_counted(PerlArray *a);
+PerlValue *perl_ref_hash_counted(struct PerlHash *h);
 /* A shared, immortal undef: a placeholder that is never freed or written. */
 PerlValue *perl_ro_undef(void);
 /* Deref an owned temp ref and release it when the container has another
