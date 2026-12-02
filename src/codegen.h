@@ -683,6 +683,7 @@ private:
     std::unordered_set<std::string> mainKeep_;   /* names a named sub / END uses */
     std::unordered_set<llvm::Value *> evalClearSlots_;  /* D290 eval-only capture cells */
     std::unordered_set<llvm::Value *> captureSlots_;    /* closure capture allocas */
+    std::unordered_set<llvm::Value *> evalDetachSlots_; /* D298 detach lists */
     bool aliasArgs_ = false;                            /* D292: fillCallArgs passes cells */
     std::unordered_set<const Node *> pinnedCtrDecls_;   /* D294: kept alive by a named sub */
     std::unordered_map<llvm::BasicBlock *, llvm::Value *> loopLocalDepth_;   /* D295 */
@@ -712,6 +713,7 @@ private:
     llvm::Value *emitSliceCells(const Node &n);
     llvm::Value *pickByCtx(llvm::Value *isList, llvm::Value *listResult, llvm::Value *scalarResult);
     void noteEvalOnlyCapture(const std::string &nm, llvm::Value *cell);
+    void noteEvalDetach(const std::string &nm, llvm::Value *closure, size_t idx);
     void truncateCleanup(size_t from);
     bool dieCleanup_ = false;                       /* program can catch a die */
     std::unordered_set<llvm::Value *> cleanupMarkers_; /* cleanup-depth slots in pvScopes_ */

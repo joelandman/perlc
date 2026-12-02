@@ -13,7 +13,7 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
 
 ## Open (2026-12-02)
 
-`make test-all` is 881/881 (and `make test-opt2` 881/881), then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 883/883 (and `make test-opt2` 883/883), then `D271_OK`, `D276_OK`, and `D259_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
@@ -40,12 +40,11 @@ D292-D296 (`@_` aliases its arguments, `return @arr` leak, `foreach` over
 a slice aliases, container pins scoped and `\@` prototypes pass refs,
 `local` restored on last/next, named subs see their block's lexicals),
 and D297 (`: shared` hashes and the remaining shared-array operations are
-atomic). Still open:
+atomic), and D298 (eval-only closure names next to a capturing closure;
+`f(eval ...)` result leak). Still open:
 
-- An eval-only name in a closure that another closure also captures
-  stays visible. An unlocked `$h{k}++` on a shared hash racing a `delete`
-  of the same key is unsafe (with `lock()` it is fine). Details in
-  TESTS.md "Open".
+- An unlocked `$h{k}++` on a shared hash racing a `delete` of the same
+  key is unsafe (with `lock()` it is fine). Details in TESTS.md "Open".
 - Not open, a design note (D297): every operation on a `: shared`
   array/hash takes its recursive mutex (the wrappers around the
   `__nolock` bodies), and borrowed reads return a locked copy from a

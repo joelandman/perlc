@@ -1385,6 +1385,8 @@ void CodeGen::declareRuntime() {
     RT("perl_get_input_sep",    pv);
     RT("perl_get_dollar_pipe",  pv);
     RT("perl_eval_capture_clear", voidTy, pv);
+    RT("perl_evaldetach_track",   i8p, i8p, pv, i64);
+    RT("perl_evaldetach_run",     voidTy, i8p);
     RT("perl_array_push_borrow",  voidTy, av, pv);
     RT("perl_arg_alias_aelem",    voidTy, av, av, i64);
     RT("perl_args_alias_array",   voidTy, av, av);
@@ -2044,9 +2046,37 @@ void CodeGen::freeScopeEntries(const std::vector<Value *> &entries) {
         if (evalClearSlots_.count(pv)) {
             Value *cell = builder_.CreateLoad(perlPtrTy_, pv, "evalclr");
             callRT("perl_eval_capture_clear", {cell});
+        } else if (evalDetachSlots_.count(pv)) {
+            Value *lst = builder_.CreateLoad(perlPtrTy_, pv, "evaldet");
+            callRT("perl_evaldetach_run", {lst});
+            builder_.CreateStore(ConstantPointerNull::get(perlPtrTy_), pv);
         }
     for (Value *pv : entries)
-        if (!evalClearSlots_.count(pv)) freeScopeEntry(pv);
+        if (!evalClearSlots_.count(pv) && !evalDetachSlots_.count(pv)) freeScopeEntry(pv);
+}
+
+/* D298: record (closure, capture index) in the declaring scope's detach
+   list; the scope exit gives the closure a fresh undef for that name. */
+void CodeGen::noteEvalDetach(const std::string &nm, Value *closure, size_t idx) {
+    int depth = -1;
+    Value *slot = nullptr;
+    for (int i = (int)scopes_.size() - 1; i >= 0; i--) {
+        auto it = scopes_[i].find(nm);
+        if (it != scopes_[i].end()) { depth = i; slot = it->second; break; }
+    }
+    if (depth < 0 || depth >= (int)pvScopes_.size()) return;
+    if (llvm::isa<GlobalVariable>(slot) || captureSlots_.count(slot)) return;
+    auto *lst = createEntryAlloca(perlPtrTy_, nullptr, nm + ".evaldet");
+    {
+        IRBuilder<> eb(lst->getNextNode());
+        eb.CreateStore(ConstantPointerNull::get(perlPtrTy_), lst);
+    }
+    Value *cur = builder_.CreateLoad(perlPtrTy_, lst);
+    Value *nl = callRT("perl_evaldetach_track",
+                       {cur, closure, ConstantInt::get(Type::getInt64Ty(ctx_), (long long)idx)});
+    builder_.CreateStore(nl, lst);
+    evalDetachSlots_.insert(lst);
+    pvScopes_[depth].push_back(lst);
 }
 
 /* A closure captured `nm` only for an eval string inside it (D290): the
@@ -3964,7 +3994,10 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         callCtx_ = 1;
         Value *pv = emitExpr(n);
         callCtx_ = saved;
-        return callRT("perl_unwrap_list_return", {pv});
+        /* D298: an owned scalar result moves into the list (it leaked:
+           `f(eval '$obj')` kept the object alive) */
+        return callRT(isOwnedTemp(pv) ? "perl_unwrap_list_return_own"
+                                      : "perl_unwrap_list_return", {pv});
     }
     /* user-defined sub call in list context: call with ctx=1, unwrap result */
     if (n.kind == NK::Call) {
@@ -20196,6 +20229,7 @@ Value *CodeGen::emitExpr(const Node &n) {
         std::set<std::string> usedNames;
         collectAllScalarNames(*n.body, usedNames);
         const std::set<std::string> namedInBody = usedNames;
+        std::set<std::string> evalOnlyShared;
         /* eval EXPR inside the closure can name outer lexicals that don't
            appear as ScalarVar nodes in this AST (they're inside the string).
            Capture every visible scalar so the eval pad can find them. */
@@ -20220,6 +20254,8 @@ Value *CodeGen::emitExpr(const Node &n) {
                    the declaring scope clears on exit. */
                 if (!namedInBody.count(nm) && !capturedNamesInCurrentFn_.count(nm))
                     noteEvalOnlyCapture(nm, captureVals.back());
+                else if (!namedInBody.count(nm))
+                    evalOnlyShared.insert(nm);   /* D298: another closure captures it */
             } else {
                 /* Check int/float unboxed scopes — unboxed vars are stored
                    in intScopes_/floatScopes_, not in scopes_.  We need to
@@ -20497,7 +20533,16 @@ Value *CodeGen::emitExpr(const Node &n) {
         Value *capsAv = callRT("perl_array_new", {});
         for (auto *pv : captureVals)
             callRT("perl_array_push_capture", {capsAv, pv});
-        return callRT("perl_make_closure", {fnPtr, capsAv});
+        Value *clo = callRT("perl_make_closure", {fnPtr, capsAv});
+        /* D298: a name this closure sees only through an eval string, which
+           another closure captures: perl's eval sees the outer slot, which
+           the scope exit replaces with a fresh undef (the capturing closure
+           keeps the value). The declaring scope detaches this closure's
+           view at exit. */
+        for (size_t i = 0; i < captureNames.size(); i++)
+            if (captureSigils[i] == '$' && evalOnlyShared.count(captureNames[i]))
+                noteEvalDetach(captureNames[i], clo, i);
+        return clo;
     }
 
     case NK::RefSub: {

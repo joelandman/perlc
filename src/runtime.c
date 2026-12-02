@@ -8449,6 +8449,52 @@ void perl_global_destruct(void) {
    lexicals in reverse declaration order before global destruction. The
    cell or container stays valid (emptied), since a DESTROY that runs later
    may still name it. */
+/* D298: closures that see a name only through an eval string while another
+   closure captures it. The declaring scope keeps a list (holding a share
+   of each closure); at exit each closure still referenced elsewhere gets a
+   fresh undef in that capture slot (perl's outer slot is replaced, the
+   capturing closure keeps the old value). Dead closures are pruned. */
+typedef struct { PerlClosure *cl; long idx; } EvalDetachEnt;
+typedef struct { EvalDetachEnt *e; int n, cap; } EvalDetachList;
+void *perl_evaldetach_track(void *list, PerlValue *closure, long long idx) {
+    if (!closure || closure->tag != PERL_CODE_REF || !closure->pval) return list;
+    EvalDetachList *l = list;
+    if (!l) l = calloc(1, sizeof *l);
+    int w = 0;                                /* prune closures only we hold */
+    for (int i = 0; i < l->n; i++) {
+        if (l->e[i].cl->refcount <= 1) perl_closure_release(l->e[i].cl);
+        else l->e[w++] = l->e[i];
+    }
+    l->n = w;
+    if (l->n == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 4;
+        l->e = realloc(l->e, (size_t)l->cap * sizeof *l->e);
+    }
+    PerlClosure *cl = closure->pval;
+    if (idx < 0 || idx >= cl->ncaptures) return l;
+    cl->refcount++;
+    l->e[l->n++] = (EvalDetachEnt){ cl, (long)idx };
+    return l;
+}
+void perl_evaldetach_run(void *list) {
+    EvalDetachList *l = list;
+    if (!l) return;
+    for (int i = 0; i < l->n; i++) {
+        PerlClosure *cl = l->e[i].cl;
+        if (cl->refcount > 1) {
+            PerlValue *old = cl->captures[l->e[i].idx];
+            PerlValue *fresh = perl_alloc_undef();
+            pv_capture_count_set(fresh, 1);
+            fresh->flags |= PV_FLAG_CAPTURE_RELEASED;   /* the closure owns it */
+            cl->captures[l->e[i].idx] = fresh;
+            perl_release_capture(old);
+        }
+        perl_closure_release(cl);
+    }
+    free(l->e);
+    free(l);
+}
+
 /* Scope exit for a lexical a closure captured only for an eval string
    (D290): perl never captured it, so the slot is cleared in place. */
 void perl_eval_capture_clear(PerlValue *v) {

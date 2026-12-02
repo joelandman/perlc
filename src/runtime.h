@@ -345,6 +345,8 @@ void perl_main_lexical_drop(void *p, int kind);
 void perl_global_destruct(void);
 PerlValue *perl_get_dollar_pipe(void);   /* $| cell */
 void perl_eval_capture_clear(PerlValue *v);
+void *perl_evaldetach_track(void *list, PerlValue *closure, long long idx);
+void perl_evaldetach_run(void *list);
 /* @_ aliasing (D292): an argument array holding the caller's own cells */
 void perl_array_push_borrow(PerlArray *args, PerlValue *cell);
 void perl_arg_alias_aelem(PerlArray *args, PerlArray *av, long long idx);

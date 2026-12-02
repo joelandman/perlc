@@ -255,6 +255,24 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D298 (2026-12-02): an eval-only name next to a capturing closure.** A
+closure that names a lexical only inside an eval string kept seeing the
+value after the lexical's scope exited whenever another closure captured
+the same lexical by name (D290 only cleared names no closure captured,
+since clearing the shared cell would wipe the capturing closure's value).
+Perl gives the eval closure the outer slot, which the scope exit replaces
+with a fresh undef. Now the declaring scope keeps a list of such closures
+(holding a share of each, pruning dead ones as it records), and at exit
+gives each one still alive a fresh undef in that capture slot; the
+capturing closure keeps the value. Found while testing: a list-context
+`eval` used as a call argument (`f(eval '$o')`, `f(eval { $o })`) leaked
+its scalar result, keeping an object alive to program exit; the owned
+result now moves into the argument list. Not covered: a `die` past the
+scope skips the detach (the eval closure still sees the value). Tests:
+`tests/eval_closure_shared_{smoke,deep}.pl`. With D298: `make test-all`
+883/883 (+ markers), `make test-opt2` 883/883, `make bench-regress` PASS,
+TSan clean (setarch -R), `tools/asan_sweep.sh` clean.
+
 **D297 (2026-12-02): `: shared` hashes and the rest of shared arrays are
 atomic.** Four threads storing, reading, deleting and listing keys in one
 `: shared` hash crashed every run (as did slices and whole-array
@@ -1085,8 +1103,7 @@ Still open:
     as in perl (D294). Still open: a named sub inside a sub body does not
     see that body's lexicals (perl: "will not stay shared", D296 covers
     main-program blocks only).
-  - An eval-only name in a closure that another closure also captures
-    by name stays visible after its scope exits (perl: undef). (Global
+  - (An eval-only name next to a capturing closure: closed by D298.) (Global
     destruction, `exit` unwinding, `$|`, eval redefinition and eval-only
     closure names: closed by D290; eval-defined subs over lexicals,
     anonymous sub statements and forward declarations: D289.)
