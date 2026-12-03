@@ -255,6 +255,81 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D299 (2026-12-03): the remaining open items, and what they exposed.**
+- A `die` that unwinds the scope of an eval-only closure name now runs
+  the D298 detach / D290 clear too (cleanup kinds 5/6, pushed right after
+  the lexical's own cleanup entry, so they run before its free).
+- An unlocked `$h{k}++` / `.=` / `||=` on a `: shared` element racing a
+  `delete` touched a freed cell. Element read-modify-write now goes
+  through `perl_hash_rmw_*` / `perl_array_rmw`: for a shared container the
+  element is a copy taken under the lock in a per-thread proxy cell (the
+  tie element proxy, reused for the same element) whose store writes back
+  under the lock. Like perl, an unlocked update can be lost; it can no
+  longer crash. Other containers get the element cell as before.
+- `@_` aliasing through forwarding: a sub that passes `@_` (or a slice of
+  it) to a sub, method or code ref that writes its arguments, or does
+  `&name;` / `goto &name`, aliases too (a fixpoint over the call graph).
+  `&name;` without parens passes the current `@_` (it passed nothing).
+  `f(%h)` passes the hash's value cells (keys are copies), `f(@a[1,2])`
+  the slice's cells; a slice argument creates its elements as in perl,
+  even for a sub that does not write `@_`. `map`/`grep` over a slice
+  alias `$_` to the elements.
+- A named sub nested in another sub's body sees that body's lexicals,
+  bound to their FIRST instance as in perl ("will not stay shared"): the
+  first execution of the `my` takes a pre-made cell (capture share) or
+  container (an extra refcount share for the nested sub); later
+  executions are fresh and freed. Nested two levels deep, the inner sub
+  sees every enclosing body. Such names are never unboxed.
+- `do { ...; return X }` returns from the enclosing sub or `eval` (it
+  yielded X as the block's value). A `return` inside `do` blocks now drops
+  their wantarray frames first: the value is computed in the sub's own
+  context (it used the `do` block's), and the caller's `wantarray` no
+  longer reads a stale frame afterwards. `next`/`last` out of a `do` block
+  drop its frame too, and code after them (`do { next; 1 }`) no longer
+  fails LLVM verification. The file-scope `unless (my $y)` leak is gone.
+- Found and fixed along the way (all pre-existing):
+  - `print "$x\n"`, `say`, `printf` (array, format, result), `split`,
+    `substr`, `index`/`rindex`, `tr`, list-context matches, `select`,
+    and scalar-context `map`/`grep` leaked a temporary on every execution
+    (`print "$x\n"` in a loop grew 240 MB per 3M iterations). Statement
+    temporaries in a 60-shape sweep are now flat (`tests/leak_temps_*`).
+  - `say` after `select($fh)` wrote its newline to STDOUT.
+  - `open(my $fh, ...)` at file scope was not the lexical a named sub
+    reads (`sub h { $fh }` saw undef), and `print <$fh>` printed one line.
+  - `**=` yielded undef; `%` / `%=` right after a subscript (`$h{a} % 3`)
+    lexed as a hash sigil; `$x++` on undef yielded undef (perl: 0); op=
+    through a reference to a named array (`$r->[0] *= 3`) read an int
+    element's bits as a double; `$a[-9]++` before the array's start did
+    not die.
+  - `%h = (%h, k => v)` cleared `%h` before reading it (and spread `@a`
+    / calls in the list in scalar context); `return scalar(keys %h)` in
+    list context returned the keys; a slice in scalar context returned an
+    ARRAY ref (perl: its last element); `@{[ ... ]}[i]` and `shift @{[...]}`
+    freed the temporary array before using it.
+  - `share` / `shared_clone` / `is_shared` were missing (threads::shared).
+  - `Encode::find_mime_encoding` returned an object for any name; it now
+    accepts MIME charset names of the supported encodings only (undef for
+    `utf8`, `latin1`, unknown names), and `->mime_name` works.
+  - `Encode::encode` / `encode_utf8` dropped Latin-1 characters of a
+    string without the UTF-8 flag (`encode_utf8("caf\x{e9}")` was 3
+    bytes); they are upgraded first. `eq`/`ne`/`lt`/`gt`/`le`/`ge`/`cmp`
+    between a UTF-8-flagged string and a flagless one compare by
+    character (`decode_utf8($b) eq "caf\x{e9}"` was false).
+  - A scope released its lexicals in declaration order; perl unwinds in
+    reverse. A closure declared after the containers it captures now
+    drops them first, so DESTROY runs in perl's order (the D287 leftover).
+- Still open: a hash key with the UTF-8 flag and the same key without it
+  (`$h{decode_utf8("caf\xc3\xa9")}` vs `$h{"caf\x{e9}"}`) are different
+  keys (perl downgrades the first); every key path would have to agree.
+Tests: `tests/eval_closure_die_{smoke,deep}.pl`,
+`tests/shared_elem_rmw_{smoke,deep}.pl`, `tests/rmw_ops_{smoke,deep}.pl`,
+`tests/arg_forward_{smoke,deep}.pl`, `tests/nested_named_sub_{smoke,deep}.pl`,
+`tests/scalar_paren_{smoke,deep}.pl`, `tests/leak_temps_{smoke,deep}.pl`,
+`tests/print_temps_{smoke,deep}.pl`, `tests/encode_mime_{smoke,deep}.pl`.
+With D299: `make test-all` 901/901 (+ markers), `make test-opt2` 901/901,
+`make bench-regress` PASS, TSan clean (setarch -R), `tools/asan_sweep.sh`
+clean.
+
 **D298 (2026-12-02): an eval-only name next to a capturing closure.** A
 closure that names a lexical only inside an eval string kept seeing the
 value after the lexical's scope exited whenever another closure captured
@@ -267,8 +342,8 @@ gives each one still alive a fresh undef in that capture slot; the
 capturing closure keeps the value. Found while testing: a list-context
 `eval` used as a call argument (`f(eval '$o')`, `f(eval { $o })`) leaked
 its scalar result, keeping an object alive to program exit; the owned
-result now moves into the argument list. Not covered: a `die` past the
-scope skips the detach (the eval closure still sees the value). Tests:
+result now moves into the argument list. (A `die` past the scope skipping
+the detach: closed by D299.) Tests:
 `tests/eval_closure_shared_{smoke,deep}.pl`. With D298: `make test-all`
 883/883 (+ markers), `make test-opt2` 883/883, `make bench-regress` PASS,
 TSan clean (setarch -R), `tools/asan_sweep.sh` clean.
@@ -291,10 +366,8 @@ tied-container route: no inline element loads, no worker-thread stages).
 arrays", as perl's threads::shared does. This closes the correctness
 part of MVP blocker #14 with mutexes; the lock-free CAS design in
 `SHARED_ARRAY_HASH_ATOMIC_DESIGN.md` remains a possible optimization.
-Still open: a read-modify-write on an element (`$h{k}++`, `.=`) writes the
-cell in place without the container lock; perl also needs `lock()` for
-that to be atomic, and with `lock()` it is safe, but an unlocked one
-racing a `delete` of the same key can touch a freed cell. Tests:
+(An unlocked read-modify-write racing a `delete` of the same key touched
+a freed cell: closed by D299.) Tests:
 `tests/shared_container_ops_{smoke,deep}.pl`. With D297: `make test-all`
 881/881 (+ markers), `make test-opt2` 881/881, `make bench-regress` PASS,
 TSan clean (setarch -R), `tools/asan_sweep.sh` clean. One gate run failed
@@ -505,11 +578,10 @@ deep}.pl`, and new cases in `tests/leak_closures_deep.pl` /
 With D287: `make test-all` 851/851 (+ D271/D276/D259 OK), `make
 test-opt2` 851/851, `make bench-regress` PASS, TSan clean (setarch -R),
 `tools/asan_sweep.sh` clean.
-Still open: a closure whose body has a string `eval` captures every
-visible container, which then stay allocated; a container both captured
-and referenced (`\@a`) is never freed; DESTROY order among several
-containers captured by one closure follows capture order, not
-declaration order.
+A closure whose body has a string `eval` captures every visible
+container, as perl's does. (A container both captured and referenced is
+freed since D288; DESTROY order among captured containers follows perl
+since D299.)
 
 **D286 (2026-12-01): memory leaks; lexical containers freed at scope
 exit.** A probe of 19 common shapes (100000 calls each) showed perl flat
@@ -1100,17 +1172,13 @@ Still open:
 - Found while landing D284, not fixed:
   - Lexical containers are refcounted (D288) and freed with their last
     reference. A named sub defined in a container's block keeps it alive,
-    as in perl (D294). Still open: a named sub inside a sub body does not
-    see that body's lexicals (perl: "will not stay shared", D296 covers
-    main-program blocks only).
+    as in perl (D294). (A named sub inside a sub body: closed by D299.)
   - (An eval-only name next to a capturing closure: closed by D298.) (Global
     destruction, `exit` unwinding, `$|`, eval redefinition and eval-only
     closure names: closed by D290; eval-defined subs over lexicals,
     anonymous sub statements and forward declarations: D289.)
-  - `@_` aliasing (D292) covers subs that write `$_[N]` directly; a sub
-    that hands `@_` to another sub which writes it (`&inner;`,
-    `inner(@_)`) is not detected, and a hash passed as `%h` passes copies
-    of its values. `map`/`grep` over a slice do not alias `$_`.
+  - (`@_` forwarding, `%h` arguments, `map`/`grep` over a slice: closed
+    by D299.)
   - perlc emits no perl warnings (`untie attempted while N inner
     references still exist`, `Use of uninitialized value`).
 - Method-call argument leak: closed by D279 (2026-11-30).
@@ -1119,12 +1187,12 @@ Still open:
 - `-O2` eval/longjmp loss of unboxed locals: closed by D282 (2026-12-01).
 - `sub m { }` and the other quote-operator names: closed by D283
   (2026-12-01).
-- Small runtime leaks: `perl_reverse_array` clones each element twice,
-  `perl_range` never frees the value it pushes.
+- (Small runtime leaks in `perl_reverse_array` / `perl_range`: already
+  gone; re-verified flat with D299.)
 - `Encode` stays on the pragma skip list in both `src/main.cpp` sets.
   Do not execute `Encode.pm`. `Encode::encode` and `Encode->getEncoding`
-  are native (D260). Loading Encode's own subs, and a MIME-correct
-  `find_mime_encoding`, are still open. `parent` stays on that skip
+  are native (D260). `find_mime_encoding` is MIME-correct for the
+  native encodings (D299). Loading Encode's own subs is still open. `parent` stays on that skip
   list too.
 - Deliberately left from D215. Do not regress D215's block-value
   ownership or the flat-kernel statement path. A file-scope
@@ -1132,12 +1200,10 @@ Still open:
   real sub-return and dies ("Can't return outside a subroutine") at top
   level — see the 1a/1c write-ups below. `do { print }` now yields its
   return value `1`. When the `do { return }` is instead the RHS of an
-  assignment nested in a sub or in `eval { }` (a value position), perlc
-  keeps the block-value *capture* behaviour rather than exiting that
-  sub/eval — it compiles (a real `ret`/`br` there would land
-  mid-expression), but the return does not exit the sub/eval, so this
-  diverges from perl (out of scope). An `unless (my $y)` can still
-  leak at file scope. (The non-last `return` inside a `sort`
+  assignment nested in a sub or in `eval { }` (a value position), the
+  return now exits that sub/eval (D299; the rest of the expression is
+  emitted into an unreachable block), and the file-scope `unless (my $y)`
+  leak is gone. (The non-last `return` inside a `sort`
   comparator's `if` was fixed in `e34e139`.)
 - Logged, and left until a survey script prints them: hash-slice
   `delete @options{...}`; `Getopt::Long` bundling (Configure state is

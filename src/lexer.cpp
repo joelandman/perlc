@@ -533,6 +533,32 @@ Token Lexer::readSubst() {
     return {TK::SUBST, pattern + "\x01" + repl + "\x01" + flags, line_};
 }
 
+/* D299: does the `}` at toks[rb] close a subscript (`$h{a}`, `->{a}`,
+   `$h{a}{b}`) or a sigil deref block (`${$r}`, `@{...}`) — a value — rather
+   than a code block or an anonymous hash? */
+static bool rbraceEndsValue(const std::vector<Token> &toks, size_t rb) {
+    for (int guard = 0; guard < 64; guard++) {
+        long depth = 0;
+        long m = (long)rb;
+        for (; m >= 0; m--) {
+            if (toks[m].kind == TK::RBRACE) depth++;
+            else if (toks[m].kind == TK::LBRACE && --depth == 0) break;
+        }
+        if (m <= 0) return false;
+        TK b = toks[m - 1].kind;
+        if (b == TK::SCALAR || b == TK::ARRAY || b == TK::HASH ||
+            b == TK::ARROW || b == TK::RBRACKET)
+            return true;
+        if (b == TK::IDENT && m >= 2) {
+            TK s2 = toks[m - 2].kind;
+            return s2 == TK::SCALAR || s2 == TK::ARRAY || s2 == TK::HASH;
+        }
+        if (b != TK::RBRACE) return false;
+        rb = (size_t)(m - 1);      /* `}{`: a subscript iff the group before is a value */
+    }
+    return false;
+}
+
 std::vector<Token> Lexer::tokenize() {
     std::vector<Token> toks;
 
@@ -1193,6 +1219,7 @@ std::vector<Token> Lexer::tokenize() {
                     case TK::RPAREN: case TK::RBRACKET:
                     case TK::PLUS_PLUS: case TK::MINUS_MINUS:
                         return true;
+                    case TK::RBRACE: return rbraceEndsValue(toks, toks.size() - 1);   /* D299: $h{a} % 3 */
                     /* `tied %h` takes a hash; any other bareword is a value */
                     case TK::IDENT: return toks.back().text != "tied";
                     default: return false;

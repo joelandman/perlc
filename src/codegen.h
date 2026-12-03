@@ -50,6 +50,7 @@ public:
                  bool asDoLib = false, bool asEvalPad = false);
     void setDataSection(std::string s) { dataSection_ = std::move(s); hasDataSection_ = true; }
     void setEnglishEnabled(bool v) { englishEnabled_ = v; }
+    void setThreadsShared(bool v) { threadsShared_ = v; }
     void setAutodieEnabled(bool v) { autodieEnabled_ = v; }
     void setOpenStdUtf8(bool v) { openStdUtf8_ = v; }
     void setIncDirs(std::vector<std::string> dirs) { incDirs_ = std::move(dirs); }
@@ -413,6 +414,7 @@ private:
     bool inMainBody_ = false;   /* true only while emitting the top-level program body */
     bool asDoLib_ = false;      /* D24/D58: compiling in --do-lib mode (see compile()) */
     bool englishEnabled_ = false;
+    bool threadsShared_ = false;   /* D299 */
     bool autodieEnabled_ = false;
     bool openStdUtf8_ = false;
     std::vector<std::string> incDirs_;
@@ -624,6 +626,7 @@ private:
        defers its argument array (perl_mortal_defer_args) and bumps
        mortalDefers_; emitStmt then frees back to its start mark. */
     int    mortalDefers_ = 0;
+    void   freeDerefSource(llvm::Value *ref);   /* D299 */
     bool   callArgsHaveTemps(const Node &call) const;
     /* Release a call's argument array: defer it to statement end when an
        argument is a call result, else free it now. freeExcept selects
@@ -666,6 +669,14 @@ private:
        while emitting a tie/untie/tied operand (those need the raw cell). */
     bool hasScalarTie_ = false;
     bool hasContainerTie_ = false; /* program ties an array or hash */
+    bool rmwTarget_ = false;       /* D299: emitLValue for ++/--/||= (perl_*_rmw) */
+    /* D299: wantarray frames pushed by `do { }` blocks in the current sub or
+       eval body; a `return` inside them pops these first so it reads (and
+       leaves) the sub's own context. fnNeedsWantarray_: the sub's flag. */
+    int  doFrameDepth_ = 0;
+    bool fnNeedsWantarray_ = false;
+    bool doBlockValue_ = false;     /* the next emitBlockLast is a do-block */
+    std::vector<std::unique_ptr<Node>> synthNodes_;   /* D299: nodes codegen builds (kept alive) */
     bool noTieSync_ = false;       /* emitArrayPtr: skip the tied-array sync */
     std::unordered_set<std::string> escapedCtrs_; /* lexical containers never freed */
     std::unordered_map<const Node *, std::unordered_set<std::string>> escapedCtrsByFn_;
@@ -684,6 +695,11 @@ private:
     std::unordered_set<llvm::Value *> evalClearSlots_;  /* D290 eval-only capture cells */
     std::unordered_set<llvm::Value *> captureSlots_;    /* closure capture allocas */
     std::unordered_set<llvm::Value *> evalDetachSlots_; /* D298 detach lists */
+    /* D299: the perl_cleanup_push of a scalar lexical, by its slot; an
+       eval-only detach/clear inserts its own die-unwind entry after it */
+    std::unordered_map<llvm::Value *, llvm::Instruction *> cleanupPushOfSlot_;
+    std::pair<llvm::Value *, llvm::Instruction *> lastTrackPush_{nullptr, nullptr};
+    void pushEvalUnwindEntry(llvm::Value *varSlot, llvm::Value *entrySlot, int kind);
     bool aliasArgs_ = false;                            /* D292: fillCallArgs passes cells */
     std::unordered_set<const Node *> pinnedCtrDecls_;   /* D294: kept alive by a named sub */
     std::unordered_map<llvm::BasicBlock *, llvm::Value *> loopLocalDepth_;   /* D295 */
@@ -693,6 +709,10 @@ private:
     std::unordered_map<const Node *, std::vector<const Node *>> blockStaticBySub_;
     std::unordered_set<std::string> blockStaticScalarNames_;
     std::unordered_map<const Node *, char> blockStaticSigil_;
+    /* D299: a block lexical inside a named sub's body: the nested named sub
+       sees its FIRST instance (perl's "will not stay shared"); the flag
+       records that the first execution took the pre-made cell/container */
+    std::unordered_map<const Node *, llvm::GlobalVariable *> blockStaticTaken_;
     std::vector<std::unique_ptr<Node>> pendingEvalNodes_;  /* keep desugared eval nodes alive */
     std::unordered_map<llvm::Value *, bool> ctrSlotIsHash_; /* scope slot -> is hash */
     const Node *programRoot_ = nullptr;
@@ -703,7 +723,7 @@ private:
     void pushListOrScalar(llvm::Value *arr, llvm::Value *v);
     llvm::Value *derefTemp(llvm::Value *ref, bool isHash);
     void freeScopeEntry(llvm::Value *v);
-    void registerCleanup(llvm::Value *p, int kind);
+    llvm::Instruction *registerCleanup(llvm::Value *p, int kind);
     void noteMainLexical(llvm::Value *slot, int kind, const std::string &nm, bool lexical);
     void freeScopeEntries(const std::vector<llvm::Value *> &entries);
     bool pushAliasArg(llvm::Value *argsArr, const Node &arg);
@@ -720,6 +740,7 @@ private:
     void emitLoopJump(const Node &n, bool isLast);
     void emitLoopScopeCleanup(llvm::BasicBlock *loopExit);
     std::unordered_map<llvm::BasicBlock *, size_t> loopExitDepth_; /* pvScopes_ depth at loop entry */
+    std::unordered_map<llvm::BasicBlock *, int> loopDoFrames_;     /* D299: doFrameDepth_ at loop entry */
     std::string pendingBareLabel_; /* label of the bare block about to be emitted */
     void trackLexicalContainer(const std::string &nm, llvm::Value *ctr, bool isHash,
                                const Node *decl = nullptr);

@@ -1238,7 +1238,7 @@ PerlArray *perl_caller(int level) {
    every normal exit. A die that longjmps to an eval skips those exits, so
    perl_die frees whatever is above the eval's entry depth. Only programs
    that can catch a die (contain an eval) register anything. */
-typedef struct { void *p; int kind; } CleanupEnt;   /* 0 scalar, 1/2 free array/hash, 3/4 release array/hash */
+typedef struct { void *p; int kind; } CleanupEnt;   /* 0 scalar, 1/2 free array/hash, 3/4 release array/hash, 5/6 eval-only detach/clear slot (D299) */
 static __thread CleanupEnt *s_cleanup;
 static __thread long s_cleanup_n, s_cleanup_cap;
 
@@ -1266,6 +1266,14 @@ static void cleanup_unwind_to(long depth) {
         else if (e.kind == 2) perl_hash_free((PerlHash *)e.p);
         else if (e.kind == 3) perl_array_release((PerlArray *)e.p);
         else if (e.kind == 4) perl_hash_release((PerlHash *)e.p);
+        else if (e.kind == 5 || e.kind == 6) {   /* D299: eval-only detach / clear */
+            void **slot = e.p;
+            if (*slot) {
+                if (e.kind == 5) perl_evaldetach_run(*slot);
+                else perl_eval_capture_clear((PerlValue *)*slot);
+                *slot = NULL;
+            }
+        }
         else perl_free((PerlValue *)e.p);
     }
 }
@@ -2253,6 +2261,15 @@ static PerlValue *tie_proxy_call(PerlValue *obj, const char *meth, PerlValue *ar
     TieElemProxy *px = (TieElemProxy *)obj;
     PerlValue *cobj = px->av ? tie_av_obj(px->av) : tie_hv_obj(px->hv);
     int fetch = strcmp(meth, "FETCH") == 0;
+    if (!cobj && !fetch && arg && strcmp(meth, "STORE") == 0 &&
+        (px->av ? px->av->mu != NULL : px->hv && px->hv->mu != NULL)) {
+        /* D299: a shared element's rmw proxy stores under the lock */
+        PerlValue *val = perl_clone(arg);
+        if (px->av) perl_array_set(px->av, px->idx, val);
+        else perl_hash_set_str(px->hv, px->key, val);
+        perl_free(val);
+        return perl_alloc_undef();
+    }
     if (!cobj || (!fetch && strcmp(meth, "STORE") != 0))
         return (fetch || !arg) ? perl_alloc_undef() : perl_clone(arg);
     /* STORE gets a plain copy of the cell, not the tied cell itself. */
@@ -4806,41 +4823,55 @@ static int perl_strcmp_len(const char *a, long long la, const char *b, long long
     return 0;
 }
 
-PerlValue *perl_str_eq(const PerlValue *a, const PerlValue *b) {
+/* D299: a string with the UTF-8 flag compared with one without: the
+   flagless one's bytes are Latin-1 characters, upgraded to UTF-8 so the
+   comparison is by character, as perl's (`decode_utf8($b) eq "caf\x{e9}"`).
+   UTF-8 byte order is code-point order. */
+static char *str_cmp_upgrade(char *s, long long *len) {
+    long long hi = 0;
+    for (long long i = 0; i < *len; i++) if ((unsigned char)s[i] >= 0x80) hi++;
+    if (!hi) return s;
+    char *u = malloc((size_t)(*len + hi) + 1);
+    long long j = 0;
+    for (long long i = 0; i < *len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) u[j++] = (char)c;
+        else { u[j++] = (char)(0xC0 | (c >> 6)); u[j++] = (char)(0x80 | (c & 0x3F)); }
+    }
+    u[j] = 0;
+    free(s);
+    *len = j;
+    return u;
+}
+static int perl_str_cmp_pv(const PerlValue *a, const PerlValue *b) {
     long long la, lb;
     char *sa = perl_to_string_dup_len(a, &la), *sb = perl_to_string_dup_len(b, &lb);
-    PerlValue *r = perl_alloc_bool(perl_strcmp_len(sa, la, sb, lb) == 0);
-    free(sa); free(sb); return r;
+    int ua = a && a->tag == PERL_STRING && (a->flags & PV_FLAG_UTF8);
+    int ub = b && b->tag == PERL_STRING && (b->flags & PV_FLAG_UTF8);
+    if (ua && !ub) sb = str_cmp_upgrade(sb, &lb);
+    else if (ub && !ua) sa = str_cmp_upgrade(sa, &la);
+    int c = perl_strcmp_len(sa, la, sb, lb);
+    free(sa); free(sb);
+    return c;
+}
+
+PerlValue *perl_str_eq(const PerlValue *a, const PerlValue *b) {
+    return perl_alloc_bool(perl_str_cmp_pv(a, b) == 0);
 }
 PerlValue *perl_str_ne(const PerlValue *a, const PerlValue *b) {
-    long long la, lb;
-    char *sa = perl_to_string_dup_len(a, &la), *sb = perl_to_string_dup_len(b, &lb);
-    PerlValue *r = perl_alloc_bool(perl_strcmp_len(sa, la, sb, lb) != 0);
-    free(sa); free(sb); return r;
+    return perl_alloc_bool(perl_str_cmp_pv(a, b) != 0);
 }
 PerlValue *perl_str_lt(const PerlValue *a, const PerlValue *b) {
-    long long la, lb;
-    char *sa = perl_to_string_dup_len(a, &la), *sb = perl_to_string_dup_len(b, &lb);
-    PerlValue *r = perl_alloc_bool(perl_strcmp_len(sa, la, sb, lb) < 0);
-    free(sa); free(sb); return r;
+    return perl_alloc_bool(perl_str_cmp_pv(a, b) < 0);
 }
 PerlValue *perl_str_gt(const PerlValue *a, const PerlValue *b) {
-    long long la, lb;
-    char *sa = perl_to_string_dup_len(a, &la), *sb = perl_to_string_dup_len(b, &lb);
-    PerlValue *r = perl_alloc_bool(perl_strcmp_len(sa, la, sb, lb) > 0);
-    free(sa); free(sb); return r;
+    return perl_alloc_bool(perl_str_cmp_pv(a, b) > 0);
 }
 PerlValue *perl_str_le(const PerlValue *a, const PerlValue *b) {
-    long long la, lb;
-    char *sa = perl_to_string_dup_len(a, &la), *sb = perl_to_string_dup_len(b, &lb);
-    PerlValue *r = perl_alloc_bool(perl_strcmp_len(sa, la, sb, lb) <= 0);
-    free(sa); free(sb); return r;
+    return perl_alloc_bool(perl_str_cmp_pv(a, b) <= 0);
 }
 PerlValue *perl_str_ge(const PerlValue *a, const PerlValue *b) {
-    long long la, lb;
-    char *sa = perl_to_string_dup_len(a, &la), *sb = perl_to_string_dup_len(b, &lb);
-    PerlValue *r = perl_alloc_bool(perl_strcmp_len(sa, la, sb, lb) >= 0);
-    free(sa); free(sb); return r;
+    return perl_alloc_bool(perl_str_cmp_pv(a, b) >= 0);
 }
 
 /* ── logical ─────────────────────────────────────────────────────────────── */
@@ -4946,7 +4977,7 @@ void perl_say(const PerlValue *v) {
     /* D257: say on a tied handle is one PRINT of the arguments. The
        newline is not a second write. */
     if (!fh_tie_object(selected_handle_pv()))
-        fputc('\n', stdout);
+        fputc('\n', perl_selected_fp());   /* D299: not stdout after select */
 }
 
 void perl_print_string(const char *s) {
@@ -5037,6 +5068,12 @@ static PerlValue *perl_dec_impl(PerlValue *v) {
 
 /* A tied cell (scalar tie or a tied container's element) STOREs after an
    in-place ++/--, unless a scalar-tie RMW bracket owns the STORE. */
+/* The value of $x++ (D299): a copy, but 0 for undef, as perl. */
+PerlValue *perl_postinc_old(const PerlValue *v) {
+    if (!v || v->tag == PERL_UNDEF) return perl_alloc_int(0);
+    return perl_clone(v);
+}
+
 PerlValue *perl_inc(PerlValue *v) {
     PerlValue *r = perl_inc_impl(v);
     if (__builtin_expect(v && (v->flags & PV_FLAG_TIED), 0) && v != s_tie_rmw_cell)
@@ -5271,6 +5308,17 @@ void perl_array_push_borrow(PerlArray *args, PerlValue *cell) {
 }
 
 /* f(@arr) to an aliasing sub: each element is passed as itself */
+/* D299: f(%h) when f writes @_: keys are copies, values the hash's cells */
+void perl_args_alias_hash(PerlArray *args, PerlHash *h) {
+    if (!h) return;
+    if (h->tie || h->mu) { perl_array_extend_hash(args, h); return; }
+    for (int b = 0; b < PERL_HASH_BUCKETS; b++)
+        for (PerlHashEntry *e = h->buckets[b]; e; e = e->next) {
+            perl_array_push_nc(args, perl_alloc_string(e->key));
+            perl_array_push_borrow(args, e->val);
+        }
+}
+
 void perl_args_alias_array(PerlArray *args, PerlArray *av) {
     if (!av) return;
     if (av->tie || av->mu) { perl_array_extend(args, av); return; }
@@ -5547,11 +5595,17 @@ PerlValue * perl_array_delete(PerlArray *a, long long idx) {
 
 /* D41: return a writable PV* for $a[idx], creating/extending slots as undef
    when out of range — same autoviv rules as assignment to $a[idx]. */
+static void die_noncreatable_array(long long idx, const char *file, int line);
+static __thread const char *s_lv_file;   /* D299: the _loc callers' location */
+static __thread int s_lv_line;
 static PerlValue * perl_array_lvalue__nolock(PerlArray *a, long long idx) {
     if (!a) return perl_alloc_undef();
     if (__builtin_expect(a->tie != NULL, 0)) return tie_av_fetch_cell(a, idx);
     if (idx < 0) idx += a->len;
-    if (idx < 0) return perl_alloc_undef();
+    if (idx < 0) {                  /* D299: perl dies, as for a store */
+        if (a->mu) pthread_mutex_unlock(a->mu);
+        die_noncreatable_array(idx - a->len, s_lv_file, s_lv_line);
+    }
     while (idx >= a->cap) {
         a->cap *= 2;
         a->elems = realloc(a->elems, a->cap * sizeof(PerlValue *));
@@ -5569,6 +5623,89 @@ PerlValue * perl_array_lvalue(PerlArray *a, long long idx) {
         return r;
     }
     return perl_array_lvalue__nolock(a, idx);
+}
+
+/* D299: read-modify-write (++/--, op=, ||=) on an element of a `: shared`
+   container. The element is handed out as a copy taken under the lock, in
+   a per-thread proxy cell (the tie element proxy) whose store writes back
+   under the lock: an unlocked `$h{k}++` racing a `delete $h{k}` can lose
+   the update, as in perl, but never touches a freed cell. Other
+   containers get the element cell itself (perl_*_lvalue). */
+#define SHARED_RMW_RING 64
+static __thread PerlValue *s_rmw_ring[SHARED_RMW_RING];
+static __thread unsigned s_rmw_ring_i;
+static void tie_scalar_release(PerlValue *cell);
+static PerlHashEntry *hash_find(PerlHash *h, const char *key);
+static PerlValue *shared_rmw_proxy(PerlArray *av, PerlHash *hv, long long idx,
+                                   const char *key, const PerlValue *cur) {
+    PerlValue u = { .tag = PERL_UNDEF };
+    /* the same element reuses its proxy: `++$h{k}` in a list stays an alias
+       of the element, so later updates show in it, as in perl */
+    for (int k = 0; k < SHARED_RMW_RING; k++) {
+        PerlValue *c = s_rmw_ring[k];
+        if (!c || !(c->flags & PV_FLAG_TIED)) continue;
+        TieElemProxy *px = (TieElemProxy *)(uintptr_t)c->_pad_reserved;
+        if (px->av != av || px->hv != hv) continue;
+        if (av ? px->idx != idx : strcmp(px->key, key) != 0) continue;
+        tie_scalar_raw_assign(c, cur ? cur : &u);
+        return c;
+    }
+    unsigned i = s_rmw_ring_i++ % SHARED_RMW_RING;
+    PerlValue *c = s_rmw_ring[i];
+    if (!c) c = s_rmw_ring[i] = perl_alloc_undef();
+    else tie_scalar_release(c);
+    perl_assign(c, cur ? cur : &u);
+    c->_pad_reserved = (long long)(uintptr_t)tie_new_proxy(av, hv, idx, key);
+    c->flags |= PV_FLAG_TIED;
+    return c;
+}
+
+PerlValue *perl_hash_rmw_str(PerlHash *h, const char *key) {
+    if (__builtin_expect(!h || !h->mu || h->tie, 1)) return perl_hash_lvalue_str(h, key);
+    pthread_mutex_lock(h->mu);
+    PerlHashEntry *e = hash_find(h, key);
+    PerlValue *c = shared_rmw_proxy(NULL, h, 0, key, e ? e->val : NULL);
+    pthread_mutex_unlock(h->mu);
+    return c;
+}
+
+PerlValue *perl_hash_rmw_sv(PerlHash *h, PerlValue *key) {
+    if (__builtin_expect(!h || !h->mu || h->tie, 1)) return perl_hash_lvalue_sv(h, key);
+    char *ks = perl_to_string_dup(key);
+    PerlValue *c = perl_hash_rmw_str(h, ks);
+    free(ks);
+    return c;
+}
+
+PerlValue *perl_array_rmw(PerlArray *a, long long idx) {
+    if (__builtin_expect(!a || !a->mu || a->tie, 1)) return perl_array_lvalue(a, idx);
+    pthread_mutex_lock(a->mu);
+    long long i = idx < 0 ? idx + a->len : idx;
+    if (i < 0) {                     /* lvalue path dies: non-creatable */
+        pthread_mutex_unlock(a->mu);
+        return perl_array_lvalue(a, idx);
+    }
+    PerlValue *c = shared_rmw_proxy(a, NULL, i, NULL, i < a->len ? a->elems[i] : NULL);
+    pthread_mutex_unlock(a->mu);
+    return c;
+}
+
+/* An element lvalue with the source location for perl's "Modification of
+   non-creatable array value attempted" (a negative index before the start). */
+PerlValue *perl_array_lvalue_loc(PerlArray *a, long long idx, const char *file, int line) {
+    if (idx >= 0 || !a) return perl_array_lvalue(a, idx);
+    s_lv_file = file; s_lv_line = line;
+    PerlValue *r = perl_array_lvalue(a, idx);
+    s_lv_file = NULL; s_lv_line = 0;
+    return r;
+}
+
+PerlValue *perl_array_rmw_loc(PerlArray *a, long long idx, const char *file, int line) {
+    if (idx >= 0 || !a) return perl_array_rmw(a, idx);
+    s_lv_file = file; s_lv_line = line;
+    PerlValue *r = perl_array_rmw(a, idx);
+    s_lv_file = NULL; s_lv_line = 0;
+    return r;
 }
 
 /* Mutate an existing array element's float value in-place without allocation.
@@ -5823,6 +5960,53 @@ PerlValue *perl_capture_temp(PerlValue *v) {
     if (v && !(v->flags & (PV_FLAG_SHARED | PV_FLAG_IMMORTAL)))
         v->flags |= PV_FLAG_CAPTURE_RELEASED;
     return v;
+}
+
+/* D299: a lexical of a named sub's body that a nested named sub uses.
+   The nested sub sees the FIRST instance (perl's "will not stay shared"):
+   a pre-made cell/container the first execution of the `my` takes; later
+   executions get fresh ones. The pre-made cell holds a capture share and
+   the container an extra refcount share, so the scope exit never frees
+   what the nested sub keeps. */
+PerlValue *perl_blockstatic_new_sv(void) {
+    PerlValue *v = perl_alloc_undef();
+    pv_capture_count_set(v, 1);
+    return v;
+}
+
+PerlValue *perl_blockstatic_take_sv(PerlValue **gv, int *taken, PerlValue *fresh) {
+    if (*taken || !*gv) return fresh;
+    *taken = 1;
+    perl_free(fresh);
+    return *gv;
+}
+
+void *perl_blockstatic_take_ctr(void **gv, int *taken, void *fresh, int is_hash) {
+    if (*taken || !*gv || !fresh) return fresh;
+    *taken = 1;
+    /* the declaration may already have filled `fresh` (`my @a = LIST`):
+       move its contents into the nested sub's container */
+    if (is_hash) {
+        PerlHash *d = *gv, *f = fresh;
+        for (int b = 0; b < PERL_HASH_BUCKETS; b++) {
+            PerlHashEntry *t = d->buckets[b]; d->buckets[b] = f->buckets[b]; f->buckets[b] = t;
+        }
+        long long n = d->size; d->size = f->size; f->size = n;
+        perl_hash_free(f);
+    } else {
+        PerlArray *d = *gv, *f = fresh;
+        PerlValue **e = d->elems; d->elems = f->elems; f->elems = e;
+        long long n = d->len; d->len = f->len; f->len = n;
+        n = d->cap; d->cap = f->cap; f->cap = n;
+        perl_array_free(f);
+    }
+    return *gv;
+}
+
+void perl_blockstatic_pin(void *ctr, void *gvval, int is_hash) {
+    if (!ctr || ctr != gvval) return;
+    if (is_hash) ((PerlHash *)ctr)->refcount++;
+    else ((PerlArray *)ctr)->refcount++;
 }
 
 void perl_ctr_share_init(void *ctr, int is_hash) {
@@ -7267,6 +7451,13 @@ PerlArray *perl_array_slice_cells(PerlArray *a, PerlArray *idxs) {
         perl_array_push_nc(result, perl_array_lvalue(a, perl_to_int(idxs->elems[i])));
     return result;
 }
+PerlArray *perl_array_slice_cells_loc(PerlArray *a, PerlArray *idxs,
+                                      const char *file, int line) {
+    s_lv_file = file; s_lv_line = line;
+    PerlArray *r = perl_array_slice_cells(a, idxs);
+    s_lv_file = NULL; s_lv_line = 0;
+    return r;
+}
 PerlArray *perl_hash_slice_cells(PerlHash *h, PerlArray *keys) {
     PerlArray *result = perl_array_new();
     for (long long i = 0; i < keys->len; i++)
@@ -7698,6 +7889,97 @@ PerlValue *perl_make_shared_scalar(void) {
     pv->tag   = PERL_UNDEF;
     pv->flags = PV_FLAG_SHARED;
     return pv;
+}
+
+/* threads::shared's shared_clone / share / is_shared (D299). */
+typedef struct { const void *src; PerlValue *dst; } SharedCloneSeen;
+typedef struct { SharedCloneSeen *e; int n, cap; } SharedCloneMap;
+
+static PerlValue *shared_clone_rec(const PerlValue *v, SharedCloneMap *m) {
+    if (!v) return perl_alloc_undef();
+    if (v->tag == PERL_FLAT_ARRAY || v->tag == PERL_FLOAT_PAIR) {
+        PerlValue *c = perl_clone(v);     /* a packed row: box it first */
+        perl_promote_ref_array(c);
+        PerlValue *r = c->tag == PERL_REF_ARRAY ? shared_clone_rec(c, m) : perl_clone(c);
+        perl_free(c);
+        return r;
+    }
+    if (v->tag != PERL_REF_ARRAY && v->tag != PERL_REF_HASH && v->tag != PERL_REF_SCALAR)
+        return perl_clone(v);
+    for (int i = 0; i < m->n; i++)          /* a cycle or a shared substructure */
+        if (m->e[i].src == v->pval) return perl_clone(m->e[i].dst);
+    PerlValue *r;
+    if (v->tag == PERL_REF_ARRAY) {
+        PerlArray *src = v->pval, *dst = perl_anon_array_new();
+        perl_array_make_shared(dst);
+        r = perl_ref_array(dst);
+        if (m->n == m->cap) { m->cap = m->cap ? m->cap * 2 : 16; m->e = realloc(m->e, (size_t)m->cap * sizeof *m->e); }
+        m->e[m->n++] = (SharedCloneSeen){ src, r };
+        for (long long i = 0; src && i < src->len; i++)
+            perl_array_push_nc(dst, shared_clone_rec(src->elems[i], m));
+    } else if (v->tag == PERL_REF_HASH) {
+        PerlHash *src = v->pval, *dst = perl_anon_hash_new();
+        perl_hash_make_shared(dst);
+        r = perl_ref_hash(dst);
+        if (m->n == m->cap) { m->cap = m->cap ? m->cap * 2 : 16; m->e = realloc(m->e, (size_t)m->cap * sizeof *m->e); }
+        m->e[m->n++] = (SharedCloneSeen){ src, r };
+        for (int b = 0; src && b < PERL_HASH_BUCKETS; b++)
+            for (PerlHashEntry *e = src->buckets[b]; e; e = e->next) {
+                PerlValue *c = shared_clone_rec(e->val, m);
+                perl_hash_set_str(dst, e->key, c);
+                perl_free(c);
+            }
+    } else {
+        PerlValue *cell = perl_make_shared_scalar();
+        r = perl_ref_scalar(cell);
+        if (m->n == m->cap) { m->cap = m->cap ? m->cap * 2 : 16; m->e = realloc(m->e, (size_t)m->cap * sizeof *m->e); }
+        m->e[m->n++] = (SharedCloneSeen){ v->pval, r };
+        PerlValue *c = shared_clone_rec((PerlValue *)v->pval, m);
+        perl_assign(cell, c);
+        perl_free(c);
+    }
+    if (v->blessed_class) r->blessed_class = strdup(v->blessed_class);
+    return r;
+}
+
+PerlValue *perl_shared_clone(PerlValue *v) {
+    SharedCloneMap m = { 0 };
+    PerlValue *r = shared_clone_rec(v, &m);
+    free(m.e);
+    return r;
+}
+
+/* share(VAR) / is_shared(VAR): kind 0 a scalar cell, 1 an array, 2 a hash,
+   3 a reference value (its referent). */
+static int shared_target(void *p, int kind, PerlArray **av, PerlHash **hv, PerlValue **sv) {
+    *av = NULL; *hv = NULL; *sv = NULL;
+    if (!p) return 0;
+    if (kind == 1) { *av = p; return 1; }
+    if (kind == 2) { *hv = p; return 1; }
+    PerlValue *v = p;
+    if (kind == 0) { *sv = v; return 1; }
+    if (v->tag == PERL_FLAT_ARRAY || v->tag == PERL_FLOAT_PAIR) perl_promote_ref_array(v);
+    if (v->tag == PERL_REF_ARRAY) { *av = v->pval; return 1; }
+    if (v->tag == PERL_REF_HASH) { *hv = v->pval; return 1; }
+    if (v->tag == PERL_REF_SCALAR) { *sv = v->pval; return 1; }
+    return 0;
+}
+
+PerlValue *perl_share(void *p, int kind) {
+    PerlArray *av; PerlHash *hv; PerlValue *sv;
+    if (!shared_target(p, kind, &av, &hv, &sv)) return perl_alloc_undef();
+    if (av) perl_array_make_shared(av);
+    else if (hv) perl_hash_make_shared(hv);
+    else if (sv) sv->flags |= PV_FLAG_SHARED;
+    return kind == 3 ? perl_clone((PerlValue *)p) : perl_alloc_int(1);
+}
+
+PerlValue *perl_is_shared(void *p, int kind) {
+    PerlArray *av; PerlHash *hv; PerlValue *sv;
+    if (!shared_target(p, kind, &av, &hv, &sv)) return perl_alloc_undef();
+    int sh = av ? av->mu != NULL : hv ? hv->mu != NULL : sv && (sv->flags & PV_FLAG_SHARED);
+    if (!sh) return perl_alloc_undef();
+    return perl_alloc_int((long long)(uintptr_t)(av ? (void *)av : hv ? (void *)hv : (void *)sv));
 }
 
 void perl_lock_shared(PerlValue *pv) {
@@ -13715,11 +13997,8 @@ PerlValue *perl_spaceship(PerlValue *a, PerlValue *b) {
 }
 
 PerlValue *perl_str_spaceship(PerlValue *a, PerlValue *b) {
-    /* D85: NUL-safe. */
-    long long la, lb;
-    char *sa = perl_to_string_dup_len(a, &la), *sb = perl_to_string_dup_len(b, &lb);
-    int r = perl_strcmp_len(sa, la, sb, lb);
-    free(sa); free(sb);
+    /* D85: NUL-safe; D299: by character across UTF-8 flags. */
+    int r = perl_str_cmp_pv(a, b);
     return perl_alloc_int(r < 0 ? -1 : r > 0 ? 1 : 0);
 }
 
@@ -21372,13 +21651,38 @@ static PerlValue *enc_get_encoding(PerlValue *namev) {
     if (!a) return perl_alloc_undef();
     return enc_make(a);
 }
+/* D299: a string without the UTF-8 flag holds one character per byte
+   (Latin-1, as perl): its bytes >= 0x80 are upgraded to UTF-8 before an
+   encode, which reads the internal form as UTF-8. NULL when no upgrade is
+   needed. */
+static PerlValue *enc_upgrade_latin1(PerlValue *s) {
+    if (!s || s->tag != PERL_STRING || (s->flags & PV_FLAG_UTF8) || !s->sval) return NULL;
+    long long n = s->slen;
+    const unsigned char *p = (const unsigned char *)s->sval;
+    long long hi = 0;
+    for (long long i = 0; i < n; i++) if (p[i] >= 0x80) hi++;
+    if (!hi) return NULL;
+    char *buf = malloc((size_t)(n + hi) + 1);
+    long long j = 0;
+    for (long long i = 0; i < n; i++) {
+        if (p[i] < 0x80) buf[j++] = (char)p[i];
+        else { buf[j++] = (char)(0xC0 | (p[i] >> 6)); buf[j++] = (char)(0x80 | (p[i] & 0x3F)); }
+    }
+    buf[j] = 0;
+    PerlValue *r = perl_alloc_string_len(buf, j);
+    free(buf);
+    r->flags |= PV_FLAG_UTF8;
+    return r;
+}
+
 PerlValue *perl_encode_call(const char *name, PerlArray *args) {
     const char *bare = name;
     const char *sc = strrchr(name, ':');
     if (sc && sc > name && *(sc - 1) == ':') bare = sc + 1;
     if (!strcmp(bare, "encode_utf8")) {
         PerlValue *s = (args && args->len > 0) ? args->elems[0] : perl_alloc_undef();
-        PerlValue *r = perl_clone(s);
+        PerlValue *up = enc_upgrade_latin1(s);   /* D299: Latin-1 chars */
+        PerlValue *r = up ? up : perl_clone(s);
         if (r->tag == PERL_STRING) r->flags &= ~(unsigned)PV_FLAG_UTF8;
         return r;
     }
@@ -21392,7 +21696,9 @@ PerlValue *perl_encode_call(const char *name, PerlArray *args) {
         const char *enc = (args && args->len > 0) ? perl_to_string(args->elems[0]) : "UTF-8";
         PerlValue *s = (args && args->len > 1) ? args->elems[1] : perl_alloc_undef();
         int check = (args && args->len > 2) ? (int)perl_to_int(args->elems[2]) : 0;
-        PerlValue *r = enc_iconv(enc_canon(enc), "UTF-8", s, check);
+        PerlValue *up = enc_upgrade_latin1(s);   /* D299 */
+        PerlValue *r = enc_iconv(enc_canon(enc), "UTF-8", up ? up : s, check);
+        if (up) perl_free(up);
         if (r->tag == PERL_STRING) r->flags &= ~(unsigned)PV_FLAG_UTF8;
         return r;
     }
@@ -21446,12 +21752,20 @@ PerlValue *perl_encode_call(const char *name, PerlArray *args) {
         return enc_get_encoding(args && args->len > 0 ? args->elems[0] : NULL);
     }
     if (!strcmp(bare, "find_mime_encoding")) {
-        const char *enc = (args && args->len > 0) ? perl_to_string(args->elems[0]) : "";
-        PerlHash *h = perl_anon_hash_new();
-        perl_hash_set_str(h, "Name", perl_alloc_string(enc && enc[0] ? enc : "utf8"));
-        PerlValue *r = perl_ref_hash(h);
-        r->blessed_class = strdup("Encode::Encoding");
-        return r;
+        /* D299: a MIME charset name (IANA, case-insensitive, exact: no
+           aliases such as utf8/latin1) of a supported encoding, else undef */
+        static const char *const mime[] = {
+            "utf-8", "iso-8859-1", "us-ascii", "utf-16", "utf-16le", "utf-16be",
+            "utf-32", "utf-32le", "utf-32be", NULL
+        };
+        if (!args || args->len < 1 || args->elems[0]->tag == PERL_UNDEF) return perl_alloc_undef();
+        char *dup = perl_to_string_dup(args->elems[0]);
+        for (char *p = dup; *p; p++) *p = (char)tolower((unsigned char)*p);
+        const struct EncAlias *hit = NULL;
+        for (int i = 0; mime[i]; i++)
+            if (!strcmp(dup, mime[i])) { hit = enc_find(dup); break; }
+        free(dup);
+        return hit ? enc_make(hit) : perl_alloc_undef();
     }
     if (!strcmp(bare, "FB_CROAK")) return perl_alloc_int(1);
     if (!strcmp(bare, "FB_WARN") || !strcmp(bare, "WARN_ON_ERR")) return perl_alloc_int(2);
@@ -21470,6 +21784,17 @@ PerlValue *perl_encode_method(PerlValue *obj, const char *m, PerlArray *args) {
     if (!obj || obj->tag != PERL_REF_HASH) return perl_alloc_undef();
     PerlValue *namev = perl_hash_get_str_ref((PerlHash *)obj->pval, "Name");
     const char *enc = namev ? perl_to_string(namev) : "UTF-8";
+    if (!strcmp(m, "mime_name")) {          /* D299 */
+        static const char *const map[][2] = {
+            {"ascii", "US-ASCII"}, {"utf8", "UTF-8"}, {"utf-8-strict", "UTF-8"},
+            {"iso-8859-1", "ISO-8859-1"}, {"UTF-16", "UTF-16"}, {"UTF-16LE", "UTF-16LE"},
+            {"UTF-16BE", "UTF-16BE"}, {"UTF-32", "UTF-32"}, {"UTF-32LE", "UTF-32LE"},
+            {"UTF-32BE", "UTF-32BE"}, {NULL, NULL}
+        };
+        for (int i = 0; map[i][0]; i++)
+            if (!strcmp(enc, map[i][0])) return perl_alloc_string(map[i][1]);
+        return perl_alloc_undef();
+    }
     if (!strcmp(m, "name") || !strcmp(m, "Name"))
         return perl_alloc_string(enc);
     if (!strcmp(m, "encode")) {

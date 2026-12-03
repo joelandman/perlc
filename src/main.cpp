@@ -2335,6 +2335,7 @@ int main(int argc, char **argv) {
         CodeGen cg(debugSymbols, optLevel);
         if (lexer.hasDataSection()) cg.setDataSection(lexer.dataSection());
         cg.setEnglishEnabled(parser.getEnglishEnabled());
+        cg.setThreadsShared(parser.getThreadsShared());
         cg.setAutodieEnabled(parser.getAutodieEnabled());
         cg.setOpenStdUtf8(parser.getOpenStdUtf8());
         cg.setIncDirs(g_extraLibDirs);

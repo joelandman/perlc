@@ -485,6 +485,21 @@ PerlValue *perl_hash_get_str_ref(PerlHash *h, const char *key); /* borrow: no cl
 PerlValue *perl_hash_lvalue_str(PerlHash *h, const char *key);  /* writable: creates slot if missing */
 PerlValue *perl_hash_lvalue_sv(PerlHash *h, PerlValue *key);
 void       perl_hash_set_str(PerlHash *h, const char *key, PerlValue *val);
+PerlValue *perl_hash_rmw_str(PerlHash *h, const char *key);
+PerlValue *perl_postinc_old(const PerlValue *v);
+PerlArray *perl_array_slice_cells_loc(PerlArray *a, PerlArray *idxs, const char *file, int line);
+void perl_args_alias_hash(PerlArray *args, PerlHash *h);
+PerlValue *perl_blockstatic_new_sv(void);
+PerlValue *perl_blockstatic_take_sv(PerlValue **gv, int *taken, PerlValue *fresh);
+void *perl_blockstatic_take_ctr(void **gv, int *taken, void *fresh, int is_hash);
+void perl_blockstatic_pin(void *ctr, void *gvval, int is_hash);
+PerlValue *perl_shared_clone(PerlValue *v);
+PerlValue *perl_share(void *p, int kind);
+PerlValue *perl_is_shared(void *p, int kind);
+PerlValue *perl_array_lvalue_loc(PerlArray *a, long long idx, const char *file, int line);
+PerlValue *perl_array_rmw_loc(PerlArray *a, long long idx, const char *file, int line);
+PerlValue *perl_hash_rmw_sv(PerlHash *h, PerlValue *key);
+PerlValue *perl_array_rmw(PerlArray *a, long long idx);
 int        perl_hash_exists_str(PerlHash *h, const char *key);
 PerlValue *perl_hash_delete_str(PerlHash *h, const char *key);
 

@@ -84,6 +84,7 @@ public:
     bool getWarningsEnabled() const      { return warningsEnabled_; }
     bool getWarningsUninitialized() const { return warningsUninitialized_; }
     bool getEnglishEnabled() const       { return englishEnabled_; }
+    bool getThreadsShared() const        { return threadsShared_; }
     bool getAutodieEnabled() const       { return autodieEnabled_; }
     bool getOpenStdUtf8() const          { return openStdUtf8_; }
     /* D128: tell the parser which registered source-file tag (Token::file)
@@ -110,6 +111,7 @@ private:
     bool signaturesEnabled_   = false; /* use v5.20+ / use feature 'signatures' */
     bool utf8Enabled_         = false; /* use utf8 — string lits are characters */
     bool englishEnabled_      = false; /* use English — $PID, $OS_ERROR, … */
+    bool threadsShared_       = false; /* use threads::shared (D299) */
     bool autodieEnabled_      = false; /* use autodie — builtins croak on fail */
     bool openStdUtf8_         = false; /* use open qw(:std :utf8) */
     bool                     strWide_ = false; /* D154: literal being built came from a wide "\x{...}" token */

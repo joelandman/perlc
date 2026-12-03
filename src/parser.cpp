@@ -405,6 +405,8 @@ NodePtr Parser::parseUseNoStmt() {
                 match(TK::SEMI);
                 continue;
             }
+            if (check(TK::IDENT) && cur().text == "threads::shared")
+                threadsShared_ = true;   /* D299: share/shared_clone/is_shared; falls through */
             if (check(TK::IDENT) && cur().text == "English") {
                 englishEnabled_ = true;
                 while (!check(TK::SEMI) && !check(TK::EOF_TOK)) advance();
@@ -1296,6 +1298,13 @@ std::string Parser::parsePrototype() {
     }
     consume(TK::RPAREN, ")");
     return p;
+}
+
+/* D299: `&NAME;` (no parens) calls NAME with the current @_. */
+static NodePtr currentArgsNode(int line) {
+    auto a = std::make_unique<Node>();
+    a->kind = NK::ArrayVar; a->name = "_"; a->line = line;
+    return a;
 }
 
 void Parser::rememberProto(const std::string &name, const std::string &proto) {
@@ -2967,6 +2976,7 @@ NodePtr Parser::parseUnary() {
             }
             consume(TK::RPAREN, ")");
         }
+        else n->args.push_back(currentArgsNode(line));   /* D299: `&$code;` */
         return n;
     }
     /* `&{EXPR}` / `&{EXPR}(args)` — call a code reference obtained from
@@ -2988,6 +2998,8 @@ NodePtr Parser::parseUnary() {
                 if (!match(TK::COMMA)) break;
             }
             consume(TK::RPAREN, ")");
+        } else {
+            n->args.push_back(currentArgsNode(line));   /* D299: `&{EXPR};` */
         }
         return n;
     }
@@ -3941,6 +3953,8 @@ NodePtr Parser::parsePrimary() {
                 if (!match(TK::COMMA) && !match(TK::FATARROW)) break;
             }
             consume(TK::RPAREN, ")");
+        } else {
+            n->args.push_back(currentArgsNode(line));   /* D299: `&NAME;` gets the current @_ */
         }
         return n;
     }
@@ -4415,8 +4429,27 @@ NodePtr Parser::parsePrimary() {
             sc->sval = "expr"; sc->left = std::move(inner); sc->line = line;
             return sc;
         }
-        if (inner) inner->sval = "scalar_ctx";
-        return inner;
+        /* D299: `scalar(EXPR)`: the parens are grouping. A list-context
+           consumer (`return scalar(keys %h)`) saw the one-element paren
+           list and spread it. Builtins that read the stamp keep it; the
+           rest are wrapped in a scalar-context node (stamping every kind
+           clobbered a string's value or an operator). */
+        while (inner && inner->kind == NK::ArrayLit && inner->args.size() == 1 &&
+               inner->args[0] && inner->args[0]->kind != NK::ArrayVar)
+            inner = std::move(inner->args[0]);
+        if (!inner) return inner;
+        if (inner->kind == NK::ReverseFunc || inner->kind == NK::LocaltimeFunc ||
+            inner->kind == NK::GmtimeFunc || inner->kind == NK::Block) {
+            inner->sval = "scalar_ctx";
+            return inner;
+        }
+        if (inner->kind == NK::ArrayLit) {   /* scalar(LIST): the comma operator */
+            inner->sval = "scalar_ctx";
+            return inner;
+        }
+        auto sc = std::make_unique<Node>(); sc->kind = NK::ScalarFunc;
+        sc->sval = "expr"; sc->left = std::move(inner); sc->line = line;
+        return sc;
     }
 
     if (check(TK::ARRAY)) {

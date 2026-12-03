@@ -11,9 +11,9 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
                                        runtime.c
 ```
 
-## Open (2026-12-02)
+## Open (2026-12-03)
 
-`make test-all` is 883/883 (and `make test-opt2` 883/883), then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 901/901 (and `make test-opt2` 901/901), then `D271_OK`, `D276_OK`, and `D259_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
@@ -41,10 +41,25 @@ a slice aliases, container pins scoped and `\@` prototypes pass refs,
 `local` restored on last/next, named subs see their block's lexicals),
 and D297 (`: shared` hashes and the remaining shared-array operations are
 atomic), and D298 (eval-only closure names next to a capturing closure;
-`f(eval ...)` result leak). Still open:
+`f(eval ...)` result leak), and D299 (2026-12-03: die runs the eval-only
+detach, shared-element RMW cannot touch a freed cell, `@_` forwarding /
+`%h` / slice arguments and map/grep over slices alias, named subs nested
+in a sub body see its lexicals (first instance), `do { return }` returns,
+statement-temporary leaks in print/printf/split/substr/index/tr/match/
+select, scope exit in reverse order, plus the bugs listed in TESTS.md
+D299). Still open:
 
-- An unlocked `$h{k}++` on a shared hash racing a `delete` of the same
-  key is unsafe (with `lock()` it is fine). Details in TESTS.md "Open".
+- A hash key with the UTF-8 flag and the same characters without it are
+  different keys (perl downgrades the flagged one). Details in TESTS.md.
+- Not open, a design note (D299): an element read-modify-write (`++`,
+  `op=`, `||=`) goes through `perl_hash_rmw_*` / `perl_array_rmw`; for a
+  `: shared` container that is a per-thread proxy cell (the tie element
+  proxy) holding a locked copy, whose store writes back under the lock.
+- Not open, a design note (D299): a lexical of a named sub's body that a
+  nested named sub uses is a block static with a `taken` flag: the first
+  execution of the `my` takes the pre-made cell/container (the nested
+  sub's share), later ones are fresh. A `do { }` block's wantarray frame
+  is counted in `doFrameDepth_`; `return`/`next`/`last` pop those frames.
 - Not open, a design note (D297): every operation on a `: shared`
   array/hash takes its recursive mutex (the wrappers around the
   `__nolock` bodies), and borrowed reads return a locked copy from a
@@ -90,11 +105,11 @@ atomic), and D298 (eval-only closure names next to a capturing closure;
   result defers its argument array to `perl_mortal_defer_args`; every
   statement frees back to its start mark. List results own their array
   (`ownListArray`); `extendFromList`/`pushExprValue` free fresh temps.
-- D215 leftovers: an `unless (my)` leak at file scope, and a
-  `do { return }` in a value position inside a sub or `eval {}` captures
-  instead of returning. Do not regress D215.
+- D215 leftovers: closed by D299 (`do { return }` in a value position
+  returns; the `unless (my)` leak is gone). Do not regress D215.
 - `Encode` and `parent` stay on the pragma skip list. Do not execute
-  `Encode.pm`. Encode's own subs and `find_mime_encoding` are open.
+  `Encode.pm`. `find_mime_encoding` is MIME-correct for the native
+  encodings (D299); loading Encode's own subs is open.
 - Survey-only divergences and the perf follow-ups are listed in
   TESTS.md. Do not start them unless a survey script prints them.
 
