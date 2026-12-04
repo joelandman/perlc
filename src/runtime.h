@@ -505,6 +505,10 @@ void perl_warn_uninit_elem(int is_hash, const char *name, void *ctr, PerlValue *
                            int need_exists, const char *op, const char *file, int line);
 void perl_warn_numeric(PerlValue *v, const char *op, const char *file, int line);
 void perl_warn_msg(const char *msg, const char *file, int line);
+void perl_us_alias_enter(PerlValue *elem);   /* D299f */
+PerlValue *perl_list_util(const char *name, PerlArray *args, int warnMisc,
+                          const char *file, int line);
+void perl_us_alias_restore(PerlValue *old);
 void perl_warn_fatal_next(void);
 void perl_warn_recursion(const char *msg);
 void perl_sprintf_warnctx(const char *op, const char *file, int line, int flags, int fatal);

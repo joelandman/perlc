@@ -1562,6 +1562,17 @@ static std::vector<Token> inlineModules(
             }
             continue;
         }
+        /* D299f: List::Util's functions other than the builtin keywords
+           (sum/min/max/first/any/all/none/uniq/reduce) are native too */
+        if (modName == "List::Util") {
+            static const std::set<std::string> kw = {"sum","min","max","first","any",
+                                                     "all","none","uniq","reduce"};
+            for (auto name : explicitImports) {
+                if (!name.empty() && name[0] == '\x01') name = name.substr(1);
+                if (name.empty() || name[0] == ':' || kw.count(name)) continue;
+                importMap[currentPackage][name] = "List::Util::" + name;
+            }
+        }
         if (modName == "List::MoreUtils" || modName == "Term::ANSIColor" ||
             modName == "Encode" || modName == "Hash::Util") {
             std::vector<std::string> names = explicitImports;
@@ -2288,11 +2299,16 @@ int main(int argc, char **argv) {
                         "firstres","first_result","lastres","last_result",
                         "onlyval","only_value","part","any","all","none",
                         "notall","one","pairwise","insert_after","true","false",
+                        "pairmap","pairgrep","pairfirst","reductions",
                     };
                     return a.count(b);
                 };
                 std::string bare = shortN;
                 if (!amp(bare)) return;
+                if (qual.rfind("List::Util::", 0) == 0) {   /* D299f */
+                    protoMap[shortN] = protoMap[qual] = "&@";
+                    return;
+                }
                 /* arity prototype applies only to the native-module builtin
                    (Try::Tiny for try/catch/finally, List::MoreUtils for the
                    rest); a same-named sub imported from any other module

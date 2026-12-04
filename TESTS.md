@@ -255,6 +255,50 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D299g (2026-12-04): $_ through called subs, user subs over native
+names, the rest of List::Util, and smaller bugs.** Found by finishing the
+open list (the `/usr/bin/ptar` compile error) and by the D299f tests:
+- **A sub called from a foreach / map / grep did not see `$_`** (`for
+  (1, 2) { p() }` with `sub p { print $_ }` printed nothing), and a sub's
+  write to `$_` (`s///`, `$_ .= ...`, `trim() for @lines`) never reached
+  the element. Perl's foreach localizes `*_` to each element. Now the
+  global `$_` is an alias (`perl_get_dollar_under` returns it): a foreach
+  over `$_` whose body calls perl code (`callsPerlCode`) points it at the
+  current element (an integer range boxes the counter), map/grep blocks
+  do the same, and a sub's `$_` is that cell, not a copy. The alias is a
+  local-stack entry (`LOCAL_US_ALIAS`), so last/next/return/die restore
+  it. Builtins with an implicit `$_` in a sub that has no `$_` of its own
+  (`s///`, `pos`, `print;`, `quotemeta`) read the global `$_`.
+- **A program's own sub lost to a native function of the same name** that
+  was never imported: `sub max { }` / `max(...)` ran List::Util's, `sub
+  ok`, `note`, `croak`, `basename`, `dclone`, `first`, ... likewise. The
+  parser keeps List::Util keyword tokens (`sum`, `min`, `max`, `first`,
+  `any`, `all`, `none`, `uniq`, `reduce`) as identifiers when the package
+  defines that sub; `emitCall`/`emitArrayPtr` call a defined sub by its
+  qualified name before any native dispatch (`userShadowsNative`).
+- **List::Util:** 22 exports died "Undefined subroutine": `maxstr`,
+  `minstr`, `sum0`, `product`, `shuffle`, `sample`, `uniqnum`, `uniqint`,
+  `uniqstr`, `pairs` (blessed `List::Util::_Pair`), `unpairs`,
+  `pairkeys`, `pairvalues`, `pairmap`, `pairgrep`, `pairfirst`, `head`,
+  `tail`, `zip`, `mesh` (+ `_longest` / `_shortest`), `reductions`,
+  `notall`; now `perl_list_util`, with "Odd number of elements in ..."
+  under `use warnings`. `shuffle`/`sample` use perlc's `rand`, so the
+  order differs from perl's. `$a`/`$b` outside a sort comparator read
+  `main::a`/`main::b` (also fixes List::MoreUtils `pairwise`, which gave
+  0s).
+- `elsif (open my $fh, ...)` in a nested block of a program that can catch
+  die failed LLVM verification ("Instruction does not dominate all
+  uses"; `/usr/bin/ptar`).
+- `STMT while <FH>` did not assign `$_` (`print while <FH>` printed once,
+  empty), and `while (<FH>)` / `while ($x = <FH>)` / `while (my $l =
+  <FH>)` (and readdir / glob / each) tested truth instead of definedness
+  (a last line `"0"` was dropped).
+- Bare `split` (no arguments) and bare `defined` before `?` / `&&` /
+  `||` / `and` / `or` / `if` / `unless` were parse errors.
+Tests: `tests/foreach_us_alias_{smoke,deep}.pl`,
+`tests/user_sub_shadow_{smoke,deep}.pl`,
+`tests/list_util_more_{smoke,deep}.pl`, `tests/elsif_open_my_{smoke,deep}.pl`.
+
 **D299f (2026-12-04): compile-time warnings `void` and `redefine`.**
 "Useless use of ... in void context" and "Subroutine NAME redefined" are
 collected by a pass over the AST (`collectCompileWarnings`) and printed at

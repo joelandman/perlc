@@ -699,7 +699,9 @@ private:
        its place among the compile-time warnings: one block per END */
     std::unordered_map<const Node *, llvm::BasicBlock *> endRegBB_;
     std::vector<CtWarn> ctWarnings_;
+    std::unordered_set<const Node *> openPredeclared_;   /* elsif (open my $fh ...) hoisted */
     void collectCompileWarnings(const Node &program);
+    llvm::Value *defaultUnderscore();
     void emitFatalNext(bool fatal);
     void instrumentRecursion(llvm::Function *fn, const Node &sub);
     std::unordered_map<std::string, llvm::GlobalVariable *> recursionDepth_;

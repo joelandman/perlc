@@ -726,6 +726,48 @@ static std::string subLLVMName(const std::string &name) {
 /* D195: `::NAME` is main::NAME. A sub declared `sub NAME` in package main
    is emitted under the bare name. Prefer an exact match, then that bare
    sub. A real `sub main::Other::NAME` is left qualified. */
+/* D299f: List::Util functions implemented by perl_list_util */
+static bool listUtilNative(const std::string &b) {
+    static const std::unordered_set<std::string> names = {
+        "maxstr", "minstr", "sum0", "product", "shuffle", "sample", "uniqnum", "uniqint",
+        "uniqstr", "pairs", "unpairs", "pairkeys", "pairvalues", "head", "tail", "zip",
+        "mesh", "zip_longest", "zip_shortest", "mesh_longest", "mesh_shortest", "notall",
+        "reductions", "pairmap", "pairgrep", "pairfirst"};
+    return names.count(b) != 0;
+}
+
+/* D299f: unqualified names emitCall dispatches to a native module
+   function; a program's own sub of the same name must win */
+static bool userShadowsNative(const std::string &nm) {
+    static const std::unordered_set<std::string> names = {
+        /* Test::More */ "ok", "is", "isnt", "like", "unlike", "cmp_ok", "pass", "fail",
+        "diag", "note", "done_testing", "subtest", "plan", "is_deeply", "can_ok", "isa_ok",
+        /* Carp */ "croak", "carp", "confess", "cluck",
+        /* Scalar::Util */ "blessed", "reftype", "looks_like_number", "weaken", "dualvar",
+        "refaddr", "readonly", "unweaken", "isweak",
+        /* List::Util and friends */ "first", "sum", "sum0", "min", "max", "minstr", "maxstr",
+        "reduce", "shuffle", "uniq", "uniqnum", "uniqstr", "any", "all", "none", "notall",
+        "pairs", "pairkeys", "pairvalues", "pairmap", "product", "head", "tail", "natatime",
+        "firstidx", "first_index", "lastidx", "last_index", "indexes", "zip", "mesh",
+        "apply", "true", "false", "minmax", "part", "each_array", "pairwise",
+        /* File::* / Cwd */ "basename", "dirname", "fileparse", "getcwd", "cwd", "abs_path",
+        "realpath", "copy", "move", "cp", "mv", "find", "finddepth", "make_path", "mkpath",
+        "remove_tree", "rmtree", "tempfile", "tempdir", "which", "where", "compare",
+        "catfile", "catdir",
+        /* Storable / Data::Dumper / JSON / MIME / Digest */ "dclone", "freeze", "thaw",
+        "nfreeze", "store", "retrieve", "nstore", "Dumper", "encode_json", "decode_json",
+        "to_json", "from_json", "encode_base64", "decode_base64", "md5", "md5_hex",
+        "md5_base64", "sha1", "sha1_hex", "sha256", "sha256_hex",
+        /* POSIX / Time */ "floor", "ceil", "fmod", "strftime", "mktime", "timelocal",
+        "timegm", "usleep", "gettimeofday", "tv_interval",
+        /* Text::* / Getopt / misc */ "wrap", "fill", "shellwords", "quotewords",
+        "parse_line", "GetOptions", "getopts", "getopt", "uri_escape", "uri_unescape",
+        "colored", "color", "try", "catch", "finally", "pod2usage", "hostname",
+        "trim", "lock_keys", "unlock_keys", "lock_hash", "unlock_hash",
+    };
+    return names.count(nm) != 0;
+}
+
 static std::string definedSubName(llvm::Module &mod, const std::string &name) {
     if (mod.getFunction(subLLVMName(name))) return name;
     if (name.rfind("main::", 0) == 0) {
@@ -1704,6 +1746,8 @@ RT("perl_clear_named_captures", voidTy);
     RT("perl_value_is_qr",      Type::getInt32Ty(ctx_), pv);
     RT("perl_regex_match_captures_list", av, pv, i8p, i8p);
     RT("perl_get_dollar_under", pv);
+    RT("perl_us_alias_enter",      voidTy, pv);   /* D299f */
+    RT("perl_list_util",           pv, i8p, arrayPtrTy_, Type::getInt32Ty(ctx_), i8p, Type::getInt32Ty(ctx_));
     RT("perl_deref_if_ref",     pv, pv);
     /* File I/O (Tier 2) */
     RT("perl_seek_fh",          pv, pv, pv, pv);
@@ -1910,6 +1954,7 @@ void CodeGen::popScope() {
 ScopeGuard::~ScopeGuard() { cg_.popScope(); }
 
 static bool isQualifiedName(const std::string &nm);
+static bool callsPerlCode(const Node &n);
 /* D299d: is `self` the only non-constant operand among args (+ extra)? */
 static bool soleAmong(const Node *self, const NodeList &args, const Node *extra) {
     auto isConst = [](const Node *x) {
@@ -2503,6 +2548,13 @@ void CodeGen::collectCompileWarnings(const Node &program) {
         walkStmt(*top[k], isVoid, mainPending, c);
     }
     out.insert(out.end(), mainPending.begin(), mainPending.end());
+}
+
+/* D299f: $_ for a builtin's implicit operand: the scope's $_ (a foreach /
+   map variable or the sub's $_), else the global $_ cell. Not owned. */
+Value *CodeGen::defaultUnderscore() {
+    if (auto *slot = lookupVar("_")) return builder_.CreateLoad(perlPtrTy_, slot, "us.default");
+    return callRT("perl_get_dollar_under", {});
 }
 
 /* D299d: the source file a warning names (an inlined module's own file) */
@@ -4191,6 +4243,13 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
 
         auto *iAlloca = createEntryAlloca(i64, nullptr, "mg.i");
         builder_.CreateStore(ConstantInt::get(Type::getInt64Ty(ctx_), 0), iAlloca);
+        /* D299f: a block that calls perl code sees $_ through the global
+           alias, as in foreach */
+        AllocaInst *mgUsDepth = nullptr;
+        if ((n.body && callsPerlCode(*n.body)) || (n.left && callsPerlCode(*n.left))) {
+            mgUsDepth = createEntryAlloca(Type::getInt32Ty(ctx_), nullptr, "mg.us.depth");
+            builder_.CreateStore(callRT("perl_local_save_depth", {}), mgUsDepth);
+        }
 
         auto *condBB = BasicBlock::Create(ctx_, isMap ? "map.cond" : "grep.cond", fn);
         auto *bodyBB = BasicBlock::Create(ctx_, isMap ? "map.body" : "grep.body", fn);
@@ -4205,6 +4264,7 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         builder_.SetInsertPoint(bodyBB);
         Value *elem = callRT("perl_array_get_ref", {inputArr, i});
         builder_.CreateStore(elem, udAlloca);   /* D208: $_ = the INPUT SLOT itself */
+        if (mgUsDepth) callRT("perl_us_alias_enter", {elem});
 
         /* emit block / expr with $_ in scope */
         pushScope();
@@ -4281,6 +4341,8 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
             builder_.SetInsertPoint(nextBB);
         }
 
+        if (mgUsDepth)
+            callRT("perl_local_restore_to", {builder_.CreateLoad(Type::getInt32Ty(ctx_), mgUsDepth)});
         Value *i2 = builder_.CreateAdd(i, ConstantInt::get(Type::getInt64Ty(ctx_), 1));
         builder_.CreateStore(i2, iAlloca);
         builder_.CreateBr(condBB);
@@ -4711,6 +4773,20 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         Value *dh = builder_.CreateLoad(perlPtrTy_, slot);
         return callRT("perl_readdir_all", {dh});
     }
+    /* D299f: a program's own sub wins over a native list function of the
+       same name (see emitCall) */
+    if (n.kind == NK::Call && !n.name.empty() && n.name.find("::") == std::string::npos &&
+        userShadowsNative(n.name)) {
+        std::string q = (currentPackage_.empty() || currentPackage_ == "main")
+                            ? n.name : currentPackage_ + "::" + n.name;
+        if (mod_->getFunction(subLLVMName(q))) {
+            NodePtr c = n.clone();
+            c->name = q.find("::") == std::string::npos ? "main::" + q : q;
+            const Node &cr = *c;
+            synthNodes_.push_back(std::move(c));
+            return emitArrayPtr(cr);
+        }
+    }
     /* Time::HiRes::gettimeofday in list context: (seconds, microseconds).
        Must be checked before the generic user-sub Call handling below,
        since it's a builtin name-dispatch (see emitExpr), not a real
@@ -4920,6 +4996,7 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         bool ansiList = n.name.rfind("Term::ANSIColor::", 0) == 0 &&
                         (bare == "uncolor" || bare == "colorstrip" || bare == "colorvalid");
         if (listNative.count(bare) || n.name.rfind("List::MoreUtils::", 0) == 0 ||
+            (n.name.rfind("List::Util::", 0) == 0 && listUtilNative(bare)) ||
             n.name.rfind("Encode::", 0) == 0 || n.name == "csv" || ansiList) {
             int saved = callCtx_;
             callCtx_ = 1;
@@ -5219,6 +5296,7 @@ bool CodeGen::isOwnedTemp(llvm::Value *v) {
         "perl_hash_keys_count",
         /* fresh values: a literal, a code-ref call result, a closure, a size */
         "perl_alloc_string_len", "perl_call_code_ref", "perl_make_closure",
+        "perl_list_util",   /* D299f: every path returns a fresh value */
         "perl_make_code_ref", "perl_hash_size", "perl_alloc_float_array",
         "perl_array_to_list_return", "perl_grep_list_return",
         "perl_array_to_count_or_list", "perl_array_to_sort_return",
@@ -10121,15 +10199,12 @@ void CodeGen::emitSub(const Node &n) {
            alloca still shadows for assignment within the sub; the global
            cell is only the initial value. */
         Value *cell = callRT("perl_get_dollar_under", {});
-        /* s_dollar_under IS the PerlValue (an s_dollar_at-style stable
-           cell, not a pointer-slot) — clone it for the sub's local
-           $_ storage; the clone is freed on scope exit while the cell
-           keeps its own contents. */
-        Value *udv  = callRT("perl_clone", {cell});
+        /* D299f: the sub's $_ IS the global cell (or the element a
+           caller's foreach aliased), so s/// or `$_ .= ...` in the sub
+           writes through, as in perl. Not freed: the cell owns it. */
         auto *slotUs = createEntryAlloca(perlPtrTy_, nullptr, "$_");
-        builder_.CreateStore(udv, slotUs);
+        builder_.CreateStore(cell, slotUs);
         declareVar("_", slotUs);
-        trackPv(udv);
     }
 
     /* Sub-task 2 (named-sub closure capture): if the sub has a
@@ -13425,12 +13500,10 @@ void CodeGen::emitSubAiVariant(const Node &n, const std::vector<std::string> &pn
 
     bool subUsesDefaultVar = hasDefaultVarUse(*n.body);
     if (subUsesDefaultVar) {
-        Value *cell = callRT("perl_get_dollar_under", {});
-        Value *udv  = callRT("perl_clone", {cell});
+        Value *cell = callRT("perl_get_dollar_under", {});   /* D299f: see emitSub */
         auto *slotUs = createEntryAlloca(perlPtrTy_, nullptr, "$_");
-        builder_.CreateStore(udv, slotUs);
+        builder_.CreateStore(cell, slotUs);
         declareVar("_", slotUs);
-        trackPv(udv);
     }
 
     bool subNeedsWantarray = hasWantarrayOrUserCall(*n.body);
@@ -13598,7 +13671,27 @@ static bool hasDefaultVarUse(const Node &n) {
 }
 
 /* Stage 17: skip local save/restore for blocks that contain no local() */
+/* D299f: does this code call perl code (a sub, method or code ref) that
+   could read or write the global $_? */
+static bool callsPerlCode(const Node &n) {
+    if (n.kind == NK::Call || n.kind == NK::MethodCall || n.kind == NK::CallCodeRef)
+        return true;
+    if (n.kind == NK::SubDef) return false;
+    for (const Node *c : {n.left.get(), n.right.get(), n.cond.get(), n.body.get(),
+                          n.init.get(), n.step.get(), n.contBlock.get()})
+        if (c && callsPerlCode(*c)) return true;
+    for (auto &a : n.args) if (a && callsPerlCode(*a)) return true;
+    for (auto &b : n.branches)
+        if ((b.cond && callsPerlCode(*b.cond)) || (b.body && callsPerlCode(*b.body))) return true;
+    return false;
+}
+/* D299f: a foreach over $_ that aliases the global $_ for called subs */
+static bool foreachAliasesUs(const Node &n) {
+    return n.kind == NK::Foreach && n.name == "_" &&
+           ((n.body && callsPerlCode(*n.body)) || (n.contBlock && callsPerlCode(*n.contBlock)));
+}
 static bool hasLocalStmt(const Node &n) {
+    if (foreachAliasesUs(n)) return true;   /* D299f: pushes a $_ alias entry */
     if (n.kind == NK::LocalStmt || n.kind == NK::LocalArray || n.kind == NK::LocalHash ||
         n.kind == NK::LocalGlob) return true;
     /* D2026-11-06: lock() pushes its auto-unlock entry onto the SAME
@@ -15241,10 +15334,8 @@ void CodeGen::emitStmtInner(const Node &n) {
         if (fh) {
             /* print/say to filehandle */
             if (n.args.empty()) {
-                if (auto *slot = lookupVar("_")) {
-                    Value *v = builder_.CreateLoad(perlPtrTy_, slot);
-                    callRT(isSay ? "perl_say_fh" : "perl_print_fh", {fh, v});
-                }
+                Value *v = defaultUnderscore();   /* D299f */
+                callRT(isSay ? "perl_say_fh" : "perl_print_fh", {fh, v});
             } else {
                 /* D12: print's arguments are always evaluated in list
                    context in real Perl, regardless of print's own
@@ -15291,10 +15382,8 @@ void CodeGen::emitStmtInner(const Node &n) {
         } else {
             /* print/say to stdout */
             if (n.args.empty()) {
-                if (auto *slot = lookupVar("_")) {
-                    Value *v = builder_.CreateLoad(perlPtrTy_, slot);
-                    callRT(isSay ? "perl_say" : "perl_print", {v});
-                }
+                Value *v = defaultUnderscore();   /* D299f */
+                callRT(isSay ? "perl_say" : "perl_print", {v});
             } else if (n.args.size() == 1) {
                 /* Only expand unambiguous list-producing forms (@arr / @$ref /
                    @{expr} and the map/grep/sort/keys/values/range/%h family) —
@@ -15469,6 +15558,24 @@ void CodeGen::emitStmtInner(const Node &n) {
             hoistedCondNodes.push_back(br.cond.get());
             hoistedCondRhs.push_back(br.cond->right.get());
         }
+        /* D299f: the same for `elsif (open my $fh, ...)`: an elsif condition
+           is emitted in the previous branch's else block, so declaring $fh
+           there left its scope-exit free undominated */
+        for (size_t i = 1; i < n.branches.size(); i++) {
+            if (!n.branches[i].cond) continue;
+            std::function<void(const Node &)> find = [&](const Node &x) {
+                if (x.kind == NK::OpenFunc && x.sval == "my") {
+                    auto decl = std::make_unique<Node>();
+                    decl->kind = NK::My; decl->name = x.name; decl->line = x.line;
+                    emitStmt(*decl);
+                    synthNodes_.push_back(std::move(decl));
+                    openPredeclared_.insert(&x);
+                }
+                for (const Node *c : {x.left.get(), x.right.get(), x.cond.get()}) if (c) find(*c);
+                for (auto &a : x.args) if (a) find(*a);
+            };
+            find(*n.branches[i].cond);
+        }
 
         for (size_t i = 0; i < n.branches.size(); i++) {
             auto &br = n.branches[i];
@@ -15611,7 +15718,17 @@ void CodeGen::emitStmtInner(const Node &n) {
             } else {
                 cv = emitExpr(*n.cond);
             }
-            Value *bv = callRT("perl_is_true", {cv});
+            /* D299f: `while ($x = <FH>)` / `while (my $l = readdir D)` (and
+               readline / glob / each) test definedness, so a last line
+               "0" still runs the body */
+            auto iterRhs = [](const Node *r) {
+                return r && (r->kind == NK::Readline || r->kind == NK::ReaddirFunc ||
+                             r->kind == NK::GlobFunc || r->kind == NK::EachFunc);
+            };
+            bool defTest = (myCondPv && iterRhs(myCondRhs)) ||
+                (n.cond && n.cond->kind == NK::Assign && n.cond->left &&
+                 n.cond->left->kind == NK::ScalarVar && iterRhs(n.cond->right.get()));
+            Value *bv = callRT(defTest ? "perl_defined" : "perl_is_true", {cv});
             if (!myCondPv) freeIfOwned(cv);
             b = builder_.CreateICmpNE(bv,
                     ConstantInt::get(Type::getInt32Ty(ctx_), 0));
@@ -15965,6 +16082,21 @@ void CodeGen::emitStmtInner(const Node &n) {
                 }
             }
 
+            /* D299f: a body that calls perl code sees $_ as a boxed copy of
+               the counter through the global $_ alias */
+            AllocaInst *usDepthR = nullptr, *usPvR = nullptr;
+            if (foreachAliasesUs(n)) {
+                usDepthR = createEntryAlloca(Type::getInt32Ty(ctx_), nullptr, "us.depth");
+                builder_.CreateStore(callRT("perl_local_save_depth", {}), usDepthR);
+                usPvR = createEntryAlloca(perlPtrTy_, nullptr, "us.pv");
+                builder_.CreateStore(ConstantPointerNull::get(perlPtrTy_), usPvR);
+            }
+            auto usRelease = [&]() {
+                if (!usDepthR) return;
+                callRT("perl_local_restore_to", {builder_.CreateLoad(Type::getInt32Ty(ctx_), usDepthR)});
+                callRT("perl_free", {builder_.CreateLoad(perlPtrTy_, usPvR)});
+                builder_.CreateStore(ConstantPointerNull::get(perlPtrTy_), usPvR);
+            };
             builder_.CreateBr(condBB2);
             builder_.SetInsertPoint(condBB2);
             Value *cur = builder_.CreateLoad(i64, counterAlloca);
@@ -15975,6 +16107,11 @@ void CodeGen::emitStmtInner(const Node &n) {
             builder_.CreateStore(cur, iterAlloca);
             pushScope();
             declareIntVar(loopNm, iterAlloca);
+            if (usDepthR) {
+                Value *upv = callRT("perl_alloc_int", {cur});
+                builder_.CreateStore(upv, usPvR);
+                callRT("perl_us_alias_enter", {upv});
+            }
 
             /* Stage 16/19: pre-emit row derefs for hot 2D patterns.
                Collect (outerVar, firstIndexVar) pairs — for each we know:
@@ -16087,6 +16224,7 @@ void CodeGen::emitStmtInner(const Node &n) {
             for (auto &nm : newAllflatNames) avAllflatSlots_.erase(nm);
 
             builder_.SetInsertPoint(stepBB);
+            usRelease();
             Value *cur2 = builder_.CreateLoad(i64, counterAlloca);
             builder_.CreateStore(builder_.CreateAdd(cur2, ConstantInt::get(Type::getInt64Ty(ctx_), 1)),
                                  counterAlloca);
@@ -16104,6 +16242,7 @@ void CodeGen::emitStmtInner(const Node &n) {
             loopRedos_.pop_back();
             if (!n.sval.empty()) loopLabels_.pop_back();
             builder_.SetInsertPoint(exit);
+            usRelease();
             break;
         }
 
@@ -16221,6 +16360,12 @@ void CodeGen::emitStmtInner(const Node &n) {
         loopRedos_.push_back(bodyBB);
         if (!n.sval.empty()) loopLabels_.push_back({n.sval, exit, contTargetB, bodyBB});
 
+        /* D299f: the local-stack depth each iteration's $_ alias returns to */
+        AllocaInst *usDepth = nullptr;
+        if (foreachAliasesUs(n)) {
+            usDepth = createEntryAlloca(Type::getInt32Ty(ctx_), nullptr, "us.depth");
+            builder_.CreateStore(callRT("perl_local_save_depth", {}), usDepth);
+        }
         builder_.CreateBr(condBB);
         builder_.SetInsertPoint(condBB);
 
@@ -16237,6 +16382,7 @@ void CodeGen::emitStmtInner(const Node &n) {
            the array in place. Never free the result (borrow contract). */
         Value *elemRef = callRT("perl_array_get_ref", {tmpArr, idx});
         builder_.CreateStore(elemRef, loopVar);
+        if (usDepth) callRT("perl_us_alias_enter", {elemRef});
 
         emitBlock(*n.body);
         if (!builder_.GetInsertBlock()->getTerminator())
@@ -16250,6 +16396,8 @@ void CodeGen::emitStmtInner(const Node &n) {
         popScope();
 
         builder_.SetInsertPoint(stepBB);
+        if (usDepth)
+            callRT("perl_local_restore_to", {builder_.CreateLoad(Type::getInt32Ty(ctx_), usDepth)});
         Value *idx2 = builder_.CreateLoad(i64, idxAlloca);
         builder_.CreateStore(
             builder_.CreateAdd(idx2, ConstantInt::get(Type::getInt64Ty(ctx_), 1)), idxAlloca);
@@ -16259,6 +16407,8 @@ void CodeGen::emitStmtInner(const Node &n) {
         loopRedos_.pop_back();
         if (!n.sval.empty()) loopLabels_.pop_back();
         builder_.SetInsertPoint(exit);
+        if (usDepth)
+            callRT("perl_local_restore_to", {builder_.CreateLoad(Type::getInt32Ty(ctx_), usDepth)});
         if (ownedForeach)
             callRT("perl_array_free", {ownedForeach});
         if (ownsTmpArr)
@@ -17174,6 +17324,11 @@ Value *CodeGen::emitExpr(const Node &n) {
             }
             if (Value *ps = undeclaredPackageScalarSlot(n.name))   /* D299c */
                 return builder_.CreateLoad(perlPtrTy_, ps, n.name);
+            /* D299f: $a / $b outside a sort comparator (a pairmap / reduce
+               style block called from the runtime) are main::a / main::b */
+            if (n.name == "a" || n.name == "b")
+                return callRT("perl_glob_get_scalar",
+                              {builder_.CreateGlobalStringPtr("main::" + n.name)});
             return perlUndef();
         }
         /* Phase 3: shared scalars are routed through perl_atomic_load so
@@ -17331,7 +17486,10 @@ Value *CodeGen::emitExpr(const Node &n) {
             fh_pv = callRT("perl_glob_get_scalar", {key});
         } else {
             Value *slot = nullptr;
-            if (n.sval == "my") {
+            if (n.sval == "my" && openPredeclared_.count(&n)) {
+                slot = lookupVar(n.name);   /* declared before the if (D299f) */
+            }
+            if (n.sval == "my" && !slot) {
                 /* D299: `open(my $fh, ...)` declares $fh like `my $fh;`
                    (a file-scope one is the global a named sub reads, a
                    scope's one is freed at exit) */
@@ -17345,7 +17503,7 @@ Value *CodeGen::emitExpr(const Node &n) {
                     builder_.CreateStore(perlUndef(), slot);
                     declareVar(n.name, slot);
                 }
-            } else {
+            } else if (n.sval != "my") {
                 slot = lookupVar(n.name);
                 if (!slot) return perlUndef();
             }
@@ -17482,7 +17640,7 @@ Value *CodeGen::emitExpr(const Node &n) {
         } else if (auto *slot = lookupVar("_")) {
             str = builder_.CreateLoad(perlPtrTy_, slot, "pos_default");
         } else {
-            str = perlUndef();
+            str = callRT("perl_get_dollar_under", {});   /* D299f: the global $_ */
         }
         return callRT("perl_pos_str", {str});
     }
@@ -18113,7 +18271,8 @@ Value *CodeGen::emitExpr(const Node &n) {
         /* pos($str) = N — set regex match position */
         if (n.left->kind == NK::PosFunc) {
             Value *str = n.left->left ? emitExpr(*n.left->left)
-                       : (lookupVar("_") ? builder_.CreateLoad(perlPtrTy_, lookupVar("_")) : perlUndef());
+                       : (lookupVar("_") ? builder_.CreateLoad(perlPtrTy_, lookupVar("_"))
+                                         : callRT("perl_get_dollar_under", {}));   /* D299f */
             Value *pos = emitExpr(*n.right);
             callRT("perl_set_pos_str", {str, pos});
             return pos;
@@ -20968,7 +21127,7 @@ Value *CodeGen::emitExpr(const Node &n) {
                 if (auto *slot = lookupVar("_"))
                     str = builder_.CreateLoad(perlPtrTy_, slot, "subst_default");
                 else
-                    str = perlUndef();
+                    str = callRT("perl_get_dollar_under", {});   /* D299f: the global $_ */
             }
         }
         if (warn_.uninit) {   /* D299d */
@@ -23698,6 +23857,25 @@ Value *CodeGen::emitCall(const Node &n) {
         return callRT("perl_bigint_from_decstr_unblessed",
                        {builder_.CreateGlobalStringPtr(n.sval)});
 
+    /* D299f: a sub the program defines wins over a native function of the
+       same name (Test::More's ok/is/note, Carp's croak, File::Basename's
+       basename, ...): call it by its qualified name, which no native
+       dispatch below matches. */
+    if (!n.name.empty() && n.name.find("::") == std::string::npos &&
+        n.name.find('\'') == std::string::npos) {
+        std::string q = (currentPackage_.empty() || currentPackage_ == "main")
+                            ? n.name : currentPackage_ + "::" + n.name;
+        if (mod_->getFunction(subLLVMName(q)) && userShadowsNative(n.name)) {
+            if (!dynamicGlobAssign_)
+                if (Value *v = tryEmitInline(n)) return v;
+            NodePtr c = n.clone();
+            c->name = q.find("::") == std::string::npos ? "main::" + q : q;
+            const Node &cr = *c;
+            synthNodes_.push_back(std::move(c));
+            return emitCall(cr);
+        }
+    }
+
     /* utf8::encode / utf8::decode mutate the scalar in place. Pod::Simple's
        file-scope BOM setup calls encode; decode is the matching check. */
     if (n.name == "utf8::encode" || n.name == "utf8::decode") {
@@ -24242,7 +24420,7 @@ Value *CodeGen::emitCall(const Node &n) {
        qw(:config ...) import path, ...) died "Undefined subroutine
        &Getopt::Long::Configure". Returns 1 like real Configure. */
     if (n.name == "quotemeta") {
-        Value *a = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
+        Value *a = n.args.empty() ? defaultUnderscore() : emitExpr(*n.args[0]);   /* D299f */
         Value *r = callRT("perl_quotemeta_str", {a});
         if (!n.args.empty()) freeIfOwned(a);
         return r;
@@ -24498,6 +24676,29 @@ Value *CodeGen::emitCall(const Node &n) {
     }
     /* ── List::MoreUtils ── */
     {
+        if (n.name.rfind("List::Util::", 0) == 0 && listUtilNative(n.name.substr(12))) {
+            Value *av = callRT("perl_array_new", {});
+            auto *i32Ty = Type::getInt32Ty(ctx_);
+            int savedCtx = callCtx_;
+            callCtx_ = 0;
+            for (auto &a : n.args) {
+                /* a block, [..], {..} or \@x is one argument (zip/mesh take refs) */
+                if (a->kind != NK::AnonSub && a->kind != NK::AnonArray &&
+                    a->kind != NK::AnonHash && a->kind != NK::RefArray &&
+                    a->kind != NK::RefHash && a->kind != NK::RepeatArray) {
+                    if (Value *sub = emitArrayPtr(*a)) { extendFromList(av, sub); continue; }
+                }
+                pushExprValue(av, *a);
+            }
+            callCtx_ = savedCtx;
+            callRT("perl_push_wantarray", {ConstantInt::get(i32Ty, callCtx_ == 1 ? 1 : 0)});
+            Value *r = callRT("perl_list_util", {builder_.CreateGlobalStringPtr(n.name), av,
+                                                 ConstantInt::get(i32Ty, warn_.misc ? 1 : 0),
+                                                 warnFileGV(), ConstantInt::get(i32Ty, n.line)});
+            callRT("perl_pop_wantarray", {});
+            callRT("perl_array_free", {av});
+            return r;
+        }
         static const std::unordered_set<std::string> lmu = {
             "firstidx","first_index","lastidx","last_index","onlyidx","only_index",
             "indexes","firstval","first_value","lastval","last_value",

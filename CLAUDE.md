@@ -13,7 +13,7 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
 
 ## Open (2026-12-03)
 
-`make test-all` is 915/915 (and `make test-opt2` 915/915), then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 923/923 (and `make test-opt2` 923/923), then `D271_OK`, `D276_OK`, and `D259_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
@@ -52,7 +52,8 @@ when perl's are; `use utf8` literals and barewords), and D299c (the
 survey-only list: slice deletes, Getopt::Long Configure, undeclared
 package scalars, Encode aliases), and D299d (run-time warnings under `use
 warnings`), and D299e/D299f (more categories, FATAL, compile-time
-`void`/`redefine`). Still open:
+`void`/`redefine`), and D299g (`$_` through called subs, user subs over
+native names, the rest of List::Util). Still open:
 
 - Warnings not covered, a decision (2026-12-04): compile-time categories
   other than `void` and `redefine` (`once`, `syntax`, `parenthesis`, `qw`,
@@ -61,6 +62,13 @@ warnings`), and D299e/D299f (more categories, FATAL, compile-time
   recursion, FATAL (D299e), void, redefine (D299f). Do not start the
   others unless asked; `once` would misfire on names perlc's native
   modules define.
+- Not open, a design note (D299g): the global `$_` is an alias
+  (`perl_get_dollar_under`). A foreach over `$_` whose body calls perl
+  code, and a map/grep block that does, point it at the current element
+  with `perl_us_alias_enter` (a local-stack entry, so every exit restores
+  it); a sub's `$_` is that cell. A builtin's implicit `$_` uses
+  `defaultUnderscore()`. A program's own sub wins over a native function
+  of the same name (`userShadowsNative`; add new native names there).
 - Not open, a design note (D299f): compile-time warnings come from
   `collectCompileWarnings` (an AST pass with its own warnings-state walk),
   printed at the start of `main`. A unit (sub, loop body, map block,

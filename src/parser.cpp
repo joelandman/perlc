@@ -63,7 +63,35 @@ static NodePtr makeLogicalXor(NodePtr lhs, NodePtr rhs, int line) {
                                         makeUnary("!", std::move(rhs), line), line), line);
 }
 
-Parser::Parser(std::vector<Token> tokens) : toks_(std::move(tokens)) {}
+Parser::Parser(std::vector<Token> tokens) : toks_(std::move(tokens)) {
+    /* D299f: a sub the program defines (`sub max { ... }`) wins over the
+       List::Util names the lexer makes keywords. Per package (linear
+       `package NAME` tracking): those tokens become plain identifiers. */
+    auto listUtilKw = [](TK k) {
+        return k == TK::KW_SUM || k == TK::KW_MIN || k == TK::KW_MAX || k == TK::KW_FIRST ||
+               k == TK::KW_ANY || k == TK::KW_ALL || k == TK::KW_NONE || k == TK::KW_UNIQ ||
+               k == TK::KW_REDUCE;
+    };
+    std::set<std::string> userSubs;   /* "pkg\x01name" */
+    std::vector<std::string> pkgAt(toks_.size());
+    std::string pkg = "main";
+    bool any = false;
+    for (size_t i = 0; i < toks_.size(); i++) {
+        if (toks_[i].kind == TK::KW_PACKAGE && i + 1 < toks_.size()) pkg = toks_[i + 1].text;
+        pkgAt[i] = pkg;
+        if (toks_[i].kind == TK::KW_SUB && i + 2 < toks_.size() && listUtilKw(toks_[i + 1].kind) &&
+            (toks_[i + 2].kind == TK::LBRACE || toks_[i + 2].kind == TK::LPAREN ||
+             toks_[i + 2].kind == TK::COLON)) {
+            userSubs.insert(pkg + "\x01" + toks_[i + 1].text);
+            any = true;
+        }
+    }
+    if (!any) return;
+    for (size_t i = 0; i < toks_.size(); i++)
+        if (listUtilKw(toks_[i].kind) && userSubs.count(pkgAt[i] + "\x01" + toks_[i].text) &&
+            !(i + 1 < toks_.size() && toks_[i + 1].kind == TK::FATARROW))
+            toks_[i].kind = TK::IDENT;
+}
 
 NodePtr Parser::parseExprFromTokens(std::vector<Token> tokens) {
     tokens.push_back({TK::EOF_TOK, "", 0});
@@ -2480,6 +2508,14 @@ NodePtr Parser::parseModifier(NodePtr stmt, int line) {
     if (check(TK::KW_WHILE) || check(TK::KW_UNTIL)) {
         bool neg = check(TK::KW_UNTIL); advance();
         auto cond = parseExpr();
+        /* D299f: `STMT while <FH>` assigns $_ like `while (<FH>)` */
+        if (!neg && cond->kind == NK::Readline) {
+            auto assign = std::make_unique<Node>(); assign->kind = NK::Assign;
+            assign->left  = makeScalar("_", line);
+            assign->right = std::move(cond);
+            assign->line  = line;
+            cond = std::move(assign);
+        }
         if (neg) cond = makeUnary("!", std::move(cond), line);
         NodeList body; body.push_back(std::move(stmt));
         auto n = std::make_unique<Node>(); n->kind = NK::While; n->line = line;
@@ -4784,7 +4820,11 @@ NodePtr Parser::parsePrimary() {
            named-unary with implicit $_ — `grep { defined } @list` */
         TK nx = cur().kind;
         if (nx == TK::RBRACE || nx == TK::SEMI || nx == TK::RPAREN ||
-            nx == TK::COMMA || nx == TK::EOF_TOK) {
+            nx == TK::COMMA || nx == TK::EOF_TOK ||
+            /* D299f: `defined ? a : b`, `defined && ...`, `defined or ...` */
+            nx == TK::QUESTION || nx == TK::COLON || nx == TK::AND2 || nx == TK::OR2 ||
+            nx == TK::KW_AND || nx == TK::KW_OR || nx == TK::KW_IF || nx == TK::KW_UNLESS) {
+            if (hasParen && nx == TK::RPAREN) advance();
             auto n = std::make_unique<Node>(); n->kind = NK::DefinedFunc;
             n->left = makeScalar("_", line); n->line = line;
             return n;
@@ -5585,6 +5625,9 @@ NodePtr Parser::parsePrimary() {
             splitFlags = (sp != std::string::npos) ? txt.substr(sp + 1) : "";
             regexSplit = true;
             sep = makeStr(splitPat, line); /* placeholder, not used for regex split */
+        } else if (check(TK::RPAREN) || check(TK::SEMI) || check(TK::EOF_TOK) ||
+                   check(TK::RBRACE) || check(TK::RBRACKET) || isModifier()) {
+            sep = makeStr(" ", line);   /* D299f: bare `split` is split ' ', $_ */
         } else {
             sep = parseExpr();
         }

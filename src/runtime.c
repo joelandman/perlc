@@ -584,6 +584,7 @@ static SharedMutex *get_or_install_mutex(PerlValue *pv) {
 #define LOCAL_HASH    5   /* save/restore a PerlHash*  (local %hash) */
 #define LOCAL_HOLD_AV 6   /* D294: a share of a refcounted array, released on restore */
 #define LOCAL_HOLD_HV 7   /* D294: same for a hash */
+#define LOCAL_US_ALIAS 8  /* D299f: restore the global $_ alias (foreach) */
 typedef struct {
     int type;
     PerlValue *ptr;   /* LOCAL_SCALAR: target PerlValue* */
@@ -669,6 +670,8 @@ void perl_local_restore_to(int depth) {
                     pthread_mutex_unlock(&mu->mu);
                 }
             }
+        } else if (e->type == LOCAL_US_ALIAS) {
+            perl_us_alias_restore((PerlValue *)e->saved2);
         } else if (e->type == LOCAL_HOLD_AV) {
             perl_array_release((PerlArray *)e->ptr);
         } else if (e->type == LOCAL_HOLD_HV) {
@@ -1301,8 +1304,22 @@ void perl_eval_pop(void) {
 
 PerlValue *perl_get_dollar_at(void) { return &s_dollar_at; }
 
-/* W29: stable global $_ cell */
-PerlValue *perl_get_dollar_under(void) { return &s_dollar_under; }
+/* W29: stable global $_ cell. D299f: a foreach over $_ whose body calls
+   perl code aliases the global $_ to the current element (perl's foreach
+   localizes *_ to it), so a called sub reads and writes that element. */
+static __thread PerlValue *s_us_alias;
+PerlValue *perl_get_dollar_under(void) { return s_us_alias ? s_us_alias : &s_dollar_under; }
+void perl_us_alias_restore(PerlValue *old) { s_us_alias = old; }
+/* push the current alias on the local stack (restored by perl_local_restore_to
+   on every scope exit, return, last/next and die), then alias `elem` */
+void perl_us_alias_enter(PerlValue *elem) {
+    if (s_local_depth >= LOCAL_STACK_MAX) { s_us_alias = elem; return; }
+    LocalEntry *e = &s_local_stack[s_local_depth++];
+    memset(e, 0, sizeof *e);
+    e->type = LOCAL_US_ALIAS;
+    e->saved2 = s_us_alias;
+    s_us_alias = elem;
+}
 
 static void perl_set_dollar_at_cstr(const char *msg) {
     /* D85: .slen must be set explicitly — perl_assign now copies exactly
@@ -21361,15 +21378,283 @@ static PerlValue *lmu_natatime_next(PerlArray *args, int ctx) {
 }
 
 static PerlValue *lmu_call_block(PerlValue *cv, PerlValue *elem) {
-    PerlValue *under = perl_get_dollar_under();
-    PerlValue *old = perl_clone(under);
-    perl_assign(under, elem);
+    /* D299f: $_ aliases the element (as perl's block functions do) */
+    int depth = perl_local_save_depth();
+    perl_us_alias_enter(elem);
     PerlArray *empty = perl_array_new();
     PerlValue *r = perl_call_code_ref(cv, empty);
     perl_array_free(empty);
-    perl_assign(under, old);
-    perl_free(old);
+    perl_local_restore_to(depth);
     return r;
+}
+
+/* ── D299f: the rest of List::Util (sum/min/max/first/any/all/none/uniq/
+   reduce are compiled as builtins). Args are flattened; a block is
+   args[0] as a code ref. ─────────────────────────────────────────────── */
+static PerlValue *lu_call_ab(PerlValue *cv, PerlValue *a, PerlValue *b, int list) {
+    PerlValue *ca = perl_glob_get_scalar("main::a");
+    PerlValue *cb = perl_glob_get_scalar("main::b");
+    perl_assign(ca, a ? a : perl_ro_undef());
+    perl_assign(cb, b ? b : perl_ro_undef());
+    PerlArray *empty = perl_array_new();
+    perl_push_wantarray(list ? 1 : 0);
+    PerlValue *r = perl_call_code_ref(cv, empty);
+    perl_pop_wantarray();
+    perl_array_free(empty);
+    return r;
+}
+/* an array ref's elements, boxing a packed FLAT row into *tmp (freed by
+   the caller), as perl_list_moreutils' mesh does */
+static PerlArray *lu_ref_av(PerlValue *v, PerlArray **tmp) {
+    *tmp = NULL;
+    if (!v) return NULL;
+    perl_promote_ref_array(v);
+    if (v->tag == PERL_FLAT_ARRAY) {
+        long long ne = v->matchpos;
+        PerlArray *t = perl_anon_array_new();
+        double *d = (double *)v->pval;
+        for (long long j = 0; j < ne; j++) {
+            if (!d) { perl_array_push_nc(t, perl_alloc_undef()); continue; }
+            PerlValue *b = flat_elem_box(d[j], flat_elem_int_bits(v, j) != 0);
+            perl_array_push(t, b);
+            perl_free(b);
+        }
+        *tmp = t;
+        return t;
+    }
+    return v->tag == PERL_REF_ARRAY ? (PerlArray *)v->pval : NULL;
+}
+static PerlValue *lu_pair_ref(PerlValue *k, PerlValue *v) {
+    PerlArray *p = perl_anon_array_new();
+    perl_array_push(p, k ? k : perl_ro_undef());
+    perl_array_push(p, v ? v : perl_ro_undef());
+    PerlValue *ref = perl_ref_array(p);
+    PerlValue *cls = perl_alloc_string("List::Util::_Pair");
+    PerlValue *b = perl_bless(ref, cls);
+    perl_free(cls);
+    if (b != ref) { perl_free(ref); return b; }
+    return ref;
+}
+PerlValue *perl_list_util(const char *name, PerlArray *args, int warnMisc,
+                          const char *file, int line) {
+    const char *bare = name;
+    const char *sc = strrchr(name, ':');
+    if (sc && sc > name && *(sc - 1) == ':') bare = sc + 1;
+    int wa = perl_current_wantarray_ctx();
+    long long n = args ? args->len : 0;
+    PerlValue **el = args ? args->elems : NULL;
+    if (warnMisc && !strncmp(bare, "pair", 4)) {
+        int isBlock = !strcmp(bare, "pairmap") || !strcmp(bare, "pairgrep") ||
+                      !strcmp(bare, "pairfirst");
+        long long items = isBlock ? n - 1 : n;
+        if (items % 2) {
+            char msg[96];
+            snprintf(msg, sizeof msg, "Odd number of elements in %s", bare);
+            perl_warn_msg(msg, file, line);
+        }
+    }
+    PerlArray *out = perl_anon_array_new();
+#define LU_LIST() return wa ? perl_array_to_list_return(out) : (perl_array_free(out), perl_alloc_int(0))
+    if (!strcmp(bare, "maxstr") || !strcmp(bare, "minstr")) {
+        int mx = bare[1] == 'a';
+        PerlValue *best = NULL;
+        for (long long i = 0; i < n; i++)
+            if (!best || (mx ? perl_str_cmp_pv(el[i], best) > 0 : perl_str_cmp_pv(el[i], best) < 0))
+                best = el[i];
+        perl_array_free(out);
+        return best ? perl_clone(best) : perl_alloc_undef();
+    }
+    if (!strcmp(bare, "sum0") || !strcmp(bare, "product")) {
+        int prod = bare[0] == 'p';
+        perl_array_free(out);
+        if (!prod) {
+            if (n == 0) return perl_alloc_int(0);
+            return perl_sum_list(args);
+        }
+        PerlValue *acc = perl_alloc_int(1);
+        for (long long i = 0; i < n; i++) {
+            PerlValue *t = perl_mul(acc, el[i]);
+            perl_free(acc);
+            acc = t;
+        }
+        return acc;
+    }
+    if (!strcmp(bare, "shuffle") || !strcmp(bare, "sample")) {
+        long long start = 0, want = n;
+        if (bare[1] == 'a') {   /* sample COUNT, LIST */
+            want = n > 0 ? perl_to_int(el[0]) : 0;
+            start = 1;
+        }
+        long long m = n - start;
+        PerlValue **tmp = malloc(sizeof(PerlValue *) * (size_t)(m > 0 ? m : 1));
+        for (long long i = 0; i < m; i++) tmp[i] = el[start + i];
+        for (long long i = m - 1; i > 0; i--) {
+            long long j = (long long)((double)rand() / ((double)RAND_MAX + 1.0) * (double)(i + 1));
+            PerlValue *t = tmp[i]; tmp[i] = tmp[j]; tmp[j] = t;
+        }
+        if (want > m) want = m;
+        if (want < 0) want = 0;
+        for (long long i = 0; i < want; i++) perl_array_push(out, tmp[i]);
+        free(tmp);
+        if (wa) return perl_array_to_list_return(out);
+        long long c = out->len; perl_array_free(out);
+        return perl_alloc_int(c);
+    }
+    if (!strcmp(bare, "uniqnum") || !strcmp(bare, "uniqint") || !strcmp(bare, "uniqstr")) {
+        int mode = bare[4] == 'n' ? 0 : bare[4] == 'i' ? 1 : 2;
+        PerlHash *seen = perl_hash_new();
+        for (long long i = 0; i < n; i++) {
+            char kb[64];
+            const char *key;
+            char *dup = NULL;
+            PerlValue *keep = el[i];
+            PerlValue *iv = NULL;
+            if (mode == 0) {
+                double d = perl_to_float(el[i]);
+                if (d == 0) d = 0;   /* -0 is 0 */
+                if (d == (double)(long long)d && d < 9.2e18 && d > -9.2e18)
+                    snprintf(kb, sizeof kb, "%lld", (long long)d);
+                else
+                    snprintf(kb, sizeof kb, "%.17g", d);
+                key = kb;
+            } else if (mode == 1) {
+                long long v = perl_to_int(el[i]);
+                snprintf(kb, sizeof kb, "%lld", v);
+                key = kb;
+                iv = perl_alloc_int(v);
+                keep = iv;
+            } else {
+                dup = perl_to_string_dup(el[i]);
+                key = dup;
+            }
+            if (!perl_hash_exists_str(seen, key)) {
+                PerlValue *one = perl_alloc_int(1);
+                perl_hash_set_str(seen, key, one);
+                perl_free(one);
+                perl_array_push(out, keep);
+            }
+            if (iv) perl_free(iv);
+            free(dup);
+        }
+        perl_hash_free(seen);
+        if (wa) return perl_array_to_list_return(out);
+        long long c = out->len; perl_array_free(out);
+        return perl_alloc_int(c);
+    }
+    if (!strcmp(bare, "pairs") || !strcmp(bare, "pairkeys") || !strcmp(bare, "pairvalues")) {
+        for (long long i = 0; i < n; i += 2) {
+            PerlValue *k = el[i], *v = i + 1 < n ? el[i + 1] : NULL;
+            if (bare[4] == 's') perl_array_push_nc(out, lu_pair_ref(k, v));
+            else if (bare[4] == 'k') perl_array_push(out, k);
+            else perl_array_push(out, v ? v : perl_ro_undef());
+        }
+        if (wa) return perl_array_to_list_return(out);
+        long long c = out->len; perl_array_free(out);
+        return perl_alloc_int(c);
+    }
+    if (!strcmp(bare, "unpairs")) {
+        for (long long i = 0; i < n; i++) {
+            PerlArray *tmp;
+            PerlArray *p = lu_ref_av(el[i], &tmp);
+            long long len = p ? p->len : 0;
+            perl_array_push(out, len > 0 ? p->elems[0] : perl_ro_undef());
+            perl_array_push(out, len > 1 ? p->elems[1] : perl_ro_undef());
+            if (tmp) perl_array_free(tmp);
+        }
+        LU_LIST();
+    }
+    if (!strcmp(bare, "head") || !strcmp(bare, "tail")) {
+        long long size = n > 0 ? perl_to_int(el[0]) : 0, m = n - 1;
+        long long cnt = size >= 0 ? (size < m ? size : m) : (m + size > 0 ? m + size : 0);
+        long long from = bare[0] == 'h' ? 1 : 1 + (m - cnt);
+        for (long long i = 0; i < cnt; i++) perl_array_push(out, el[from + i]);
+        if (wa) return perl_array_to_list_return(out);
+        PerlValue *last = out->len ? perl_clone(out->elems[out->len - 1]) : perl_alloc_undef();
+        perl_array_free(out);
+        return last;
+    }
+    if (!strcmp(bare, "zip") || !strcmp(bare, "mesh") || !strcmp(bare, "zip_longest") ||
+        !strcmp(bare, "zip_shortest") || !strcmp(bare, "mesh_longest") ||
+        !strcmp(bare, "mesh_shortest")) {
+        int shortest = strstr(bare, "shortest") != NULL;
+        int flat = bare[0] == 'm';
+        long long len = -1;
+        PerlArray **avs = calloc((size_t)(n > 0 ? n : 1), sizeof(PerlArray *));
+        PerlArray **tmps = calloc((size_t)(n > 0 ? n : 1), sizeof(PerlArray *));
+        for (long long i = 0; i < n; i++) {
+            avs[i] = lu_ref_av(el[i], &tmps[i]);
+            long long l = avs[i] ? avs[i]->len : 0;
+            if (len < 0) len = l;
+            else if (shortest ? l < len : l > len) len = l;
+        }
+        if (len < 0) len = 0;
+        for (long long j = 0; j < len; j++) {
+            PerlArray *row = flat ? out : perl_anon_array_new();
+            for (long long i = 0; i < n; i++)
+                perl_array_push(row, avs[i] && j < avs[i]->len ? avs[i]->elems[j] : perl_ro_undef());
+            if (!flat) perl_array_push_nc(out, perl_ref_array(row));
+        }
+        for (long long i = 0; i < n; i++) if (tmps[i]) perl_array_free(tmps[i]);
+        free(avs);
+        free(tmps);
+        if (wa) return perl_array_to_list_return(out);
+        long long c = out->len; perl_array_free(out);
+        return perl_alloc_int(c);
+    }
+    PerlValue *block = n > 0 ? el[0] : NULL;
+    if (!strcmp(bare, "notall")) {
+        int r = 0;
+        for (long long i = 1; i < n && !r; i++) {
+            PerlValue *v = lmu_call_block(block, el[i]);
+            if (!perl_is_true(v)) r = 1;
+            if (v) perl_free(v);
+        }
+        perl_array_free(out);
+        return perl_alloc_bool(r);
+    }
+    if (!strcmp(bare, "reductions")) {
+        if (n > 1) {
+            PerlValue *acc = perl_clone(el[1]);
+            perl_array_push(out, acc);
+            for (long long i = 2; i < n; i++) {
+                PerlValue *v = lu_call_ab(block, acc, el[i], 0);
+                perl_free(acc);
+                acc = v ? v : perl_alloc_undef();
+                perl_array_push(out, acc);
+            }
+            perl_free(acc);
+        }
+        if (wa) return perl_array_to_list_return(out);
+        PerlValue *last = out->len ? perl_clone(out->elems[out->len - 1]) : perl_alloc_undef();
+        perl_array_free(out);
+        return last;
+    }
+    if (!strcmp(bare, "pairmap") || !strcmp(bare, "pairgrep") || !strcmp(bare, "pairfirst")) {
+        int kind = bare[4] == 'm' ? 0 : bare[4] == 'g' ? 1 : 2;
+        long long pairsSeen = 0;
+        for (long long i = 1; i < n; i += 2) {
+            PerlValue *k = el[i], *v = i + 1 < n ? el[i + 1] : NULL;
+            PerlValue *r = lu_call_ab(block, k, v, kind == 0);
+            if (kind == 0) {
+                perl_array_extend_take(out, perl_unwrap_list_return_own(r));
+                continue;
+            }
+            int t = perl_is_true(r);
+            if (r) perl_free(r);
+            if (!t) continue;
+            pairsSeen++;
+            perl_array_push(out, k);
+            perl_array_push(out, v ? v : perl_ro_undef());
+            if (kind == 2) break;
+        }
+        if (wa) return perl_array_to_list_return(out);
+        long long c = kind == 0 ? out->len : kind == 1 ? pairsSeen : (pairsSeen ? 1 : 0);
+        perl_array_free(out);
+        return kind == 2 ? perl_alloc_bool(c != 0) : perl_alloc_int(c);
+    }
+#undef LU_LIST
+    perl_array_free(out);
+    return perl_alloc_undef();
 }
 
 PerlValue *perl_list_moreutils(const char *name, PerlArray *args) {
@@ -21669,8 +21954,8 @@ PerlValue *perl_list_moreutils(const char *name, PerlArray *args) {
         if (a && a->len > n) n = a->len;
         if (b && b->len > n) n = b->len;
         PerlArray *out = perl_anon_array_new();
-        PerlValue *va_cell = perl_get_or_create_global_scalar("main::a");
-        PerlValue *vb_cell = perl_get_or_create_global_scalar("main::b");
+        PerlValue *va_cell = perl_glob_get_scalar("main::a");   /* D299f: the cell $a reads */
+        PerlValue *vb_cell = perl_glob_get_scalar("main::b");
         for (long long i = 0; i < n; i++) {
             perl_assign(va_cell, (a && i < a->len) ? a->elems[i] : perl_alloc_undef());
             perl_assign(vb_cell, (b && i < b->len) ? b->elems[i] : perl_alloc_undef());
