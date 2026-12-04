@@ -5308,13 +5308,17 @@ void perl_array_push_borrow(PerlArray *args, PerlValue *cell) {
 }
 
 /* f(@arr) to an aliasing sub: each element is passed as itself */
+static PerlValue *hash_key_pv(const PerlHashEntry *e);
+static char *hash_key_dup(const PerlValue *key);
+static void hash_key_done(char *ks);
+static __thread int s_key_wide;
 /* D299: f(%h) when f writes @_: keys are copies, values the hash's cells */
 void perl_args_alias_hash(PerlArray *args, PerlHash *h) {
     if (!h) return;
     if (h->tie || h->mu) { perl_array_extend_hash(args, h); return; }
     for (int b = 0; b < PERL_HASH_BUCKETS; b++)
         for (PerlHashEntry *e = h->buckets[b]; e; e = e->next) {
-            perl_array_push_nc(args, perl_alloc_string(e->key));
+            perl_array_push_nc(args, hash_key_pv(e));
             perl_array_push_borrow(args, e->val);
         }
 }
@@ -5671,9 +5675,9 @@ PerlValue *perl_hash_rmw_str(PerlHash *h, const char *key) {
 
 PerlValue *perl_hash_rmw_sv(PerlHash *h, PerlValue *key) {
     if (__builtin_expect(!h || !h->mu || h->tie, 1)) return perl_hash_lvalue_sv(h, key);
-    char *ks = perl_to_string_dup(key);
+    char *ks = hash_key_dup(key);
     PerlValue *c = perl_hash_rmw_str(h, ks);
-    free(ks);
+    hash_key_done(ks);
     return c;
 }
 
@@ -5799,7 +5803,7 @@ void perl_array_extend_from(PerlArray *dst, PerlArray *src, long long start) {
     }
     for (int i = 0; i < PERL_HASH_BUCKETS; i++) {
         for (PerlHashEntry *e = h->buckets[i]; e; e = e->next) {
-            PerlValue *kv = perl_alloc_string(e->key);
+            PerlValue *kv = hash_key_pv(e);
             perl_array_push(dst, kv);
             perl_free(kv);
             perl_array_push(dst, e->val);
@@ -5831,14 +5835,12 @@ void perl_array_push_list_or_scalar(PerlArray *dst, PerlValue *pv) {
     }
 }
 
+static int perl_str_cmp_pv(const PerlValue *a, const PerlValue *b);
 static int cmp_str_pv(const void *a, const void *b) {
     /* D85: NUL-safe default-sort comparator. */
     long long la, lb;
-    char *sa = perl_to_string_dup_len(*(PerlValue **)a, &la);
-    char *sb = perl_to_string_dup_len(*(PerlValue **)b, &lb);
-    int r = perl_strcmp_len(sa, la, sb, lb);
-    free(sa); free(sb);
-    return r;
+    (void)la; (void)lb;
+    return perl_str_cmp_pv(*(PerlValue **)a, *(PerlValue **)b);   /* D299b: by character */
 }
 
 void perl_array_sort_str(PerlArray *a) {
@@ -6587,23 +6589,85 @@ static void hu_check_write(const PerlHash *h, const char *key, const PerlHashEnt
         hu_die_readonly();
 }
 
+/* D299b: hash keys are byte strings. A key with the UTF-8 flag whose
+   characters all fit in Latin-1 is the same key as its Latin-1 bytes (perl
+   downgrades it); one with a character > 0xFF keeps its UTF-8 bytes and is
+   a "wide" key, distinct from the same raw bytes, returned flagged by keys.
+   hash_key_dup sets s_key_wide for the lookup or insert that follows;
+   hash_key_done frees the key and clears it (C-string callers see 0). */
+static char *hash_key_dup(const PerlValue *key) {
+    long long n;
+    char *s = perl_to_string_dup_len(key, &n);
+    s_key_wide = 0;
+    if (!key || key->tag != PERL_STRING || !(key->flags & PV_FLAG_UTF8)) return s;
+    long long i = 0;
+    while (i < n && (unsigned char)s[i] < 0x80) i++;
+    if (i == n) return s;                       /* ASCII: same bytes */
+    /* decode; downgrade in place if every character is <= 0xFF */
+    long long j = i;
+    for (long long k = i; k < n; ) {
+        unsigned char c = (unsigned char)s[k];
+        if (c < 0x80) { s[j++] = (char)c; k++; continue; }
+        if ((c == 0xC2 || c == 0xC3) && k + 1 < n &&
+            ((unsigned char)s[k + 1] & 0xC0) == 0x80) {
+            s[j++] = (char)(((c & 0x1F) << 6) | ((unsigned char)s[k + 1] & 0x3F));
+            k += 2;
+            continue;
+        }
+        /* a wider character: keep the original UTF-8 bytes */
+        free(s);
+        s_key_wide = 1;
+        return perl_to_string_dup(key);
+    }
+    s[j] = 0;
+    s_key_wide = 2;                /* downgraded: keys returns it flagged */
+    return s;
+}
+static void hash_key_done(char *ks) {
+    free(ks);
+    s_key_wide = 0;
+}
+/* A key as a Perl string: wide keys come back with the UTF-8 flag. */
+static PerlValue *hash_key_pv(const PerlHashEntry *e) {
+    const char *k = e->key ? e->key : "";
+    if (e->wide == 2) {            /* Latin-1 bytes, last stored flagged */
+        size_t n = strlen(k), hi = 0;
+        for (size_t i = 0; i < n; i++) if ((unsigned char)k[i] >= 0x80) hi++;
+        char *u = malloc(n + hi + 1);
+        size_t j = 0;
+        for (size_t i = 0; i < n; i++) {
+            unsigned char c = (unsigned char)k[i];
+            if (c < 0x80) u[j++] = (char)c;
+            else { u[j++] = (char)(0xC0 | (c >> 6)); u[j++] = (char)(0x80 | (c & 0x3F)); }
+        }
+        PerlValue *r = perl_alloc_string_len(u, (long long)j);
+        free(u);
+        r->flags |= PV_FLAG_UTF8;
+        return r;
+    }
+    PerlValue *r = perl_alloc_string(k);
+    if (e->wide == 1) r->flags |= PV_FLAG_UTF8;
+    return r;
+}
+/* the same key: equal bytes, and both wide or both not */
+#define HASH_KEY_WIDE_EQ(e) (((e)->wide == 1) == (s_key_wide == 1))
 static PerlHashEntry *hash_find(PerlHash *h, const char *key) {
     unsigned int b = hash_str(key);
     for (PerlHashEntry *e = h->buckets[b]; e; e = e->next)
-        if (strcmp(e->key, key) == 0) return e;
+        if (strcmp(e->key, key) == 0 && HASH_KEY_WIDE_EQ(e)) return e;
     return NULL;
 }
 
 static PerlValue * perl_hash_get_sv__nolock(PerlHash *h, PerlValue *key) {
-    char *ks = perl_to_string_dup(key);
+    char *ks = hash_key_dup(key);
     if (__builtin_expect(h->tie != NULL, 0)) {
         PerlValue *r = tie_call_key(h->tie->obj, "FETCH", ks, NULL);
-        free(ks);
+        hash_key_done(ks);
         return r;
     }
     if (h->lock) hu_check_read(h, ks);
     PerlHashEntry *e = hash_find(h, ks);
-    free(ks);
+    hash_key_done(ks);
     return e ? perl_clone(e->val) : perl_alloc_undef();
 }
 
@@ -6621,10 +6685,10 @@ PerlValue * perl_hash_get_sv(PerlHash *h, PerlValue *key) {
 /* Borrow-read: returns raw pointer into hash bucket (no clone, no alloc).
  * Valid until the hash is next modified. Never call perl_free on the result. */
 HOTX PerlValue *perl_hash_get_sv_ref(PerlHash *h, PerlValue *key) {
-    char *ks = perl_to_string_dup(key);
+    char *ks = hash_key_dup(key);
     if (__builtin_expect(h->tie != NULL, 0)) {
         PerlValue *c = tie_hv_fetch_cell(h, ks);
-        free(ks);
+        hash_key_done(ks);
         return c;
     }
     if (__builtin_expect(h->mu != NULL, 0)) {   /* D297 */
@@ -6632,12 +6696,12 @@ HOTX PerlValue *perl_hash_get_sv_ref(PerlHash *h, PerlValue *key) {
         PerlHashEntry *e = hash_find(h, ks);
         PerlValue *c = shared_ring_copy(e ? e->val : NULL);
         pthread_mutex_unlock(h->mu);
-        free(ks);
+        hash_key_done(ks);
         return c;
     }
     if (h->lock) hu_check_read(h, ks);
     PerlHashEntry *e = hash_find(h, ks);
-    free(ks);
+    hash_key_done(ks);
     return e ? e->val : &pv_undef_sentinel_;
 }
 
@@ -6671,25 +6735,28 @@ HOTX PerlValue *perl_hash_get_str_ref(PerlHash *h, const char *key) {
 }
 
 static void perl_hash_set_sv__nolock(PerlHash *h, PerlValue *key, PerlValue *val) {
-    char *ks = perl_to_string_dup(key);
+    char *ks = hash_key_dup(key);
     if (__builtin_expect(h->tie != NULL, 0)) {
         perl_free(tie_call_key(h->tie->obj, "STORE", ks, val));
-        free(ks);
+        hash_key_done(ks);
         return;
     }
     unsigned int b = hash_str(ks);
     PerlHashEntry *e = hash_find(h, ks);
     if (h->lock) hu_check_write(h, ks, e);
     if (e) {
+        e->wide = s_key_wide;    /* D299b: a store sets the key's form */
         /* Self-assignment ($h{k} = $h{k}) must be a no-op — see the
            identical fix/comment in perl_array_set. */
         if (e->val != val) {
             perl_free(e->val);
             e->val = perl_clone(val);
         }
-        free(ks);
+        hash_key_done(ks);
     } else {
         PerlHashEntry *ne = malloc(sizeof *ne);
+        ne->wide = s_key_wide;
+        s_key_wide = 0;
         ne->key  = ks;
         ne->val  = perl_clone(val);
         ne->next = h->buckets[b];
@@ -6697,7 +6764,7 @@ static void perl_hash_set_sv__nolock(PerlHash *h, PerlValue *key, PerlValue *val
         h->size++;
     }
     if (h == s_sig_hash) {
-        char *k2 = perl_to_string_dup(key);
+        char *k2 = hash_key_dup(key);
         PerlHashEntry *got = hash_find(h, k2);
         if (got) perl_sig_install(got->key, got->val);
         free(k2);
@@ -6724,6 +6791,7 @@ static void perl_hash_set_str__nolock(PerlHash *h, const char *key, PerlValue *v
     PerlHashEntry *e = hash_find(h, key);
     if (h->lock) hu_check_write(h, key, e);
     if (e) {
+        e->wide = s_key_wide;    /* D299b: a store sets the key's form */
         /* Self-assignment ($h{k} = $h{k}) must be a no-op — see the
            identical fix/comment in perl_array_set. */
         if (e->val != val) {
@@ -6732,6 +6800,7 @@ static void perl_hash_set_str__nolock(PerlHash *h, const char *key, PerlValue *v
         }
     } else {
         PerlHashEntry *ne = malloc(sizeof *ne);
+        ne->wide = s_key_wide;
         ne->key  = strdup(key);
         ne->val  = perl_clone(val);
         ne->next = h->buckets[b];
@@ -6760,14 +6829,14 @@ static int tie_hv_exists(PerlHash *h, const char *key) {
 }
 
 static int perl_hash_exists_sv__nolock(PerlHash *h, PerlValue *key) {
-    char *ks = perl_to_string_dup(key);
+    char *ks = hash_key_dup(key);
     if (__builtin_expect(h->tie != NULL, 0)) {
         int t = tie_hv_exists(h, ks);
-        free(ks);
+        hash_key_done(ks);
         return t;
     }
     int r = hash_find(h, ks) != NULL;
-    free(ks);
+    hash_key_done(ks);
     return r;
 }
 
@@ -6808,6 +6877,7 @@ static PerlValue * perl_hash_lvalue_str__nolock(PerlHash *h, const char *key) {
     PerlValue *v = perl_alloc_undef();
     unsigned int b = hash_str(key);
     PerlHashEntry *ne = malloc(sizeof *ne);
+    ne->wide = s_key_wide;
     ne->key = strdup(key); ne->val = v;
     ne->next = h->buckets[b]; h->buckets[b] = ne; h->size++;
     return v;
@@ -6825,9 +6895,9 @@ PerlValue * perl_hash_lvalue_str(PerlHash *h, const char *key) {
 }
 
 static PerlValue * perl_hash_lvalue_sv__nolock(PerlHash *h, PerlValue *key) {
-    char *ks = perl_to_string_dup(key);
+    char *ks = hash_key_dup(key);
     PerlValue *r = perl_hash_lvalue_str(h, ks);
-    free(ks); return r;
+    hash_key_done(ks); return r;
 }
 
 /* D297: one operation on a `: shared` container is atomic */
@@ -6888,21 +6958,22 @@ PerlHash *perl_hash_autoviv_hash(PerlHash *h, const char *key) {
     PerlValue *ref  = perl_ref_hash(inner);
     unsigned int b  = hash_str(key);
     PerlHashEntry *ne = malloc(sizeof *ne);
+    ne->wide = s_key_wide;
     ne->key  = strdup(key); ne->val = ref;
     ne->next = h->buckets[b]; h->buckets[b] = ne; h->size++;
     return inner;
 }
 
 PerlHash *perl_hash_autoviv_hash_sv(PerlHash *h, PerlValue *key) {
-    char *ks = perl_to_string_dup(key);
+    char *ks = hash_key_dup(key);
     PerlHash *r = perl_hash_autoviv_hash(h, ks);
-    free(ks); return r;
+    hash_key_done(ks); return r;
 }
 
 PerlArray *perl_hash_autoviv_array_sv(PerlHash *h, PerlValue *key) {
-    char *ks = perl_to_string_dup(key);
+    char *ks = hash_key_dup(key);
     PerlArray *r = perl_hash_autoviv_array(h, ks);
-    free(ks); return r;
+    hash_key_done(ks); return r;
 }
 
 /* Ensure $h{key} holds an array ref; create one if missing/undef. */
@@ -6954,6 +7025,7 @@ PerlArray *perl_hash_autoviv_array(PerlHash *h, const char *key) {
     PerlValue *ref   = perl_ref_array(inner);
     unsigned int b   = hash_str(key);
     PerlHashEntry *ne = malloc(sizeof *ne);
+    ne->wide = s_key_wide;
     ne->key  = strdup(key); ne->val = ref;
     ne->next = h->buckets[b]; h->buckets[b] = ne; h->size++;
     return inner;
@@ -7077,6 +7149,7 @@ PerlArray *perl_hash_autoviv_array_idx(PerlHash *parent, const char *key) {
     } else {
         unsigned int b = hash_str(key);
         PerlHashEntry *ne = malloc(sizeof *ne);
+        ne->wide = s_key_wide;
         ne->key  = strdup(key); ne->val = ref;
         ne->next = parent->buckets[b]; parent->buckets[b] = ne;
         parent->size++;
@@ -7086,9 +7159,9 @@ PerlArray *perl_hash_autoviv_array_idx(PerlHash *parent, const char *key) {
 
 /* PerlValue*-key variant: stringifies the key before delegating. */
 PerlArray *perl_hash_autoviv_array_idx_sv(PerlHash *parent, PerlValue *key_pv) {
-    char *ks = perl_to_string_dup(key_pv);
+    char *ks = hash_key_dup(key_pv);
     PerlArray *ret = perl_hash_autoviv_array_idx(parent, ks);
-    free(ks);
+    hash_key_done(ks);
     return ret;
 }
 
@@ -7199,6 +7272,7 @@ PerlHash *perl_hash_autoviv_hash_idx(PerlHash *parent, const char *key) {
     } else {
         unsigned int b = hash_str(key);
         PerlHashEntry *ne = malloc(sizeof *ne);
+        ne->wide = s_key_wide;
         ne->key  = strdup(key); ne->val = ref;
         ne->next = parent->buckets[b]; parent->buckets[b] = ne;
         parent->size++;
@@ -7278,15 +7352,15 @@ static void perl_hash_assign_slice__nolock(PerlHash *h, PerlArray *keys, PerlArr
        unchanged (real Hash::Util: `@h{qw(a c)} = ...` on a lock_keys hash
        does not write the legal keys before dying on the illegal one). */
     for (long long i = 0; i < n; i++) {
-        char *key = perl_to_string_dup(keys->elems[i]);
+        char *key = hash_key_dup(keys->elems[i]);
         PerlHashEntry *e = hash_find(h, key);
         if (h->lock) hu_check_write(h, key, e);
-        free(key);
+        hash_key_done(key);
     }
     for (long long i = 0; i < n; i++) {
-        char *key = perl_to_string_dup(keys->elems[i]);
+        char *key = hash_key_dup(keys->elems[i]);
         perl_hash_set_str(h, key, vals->elems[i]);
-        free(key);
+        hash_key_done(key);
     }
 }
 
@@ -7327,7 +7401,7 @@ static PerlValue * perl_hash_delete_str__nolock(PerlHash *h, const char *key) {
     PerlHashEntry **pp = &h->buckets[b];
     while (*pp) {
         PerlHashEntry *e = *pp;
-        if (strcmp(e->key, key) == 0) {
+        if (strcmp(e->key, key) == 0 && HASH_KEY_WIDE_EQ(e)) {
             *pp = e->next;
             PerlValue *v = e->val;
             free(e->key); free(e);
@@ -7351,27 +7425,27 @@ PerlValue * perl_hash_delete_str(PerlHash *h, const char *key) {
 }
 
 static PerlValue * perl_hash_delete_sv__nolock(PerlHash *h, PerlValue *key) {
-    char *ks = perl_to_string_dup(key);
+    char *ks = hash_key_dup(key);
     if (__builtin_expect(h->tie != NULL, 0)) {
         PerlValue *r = tie_call_key(h->tie->obj, "DELETE", ks, NULL);
-        free(ks);
+        hash_key_done(ks);
         return r;
     }
     unsigned int b = hash_str(ks);
     PerlHashEntry **pp = &h->buckets[b];
     while (*pp) {
         PerlHashEntry *e = *pp;
-        if (strcmp(e->key, ks) == 0) {
+        if (strcmp(e->key, ks) == 0 && HASH_KEY_WIDE_EQ(e)) {
             *pp = e->next;
             PerlValue *v = e->val;
             free(e->key); free(e);
             h->size--;
-            free(ks);
+            hash_key_done(ks);
             return v;
         }
         pp = &e->next;
     }
-    free(ks);
+    hash_key_done(ks);
     return perl_alloc_undef();
 }
 
@@ -7391,7 +7465,7 @@ static PerlArray * perl_hash_keys__nolock(PerlHash *h) {
     PerlArray *a = perl_array_new();
     for (int i = 0; i < PERL_HASH_BUCKETS; i++) {
         for (PerlHashEntry *e = h->buckets[i]; e; e = e->next) {
-            PerlValue *kv = perl_alloc_string(e->key);
+            PerlValue *kv = hash_key_pv(e);
             perl_array_push(a, kv);
             perl_free(kv);
         }
@@ -7926,7 +8000,9 @@ static PerlValue *shared_clone_rec(const PerlValue *v, SharedCloneMap *m) {
         for (int b = 0; src && b < PERL_HASH_BUCKETS; b++)
             for (PerlHashEntry *e = src->buckets[b]; e; e = e->next) {
                 PerlValue *c = shared_clone_rec(e->val, m);
+                s_key_wide = e->wide;
                 perl_hash_set_str(dst, e->key, c);
+                s_key_wide = 0;
                 perl_free(c);
             }
     } else {
@@ -10317,9 +10393,7 @@ PerlArray *perl_hash_pairs_array(PerlValue *pv) {
     if (!hv) return out;
     for (int b = 0; b < PERL_HASH_BUCKETS; b++) {
         for (PerlHashEntry *e = hv->buckets[b]; e; e = e->next) {
-            perl_array_push_nc(out,
-                perl_alloc_string_len(e->key ? e->key : "",
-                                      (long long)(e->key ? strlen(e->key) : 0)));
+            perl_array_push_nc(out, hash_key_pv(e));
             perl_array_push(out, e->val);
         }
     }
@@ -11225,7 +11299,9 @@ static PerlValue *storable_clone_container(struct DCloneCtx *ctx,
             for (PerlHashEntry *e = src->buckets[b]; e; e = e->next) {
                 int owned = 1;
                 PerlValue *cl = storable_dclone_pv(ctx, e->val, &owned);
+                s_key_wide = e->wide;
                 perl_hash_set_str(dstHash, e->key, cl);
+                s_key_wide = 0;
                 if (owned) perl_free(cl);
             }
         }
@@ -13779,9 +13855,8 @@ static int cmp_num_desc(const void *a, const void *b) { return cmp_num_asc(b, a)
 static int cmp_str_asc(const void *a, const void *b) {
     /* D85: NUL-safe. */
     long long la, lb;
-    char *sa = perl_to_string_dup_len(*(PerlValue**)a, &la);
-    char *sb = perl_to_string_dup_len(*(PerlValue**)b, &lb);
-    int r = perl_strcmp_len(sa, la, sb, lb); free(sa); free(sb); return r;
+    (void)la; (void)lb;
+    return perl_str_cmp_pv(*(PerlValue**)a, *(PerlValue**)b);   /* D299b: by character */
 }
 static int cmp_str_desc(const void *a, const void *b) { return cmp_str_asc(b, a); }
 
@@ -19930,8 +20005,11 @@ PerlValue *perl_csv_new(PerlValue *class_pv, PerlValue *opts) {
     if (opts && opts->tag == PERL_REF_HASH && opts->pval) {
         PerlHash *oh = (PerlHash *)opts->pval;
         for (int b = 0; b < PERL_HASH_BUCKETS; b++)
-            for (PerlHashEntry *e = oh->buckets[b]; e; e = e->next)
+            for (PerlHashEntry *e = oh->buckets[b]; e; e = e->next) {
+                s_key_wide = e->wide;
                 perl_hash_set_str(h, e->key, e->val);
+                s_key_wide = 0;
+            }
     }
     PerlValue *r = perl_ref_hash(h);
     r->blessed_class = strdup(class_pv && class_pv->sval ? class_pv->sval : "Text::CSV_PP");
@@ -22182,7 +22260,7 @@ PerlArray *perl_each_hash(PerlHash *h) {
         int pos = 0;
         while (e) {
             if (pos >= skip) {
-                perl_array_push_nc(out, perl_alloc_string(e->key));
+                perl_array_push_nc(out, hash_key_pv(e));
                 perl_array_push_nc(out, perl_clone(e->val));
                 if (e->next) {
                     iters[idx].bucket = b;

@@ -435,6 +435,7 @@ typedef struct PerlHashEntry {
     char                *key;
     PerlValue           *val;
     struct PerlHashEntry *next;
+    int                  wide;  /* D299b: key has characters > 0xFF (UTF-8 bytes, flagged) */
 } PerlHashEntry;
 
 /* Hash::Util's lock_keys()/lock_keys_plus(): the set of key names allowed

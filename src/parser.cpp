@@ -115,9 +115,46 @@ NodeList Parser::parseExprListFromTokens(std::vector<Token> tokens) {
     return args;
 }
 
+/* D299b: a character string's internal form is UTF-8. An escape below
+   0x100 (`\x{e9}`) left a raw byte next to the source's UTF-8 (`use utf8`)
+   or a wide escape: a byte that does not start a valid UTF-8 sequence is
+   that Latin-1 character, re-encoded. */
+static std::string normalizeCharString(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        int len = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3
+                : (c & 0xF8) == 0xF0 ? 4 : 0;
+        bool ok = len > 0 && i + len <= n && !(len == 2 && c < 0xC2);
+        for (int k = 1; ok && k < len; k++)
+            if (((unsigned char)s[i + k] & 0xC0) != 0x80) ok = false;
+        if (ok) { out.append(s, i, (size_t)len); i += (size_t)len; continue; }
+        out += (char)(0xC0 | (c >> 6));
+        out += (char)(0x80 | (c & 0x3F));
+        i++;
+    }
+    return out;
+}
+
 NodePtr Parser::litStr(std::string s, int line) {
-    auto n = makeStr(std::move(s), line);
-    if (utf8Enabled_ || strWide_) n->ival = 1;
+    bool chars = utf8Enabled_ || strWide_;
+    if (chars && !strWide_) {
+        /* `use utf8` with only escape bytes >= 0x80 (`"\x{e9}"`, no UTF-8
+           source characters): a byte string, as in perl */
+        bool high = false, multi = false;
+        for (size_t i = 0; i < s.size(); i++) {
+            unsigned char c = (unsigned char)s[i];
+            if (c < 0x80) continue;
+            high = true;
+            if (c >= 0xC2 && c <= 0xF4 && i + 1 < s.size() &&
+                ((unsigned char)s[i + 1] & 0xC0) == 0x80) multi = true;
+        }
+        if (high && !multi) return makeStr(std::move(s), line);
+    }
+    auto n = makeStr(chars ? normalizeCharString(s) : std::move(s), line);
+    if (chars) n->ival = 1;
     return n;
 }
 
@@ -3593,10 +3630,15 @@ NodePtr Parser::parsePrimary() {
            NOT taking the string-key shortcut here. */
         if (cur().kind != TK::IDENT && inKeyBuiltinFollowedByArg()) {
             /* fall through to keyword handling below */
+        } else if (cur().kind == TK::IDENT && pos_ + 1 < toks_.size() &&
+                   (toks_[pos_ + 1].kind == TK::LPAREN || toks_[pos_ + 1].kind == TK::ARROW ||
+                    (toks_[pos_ + 1].kind == TK::COLON && pos_ + 2 < toks_.size() &&
+                     toks_[pos_ + 2].kind == TK::COLON))) {
+            /* D299b: `$h{f(...)}` / `$h{Class->m}` is an expression, not a key */
         } else {
             std::string key = cur().text;
             advance();
-            return makeStr(key, line);
+            return litStr(key, line)   /* D299b: a `use utf8` bareword is characters */;
         }
     }
     /* D136 (part 1): bareword before a fat comma (=>) auto-quotes to a
@@ -3658,7 +3700,7 @@ NodePtr Parser::parsePrimary() {
         1) {
         std::string key = cur().text;
         advance();          /* the bareword */
-        return makeStr(key, line);
+        return litStr(key, line)   /* D299b: a `use utf8` bareword is characters */;
     }
 
     /* D191: our/my as an assignment term (`our $a = our $b = 7`).
@@ -6677,7 +6719,7 @@ NodePtr Parser::parseSubscriptGroup(const std::string &raw, size_t &i, int line,
                 } else if (part.empty()) {
                     group.push_back(makeStr("", line));
                 } else {
-                    group.push_back(makeStr(stripInterpKeyQuotes(part), line));
+                    group.push_back(litStr(stripInterpKeyQuotes(part), line));
                 }
                 if (e >= inner.size()) break;
                 b = e + 1;
@@ -6807,7 +6849,7 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line) {
                 if (i < raw.size()) i++; /* skip } */
                 auto n = std::make_unique<Node>();
                 n->kind = NK::HashElem; n->name = "+";
-                n->left = makeStr(key, line); n->line = line;
+                n->left = litStr(key, line); n->line = line;
                 parts.push_back(std::move(n));
                 continue;
             }
@@ -7085,7 +7127,7 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line) {
                              Lexer kl(key_s); auto ktoks = kl.tokenize();
                              keyExpr = Parser::parseExprFromTokens(std::move(ktoks));
                          } else {
-                             keyExpr = makeStr(stripInterpKeyQuotes(key_s), line);
+                             keyExpr = litStr(stripInterpKeyQuotes(key_s), line);
                          }
                          if (!arrowSeenQ && !haveSubscriptQ) {
                              auto n = std::make_unique<Node>(); n->kind = NK::HashElem;
@@ -7185,7 +7227,7 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line) {
                             Lexer kl(key_s); auto ktoks = kl.tokenize();
                             keyExpr = Parser::parseExprFromTokens(std::move(ktoks));
                         } else {
-                            keyExpr = makeStr(stripInterpKeyQuotes(key_s), line);
+                            keyExpr = litStr(stripInterpKeyQuotes(key_s), line);
                         }
                         if (!arrowSeenQ && !haveSubscriptQ) {
                             auto n = std::make_unique<Node>(); n->kind = NK::HashElem;
@@ -7275,7 +7317,7 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line) {
                         Lexer kl(key_s); auto ktoks = kl.tokenize();
                         keyExpr = Parser::parseExprFromTokens(std::move(ktoks));
                     } else {
-                        keyExpr = makeStr(stripInterpKeyQuotes(key_s), line);
+                        keyExpr = litStr(stripInterpKeyQuotes(key_s), line);
                     }
                     if (!arrowSeen && !haveSubscript) {
                         /* first subscript, no "->": plain $hash{key} */

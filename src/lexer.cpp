@@ -275,10 +275,11 @@ Token Lexer::readIdent() {
        `while (... || peek()==':')` turned `$y:"str"` into IDENT "y:"
        and ate the ternary colon. */
     size_t start = pos_;
-    while (isalnum((unsigned char)peek()) || peek() == '_') pos_++;
+    /* D299b: a non-ASCII (UTF-8) byte continues an identifier (`café`) */
+    while (isalnum((unsigned char)peek()) || peek() == '_' || (unsigned char)peek() >= 0x80) pos_++;
     while (peek() == ':' && peek(1) == ':') {
         pos_ += 2;
-        while (isalnum((unsigned char)peek()) || peek() == '_') pos_++;
+        while (isalnum((unsigned char)peek()) || peek() == '_' || (unsigned char)peek() >= 0x80) pos_++;
     }
     std::string text = src_.substr(start, pos_ - start);
     auto it = KEYWORDS.find(text);
@@ -1094,8 +1095,8 @@ std::vector<Token> Lexer::tokenize() {
             }
         }
 
-        /* identifiers and keywords */
-        if (isalpha(c) || c == '_') {
+        /* identifiers and keywords (D299b: a UTF-8 letter starts one too) */
+        if (isalpha(c) || c == '_' || (unsigned char)c >= 0x80) {
             Token t = readIdent();
             /* __END__ / __DATA__: stop the program; remaining text is <DATA>.
                In the main file both tokens create the DATA handle (perlmod). */

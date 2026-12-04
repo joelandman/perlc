@@ -255,6 +255,31 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D299b (2026-12-03): hash keys and the UTF-8 flag.** A key with the
+UTF-8 flag and the same characters without it were different keys
+(`$h{decode_utf8("caf\xc3\xa9")}` missed `$h{"caf\x{e9}"}`). Every key
+that comes from a Perl value now goes through `hash_key_dup`: a flagged
+key whose characters all fit in Latin-1 is stored as those bytes (perl
+downgrades it); one with a wider character keeps its UTF-8 bytes and is a
+"wide" key, distinct from the same raw bytes. The entry records the form
+of its latest store (`PerlHashEntry.wide`: bytes / wide / downgraded), so
+`keys`, `each` and list flattening return the key flagged exactly when
+perl does; deep copies (`dclone`, `shared_clone`) keep it. Found along
+the way:
+- under `use utf8`, `"\x{e9}"` was a flagged string holding the invalid
+  byte E9 (not `eq` to `"é"`): a flagged literal is normalized to UTF-8,
+  and one whose only high bytes are escapes stays a byte string, as in
+  perl;
+- a `use utf8` bareword was cut at its first non-ASCII byte (`café`),
+  and could not start with one (`é => 1`); literal and bareword keys
+  under `use utf8` (also inside interpolated strings) are characters;
+- `$h{f(...)}`, `$h{Class->m}` were taken as the string key `f`;
+- the default `sort` and `sort { $a cmp $b }` compared bytes across UTF-8
+  flags (now by character, as `cmp` since D299).
+Tests: `tests/hash_key_utf8_{smoke,deep}.pl`. With D299b: `make test-all`
+903/903 (+ markers), `make test-opt2` 903/903, `make bench-regress` PASS,
+TSan clean (setarch -R), `tools/asan_sweep.sh` clean.
+
 **D299 (2026-12-03): the remaining open items, and what they exposed.**
 - A `die` that unwinds the scope of an eval-only closure name now runs
   the D298 detach / D290 clear too (cleanup kinds 5/6, pushed right after
@@ -318,9 +343,7 @@ host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
   - A scope released its lexicals in declaration order; perl unwinds in
     reverse. A closure declared after the containers it captures now
     drops them first, so DESTROY runs in perl's order (the D287 leftover).
-- Still open: a hash key with the UTF-8 flag and the same key without it
-  (`$h{decode_utf8("caf\xc3\xa9")}` vs `$h{"caf\x{e9}"}`) are different
-  keys (perl downgrades the first); every key path would have to agree.
+- (A hash key with and without the UTF-8 flag: closed by D299b.)
 Tests: `tests/eval_closure_die_{smoke,deep}.pl`,
 `tests/shared_elem_rmw_{smoke,deep}.pl`, `tests/rmw_ops_{smoke,deep}.pl`,
 `tests/arg_forward_{smoke,deep}.pl`, `tests/nested_named_sub_{smoke,deep}.pl`,

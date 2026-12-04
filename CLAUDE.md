@@ -13,7 +13,7 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
 
 ## Open (2026-12-03)
 
-`make test-all` is 901/901 (and `make test-opt2` 901/901), then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 903/903 (and `make test-opt2` 903/903), then `D271_OK`, `D276_OK`, and `D259_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
@@ -47,10 +47,14 @@ detach, shared-element RMW cannot touch a freed cell, `@_` forwarding /
 in a sub body see its lexicals (first instance), `do { return }` returns,
 statement-temporary leaks in print/printf/split/substr/index/tr/match/
 select, scope exit in reverse order, plus the bugs listed in TESTS.md
-D299). Still open:
+D299), and D299b (hash keys with and without the UTF-8 flag are one key
+when perl's are; `use utf8` literals and barewords). Still open:
 
-- A hash key with the UTF-8 flag and the same characters without it are
-  different keys (perl downgrades the flagged one). Details in TESTS.md.
+- Not open, a design note (D299b): a hash key from a Perl value goes
+  through `hash_key_dup` (Latin-1 downgrade, or a "wide" key), which sets
+  the thread-local `s_key_wide` that `hash_find` and entry creation read;
+  `hash_key_done` clears it. New key paths must use them; C-string keys
+  are bytes (s_key_wide 0). `keys` builds key values with `hash_key_pv`.
 - Not open, a design note (D299): an element read-modify-write (`++`,
   `op=`, `||=`) goes through `perl_hash_rmw_*` / `perl_array_rmw`; for a
   `: shared` container that is a per-thread proxy cell (the tie element

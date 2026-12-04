@@ -4248,6 +4248,11 @@ Value *CodeGen::perlStr(const std::string &s) {
 /* Returns an i8* global string constant if n is a compile-time string literal,
  * otherwise nullptr. Used to bypass PerlValue key creation for hash ops. */
 static llvm::Value *constKeyPtr(const Node &n, llvm::IRBuilder<> &builder) {
+    /* D299b: a non-ASCII `use utf8` literal is a character key: the runtime
+       canonicalizes it (perl_hash_*_sv), not the raw UTF-8 bytes */
+    if (n.kind == NK::StringLit && n.ival)
+        for (unsigned char c : n.sval)
+            if (c >= 0x80) return nullptr;
     if (n.kind == NK::StringLit || n.kind == NK::IntLit)
         return builder.CreateGlobalStringPtr(
             n.kind == NK::IntLit ? std::to_string(n.ival) : n.sval, ".hk");
