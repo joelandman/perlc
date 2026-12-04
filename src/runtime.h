@@ -85,6 +85,11 @@ typedef struct PerlCplxRow {
    26 were both free at read time; 26 is layout-only, never read by
    capture/shared machinery. */
 #define PV_FLAG_PK_LAYOUT         (1u << 26)
+/* D299d: on a PERL_STRING only (bit 25 is AUTOFLUSH on a filehandle): the
+   string was numified with a "isn't numeric" warning; perl caches the
+   number on the SV and does not warn again until it is reassigned
+   (perl_assign resets the flags). */
+#define PV_FLAG_NUMWARNED         (1u << 25)
 /* D154: set on a promoted element: still a PERL_FLOAT (the 2D compound-
    assign fast paths rely on promoted rows holding NVs and update fval in
    place), but it came from an integer literal — Data::Dumper prints it as
@@ -490,6 +495,15 @@ PerlValue *perl_hash_rmw_str(PerlHash *h, const char *key);
 PerlValue *perl_postinc_old(const PerlValue *v);
 PerlArray *perl_array_slice_cells_loc(PerlArray *a, PerlArray *idxs, const char *file, int line);
 void perl_args_alias_hash(PerlArray *args, PerlHash *h);
+PerlValue **perl_glob_scalar_slot(const char *name);
+PerlValue *perl_getopt_configure(PerlArray *args);
+void perl_warn_uninit(const char *var, const char *op, const char *file, int line);
+void perl_warn_uninit_elem(int is_hash, const char *name, void *ctr, PerlValue *key,
+                           int need_exists, const char *op, const char *file, int line);
+void perl_warn_numeric(PerlValue *v, const char *op, const char *file, int line);
+void perl_warn_msg(const char *msg, const char *file, int line);
+void perl_warn_odd_hash(PerlArray *list, int anon, const char *file, int line);
+void perl_untie_warn(void *target, int kind, const char *file, int line);
 PerlValue *perl_blockstatic_new_sv(void);
 PerlValue *perl_blockstatic_take_sv(PerlValue **gv, int *taken, PerlValue *fresh);
 void *perl_blockstatic_take_ctr(void **gv, int *taken, void *fresh, int is_hash);

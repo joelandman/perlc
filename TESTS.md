@@ -255,6 +255,60 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D299d (2026-12-03): run-time warnings.** perlc emitted no perl warnings.
+Under `use warnings` (also `use v5.36`), with `no warnings` and the
+categories `uninitialized`, `numeric`, `misc`, `untie` scoped like perl's
+(block-scoped; per source file, so an inlined module's own `use warnings`
+covers only that module; a named sub, also when inlined, keeps the state
+of its definition), perlc now reports, byte for byte:
+- `Use of uninitialized value[ NAME] in OP`: string and numeric binary
+  operators, interpolation (`in string` for a lone `"$x"`), print / say /
+  printf / sprintf / join, negation, `x`, pattern match and substitution
+  subjects, split, lc/uc/lcfirst/ucfirst, abs/int/sqrt/ord/chr/hex/oct,
+  index/rindex, substr, chomp/chop. The name follows perl's
+  find_uninit_var: a scalar (`$x`, `$Pkg::x` for a package `our`), `$_`,
+  `$_[0]`, `$h{"key"}` / `$a[i]` with a constant or scalar key; with two
+  non-constant operands an element is named only when it exists.
+- `Argument "STR" isn't numeric in OP`, with perl's string display (escapes,
+  `^X`, 56 characters then `...`), once per value as perl's cached number
+  does (a flag on the string, copied with it; a literal warns once per
+  site; the false value `""` is numeric 0).
+- `Odd number of elements in hash assignment` / `in anonymous hash`,
+  `Reference found where even-sized list expected`.
+- `untie attempted while N inner references still exist`.
+Warnings go through `$SIG{__WARN__}` like `warn`. Under warnings, a boxed
+file-scope scalar in a numeric operation takes the checked boxed path
+instead of the unboxed float/int fast path. Found along the way:
+`"$r"` / `"$u"` alone did not stringify (a reference stayed a reference,
+undef stayed undef); `chomp`/`chop` turned undef into `""`. Not covered:
+`sort` ("in sort": its count follows perl's merge order), compile-time
+warnings (`once`, void context, ...), other categories, FATAL warnings
+(reported, not fatal), `$^W` set at run time, string-eval code. `-w` on
+the `#!` line turns warnings on in every file (lexical `no warnings`
+still wins). Tests: `tests/warnings_{smoke,deep}.pl`,
+`tests/warnings_dashw_smoke.pl`, `tests/warnings_off_smoke.pl` (+
+`tests/lib/D299Warn.pm`).
+
+**D299c (2026-12-03): the survey-only divergences.** All of them, by
+request: `delete @{$r}{...}` / `delete @$r{...}` (parse error) and the
+key/value slices `delete %h{...}` / `delete %a[...]`; an undeclared scalar
+(`$x` without `my`/`our`, no strict) is the package global `$Pkg::x`
+(it was a fresh local of the scope: `$VERSION = '1.07'` in a package was
+not `$Pkg::VERSION`, subs never saw it, `local` missed it); `defined $dh`
+after a failed `opendir` (and after `closedir`) is true, as perl's handle
+stays defined; Getopt::Long `Configure` (it was a no-op): bundling,
+ignore_case (the default: `-A` matches `a`), pass_through, permute /
+require_order, gnu_getopt, auto_abbrev, and an `\@` destination collects
+without `@` in the spec; a LIST builtin's `@array` argument is spread
+(it was its count: `Configure(@$cfg)`); Encode aliases (`utf_8`,
+`Latin-1`, `ISO646-US`, `646`, `UTF16-LE`, `UCS-2[BE|LE]`, `UCS-4`,
+`UTF-7`, `_` as `-`) and their conversions: UTF-16/UTF-32 encode as a
+big-endian BOM + data, UTF-7 ends its shift sequence, an unencodable
+character becomes `?` (U+FFFD when decoding) unless CHECK. Already fixed
+before this pass: the 3-level `exists` after a nested `delete`, the Stage
+36 pair-bind of a string, `\$a[-1]` on an empty array. Tests:
+`tests/survey_items_{smoke,deep}.pl`, `tests/pkg_scalar_global_{smoke,deep}.pl`.
+
 **D299b (2026-12-03): hash keys and the UTF-8 flag.** A key with the
 UTF-8 flag and the same characters without it were different keys
 (`$h{decode_utf8("caf\xc3\xa9")}` missed `$h{"caf\x{e9}"}`). Every key
@@ -1202,8 +1256,8 @@ Still open:
     anonymous sub statements and forward declarations: D289.)
   - (`@_` forwarding, `%h` arguments, `map`/`grep` over a slice: closed
     by D299.)
-  - perlc emits no perl warnings (`untie attempted while N inner
-    references still exist`, `Use of uninitialized value`).
+  - (Run-time warnings: D299d; `sort` and compile-time warnings are not
+    covered, see D299d.)
 - Method-call argument leak: closed by D279 (2026-11-30).
 - List-context temporaries leak: closed by D280 (2026-11-30).
 - Context bugs found while testing D280: closed by D281 (2026-11-30).
@@ -1228,16 +1282,9 @@ Still open:
   emitted into an unreachable block), and the file-scope `unless (my $y)`
   leak is gone. (The non-last `return` inside a `sort`
   comparator's `if` was fixed in `e34e139`.)
-- Logged, and left until a survey script prints them: hash-slice
-  `delete @options{...}`; `Getopt::Long` bundling (Configure state is
-  still a no-op); an unqualified `$VERSION = '1.07'` is not visible as
-  `$Pkg::VERSION` (a qualified `$Foo::OTHER`, `our $VERSION`, and
-  `package NAME vX` do write the glob); `defined $dh` after a failed
-  `opendir` is 1 in perl and 0 in perlc (D266 tests the false return
-  only); a 3-level `exists` after a nested `delete`; a Stage 36
-  pair-bind of a non-numeric string (`my $s = $a->[0]` becomes 0.0);
-  `\$a[-1]` on an empty array returns a fresh undef; aliases outside
-  the D260 table.
+- (The survey-only list — slice deletes, Getopt::Long bundling,
+  unqualified package scalars, `defined $dh`, nested `exists`, the Stage
+  36 pair-bind, `\$a[-1]`, Encode aliases: closed by D299c.)
 - Perf follow-ups: map/grep auto-parallel, outerpar, range `$a[$i]`,
   concat, die slots, append-only foreach, i64 reductions, the
   row-element alias PV (`PERL_PAIR_ELEM`), closed sort (`sortpar`), and

@@ -2288,6 +2288,24 @@ static void tie_scalar_release(PerlValue *cell) {
     if (obj) tie_obj_free(obj);
 }
 
+/* D299d: `untie` while the tie object is still referenced elsewhere
+   (`my $obj = tie ...`, a copy, `tied`): perl warns with the count of
+   references beyond the tie's own. kind 0 scalar cell, 1 array, 2 hash. */
+void perl_untie_warn(void *target, int kind, const char *file, int line) {
+    PerlValue *obj = NULL;
+    if (kind == 0) obj = tie_scalar_obj((PerlValue *)target);
+    else if (kind == 1) obj = ((PerlArray *)target)->tie ? ((PerlArray *)target)->tie->obj : NULL;
+    else obj = ((PerlHash *)target)->tie ? ((PerlHash *)target)->tie->obj : NULL;
+    if (!obj || tie_is_proxy(obj)) return;
+    long long refs = 0;
+    if (obj->tag == PERL_REF_HASH && obj->pval) refs = ((PerlHash *)obj->pval)->refcount - 1;
+    else if (obj->tag == PERL_REF_ARRAY && obj->pval) refs = ((PerlArray *)obj->pval)->refcount - 1;
+    if (refs <= 0) return;
+    char msg[128];
+    snprintf(msg, sizeof msg, "untie attempted while %lld inner references still exist", refs);
+    perl_warn_msg(msg, file, line);
+}
+
 void perl_untie(PerlValue *var_pv) {
     if (tie_scalar_obj(var_pv)) {
         PerlValue *obj = tie_scalar_obj(var_pv);
@@ -2608,7 +2626,7 @@ static PerlValue s_bool_true = {
     .matchpos = 0, .blessed_class = NULL, .slen = 0, ._pad_reserved = 0
 };
 static PerlValue s_bool_false = {
-    .tag = PERL_STRING, .flags = PV_FLAG_IMMORTAL, .sval = s_bool_false_bytes,
+    .tag = PERL_STRING, .flags = PV_FLAG_IMMORTAL | PV_FLAG_NUMWARNED, .sval = s_bool_false_bytes,
     .matchpos = 0, .blessed_class = NULL, .slen = 0, ._pad_reserved = 0
 };
 
@@ -3085,6 +3103,7 @@ PerlValue *perl_clone(const PerlValue *src) {
     if (src->tag != PERL_FLOAT_PAIR) v->matchpos = 0;
     else v->flags |= (src->flags & PV_FLAG_INT_MASK);   /* D154 */
     if (src->tag == PERL_FLOAT) v->flags |= (src->flags & PV_FLAG_IV_HINT);   /* D154 */
+    if (src->tag == PERL_STRING) v->flags |= (src->flags & PV_FLAG_NUMWARNED);   /* D299d */
     v->blessed_class = src->blessed_class ? strdup(src->blessed_class) : NULL;
     if (src->tag == PERL_REF_SCALAR && src->pval) {
         epad_bump_scalar((PerlValue *)src->pval);
@@ -3998,6 +4017,10 @@ HOTX void perl_assign(PerlValue *dst, const PerlValue *src) {
                     (src->tag == PERL_PAIR_ELEM ? 0 : PV_FLAG_PK_LAYOUT);
     if (src && src->tag == PERL_FLOAT)
         src_utf8 |= (src->flags & PV_FLAG_IV_HINT);
+    /* D299d: a numified string's copy keeps perl's cached number (and the
+       false value "" is numeric 0): no repeat "isn't numeric" warning */
+    if (src && src->tag == PERL_STRING)
+        src_utf8 |= (src->flags & PV_FLAG_NUMWARNED);
     /* No implicit mutex here — caller must hold lock() for concurrent safety.
        Locking inside perl_assign would deadlock when lock() is already held.
        Visibility for cross-thread write/read is now the responsibility of
@@ -6095,6 +6118,7 @@ long long perl_chomp(PerlValue *v) {
         }
         return 0;
     }
+    if (v->tag == PERL_UNDEF) return 0;   /* D299d: undef stays undef, as perl */
     /* numeric values: convert to string, chomp, store back — stringified
        numbers never contain embedded NULs, so strlen() here is exact. */
     char *s = perl_to_string_dup(v);
@@ -6109,6 +6133,7 @@ long long perl_chomp(PerlValue *v) {
 }
 
 PerlValue *perl_chop(PerlValue *v) {
+    if (v && v->tag == PERL_UNDEF) return perl_alloc_string("");   /* D299d: stays undef */
     /* D85: NUL-safe fetch of v's string form + true length. */
     long long len;
     char *s = perl_to_string_dup_len(v, &len);   /* newly heap-allocated */
@@ -9580,6 +9605,13 @@ PerlHash *perl_glob_get_hash(const char *name) {
    is stable for the life of the process: codegen caches it per module
    for undeclared package @name/%name, and `local @name` saves/restores
    it in place. A glob assignment rewrites the same slot. */
+/* D299c: the address of a glob's scalar slot (an undeclared package $x) */
+PerlValue **perl_glob_scalar_slot(const char *name) {
+    PerlGlob *g = glob_get_or_create(name);
+    if (!g->scalar) g->scalar = perl_alloc_undef();
+    return &g->scalar;
+}
+
 PerlArray **perl_glob_array_slot(const char *name) {
     PerlGlob *g = glob_get_or_create(name);
     if (!g->array) g->array = perl_array_new();
@@ -12956,7 +12988,12 @@ PerlValue *perl_chmod_op(PerlValue *mode, PerlArray *files) {
 PerlValue *perl_opendir_fh(PerlValue *target, PerlValue *path) {
     char *p = perl_to_string_dup(path);
     DIR *d = opendir(p); free(p);
-    if (!d) return perl_alloc_undef();   /* perl: undef on failure */
+    if (!d) {                            /* perl: undef on failure */
+        /* D299c: the handle variable is still created (a closed handle):
+           `defined $dh` is true, as in perl */
+        if (target && target->tag == PERL_UNDEF) { target->tag = PERL_DIRHANDLE; target->pval = NULL; }
+        return perl_alloc_undef();
+    }
     if (target->tag == PERL_DIRHANDLE && target->pval) closedir((DIR*)target->pval);
     if (target->tag == PERL_STRING && target->sval) free(target->sval);
     if (target->blessed_class) { free(target->blessed_class); target->blessed_class = NULL; }
@@ -12985,8 +13022,7 @@ PerlArray *perl_readdir_all(PerlValue *dh) {
 PerlValue *perl_closedir_fh(PerlValue *dh) {
     if (dh && dh->tag == PERL_DIRHANDLE && dh->pval) {
         int r = closedir((DIR*)dh->pval);
-        dh->pval = NULL;
-        dh->tag  = PERL_UNDEF;
+        dh->pval = NULL;   /* D299c: a closed handle stays defined, as perl's */
         if (r == 0) return perl_alloc_bool(1);
     }
     return perl_alloc_undef();
@@ -15150,6 +15186,148 @@ void perl_warn_uninitialized(const char *context, const char *filename, int line
     }
 
     fputs(buf, stderr);
+}
+
+/* ── D299d: runtime warnings (use warnings) ─────────────────────────────── */
+static void warn_emit(const char *msg) {
+    if (s_sig_warn_depth == 0) {
+        s_sig_warn_depth++;
+        PerlValue *msg_pv = perl_alloc_string(msg);
+        int handled = call_sig_handler("__WARN__", msg_pv);
+        perl_free(msg_pv);
+        s_sig_warn_depth--;
+        if (handled) return;
+    }
+    fputs(msg, stderr);
+}
+
+/* "Use of uninitialized value[ VAR] in OP at FILE line N." */
+void perl_warn_uninit(const char *var, const char *op, const char *file, int line) {
+    char buf[1024];
+    snprintf(buf, sizeof buf, "Use of uninitialized value%s%s in %s at %s line %d.\n",
+             var ? " " : "", var ? var : "", op ? op : "", file ? file : "", line);
+    warn_emit(buf);
+}
+
+/* An element's name: $h{"key"} / $a[idx]. With need_exists (perl's
+   "match" mode, two non-constant operands) a missing element is unnamed. */
+void perl_warn_uninit_elem(int is_hash, const char *name, void *ctr, PerlValue *key,
+                           int need_exists, const char *op, const char *file, int line) {
+    char var[512];
+    const char *vp = var;
+    if (is_hash) {
+        char *k = perl_to_string_dup(key);
+        if (need_exists && !(ctr && perl_hash_exists_sv((PerlHash *)ctr, key))) vp = NULL;
+        else snprintf(var, sizeof var, "$%s{\"%s\"}", name, k);
+        free(k);
+    } else {
+        long long i = perl_to_int(key);
+        PerlArray *a = (PerlArray *)ctr;
+        long long ri = i < 0 && a ? i + a->len : i;
+        if (need_exists && !(a && ri >= 0 && ri < a->len && a->elems[ri])) vp = NULL;
+        else snprintf(var, sizeof var, "$%s[%lld]", name, i);
+    }
+    perl_warn_uninit(vp, op, file, line);
+}
+
+/* perl's looks_like_number (grok_number): whitespace, sign, digits with an
+   optional fraction and exponent, Inf/Infinity/NaN, trailing whitespace */
+static int warn_looks_like_number(const char *s, long long n) {
+    long long i = 0;
+    while (i < n && isspace((unsigned char)s[i])) i++;
+    if (i < n && (s[i] == '+' || s[i] == '-')) i++;
+    if (i < n && (s[i] == 'I' || s[i] == 'i' || s[i] == 'N' || s[i] == 'n')) {
+        long long j = i, k = 0;
+        char w[16];
+        while (j < n && k < 15 && isalpha((unsigned char)s[j])) w[k++] = (char)tolower((unsigned char)s[j++]);
+        w[k] = 0;
+        if (strcmp(w, "inf") && strcmp(w, "infinity") && strcmp(w, "nan")) return 0;
+        while (j < n && isspace((unsigned char)s[j])) j++;
+        return j == n;
+    }
+    int digits = 0;
+    while (i < n && isdigit((unsigned char)s[i])) { i++; digits = 1; }
+    if (i < n && s[i] == '.') { i++; while (i < n && isdigit((unsigned char)s[i])) { i++; digits = 1; } }
+    if (!digits) return 0;
+    if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        if (i < n && (s[i] == '+' || s[i] == '-')) i++;
+        if (!(i < n && isdigit((unsigned char)s[i]))) return 0;
+        while (i < n && isdigit((unsigned char)s[i])) i++;
+    }
+    while (i < n && isspace((unsigned char)s[i])) i++;
+    return i == n;
+}
+
+/* perl's sv_display: escapes and ^X / M- notation, at most 56 chars + "..." */
+static void warn_display(const PerlValue *v, char *out, size_t cap) {
+    const char *s = v->sval ? v->sval : "";
+    long long n = v->slen;
+    size_t d = 0, limit = 56;
+    if (v->flags & PV_FLAG_UTF8) {
+        for (long long i = 0; i < n && d < limit; ) {
+            unsigned char c = (unsigned char)s[i];
+            unsigned long cp = c; int len = 1;
+            if (c >= 0xC0 && c < 0xE0 && i + 1 < n) { cp = ((c & 0x1F) << 6) | (s[i+1] & 0x3F); len = 2; }
+            else if (c >= 0xE0 && c < 0xF0 && i + 2 < n) { cp = ((c & 0x0F) << 12) | ((s[i+1] & 0x3F) << 6) | (s[i+2] & 0x3F); len = 3; }
+            else if (c >= 0xF0 && i + 3 < n) { cp = ((c & 0x07) << 18) | ((s[i+1] & 0x3F) << 12) | ((s[i+2] & 0x3F) << 6) | (s[i+3] & 0x3F); len = 4; }
+            if (cp < 0x80 && isprint((int)cp)) { if (d + 1 < cap) out[d++] = (char)cp; }
+            else d += (size_t)snprintf(out + d, cap - d, "\\x{%lx}", cp);
+            i += len;
+            if (i < n && d >= limit) { snprintf(out + d, cap - d, "..."); return; }
+        }
+        out[d < cap ? d : cap - 1] = 0;
+        return;
+    }
+    for (long long i = 0; i < n; i++) {
+        if (d >= limit) { snprintf(out + d, cap - d, "..."); return; }
+        unsigned char ch = (unsigned char)s[i];
+        if (ch & 128) { out[d++] = (char)ch; continue; }   /* a high byte is shown raw */
+        if (ch == '\n') { out[d++] = '\\'; out[d++] = 'n'; }
+        else if (ch == '\r') { out[d++] = '\\'; out[d++] = 'r'; }
+        else if (ch == '\f') { out[d++] = '\\'; out[d++] = 'f'; }
+        else if (ch == '\\') { out[d++] = '\\'; out[d++] = '\\'; }
+        else if (ch == '\0') { out[d++] = '\\'; out[d++] = '0'; }
+        else if (isprint(ch)) out[d++] = (char)ch;
+        else { out[d++] = '^'; out[d++] = (char)(ch ^ 64); }
+    }
+    out[d] = 0;
+}
+
+/* "Argument "STR" isn't numeric in OP" for a string operand of a numeric op */
+void perl_warn_numeric(PerlValue *v, const char *op, const char *file, int line) {
+    if (!v || v->tag != PERL_STRING) return;
+    if (v->flags & PV_FLAG_NUMWARNED) return;   /* perl warns once per value */
+    if (warn_looks_like_number(v->sval ? v->sval : "", v->slen)) return;
+    if (v->slen == 10 && v->sval && !memcmp(v->sval, "0 but true", 10)) return;
+    char disp[160], buf[512];
+    warn_display(v, disp, sizeof disp);
+    snprintf(buf, sizeof buf, "Argument \"%s\" isn't numeric in %s at %s line %d.\n",
+             disp, op ? op : "", file ? file : "", line);
+    warn_emit(buf);
+    v->flags |= PV_FLAG_NUMWARNED;
+}
+
+/* "Odd number of elements in hash assignment" / "... in anonymous hash";
+   a single reference: "Reference found where even-sized list expected" */
+void perl_warn_odd_hash(PerlArray *list, int anon, const char *file, int line) {
+    if (!list || (list->len & 1) == 0) return;
+    if (list->len == 1 && list->elems[0] &&
+        (list->elems[0]->tag == PERL_REF_ARRAY || list->elems[0]->tag == PERL_REF_HASH ||
+         list->elems[0]->tag == PERL_REF_SCALAR || list->elems[0]->tag == PERL_CODE_REF)) {
+        perl_warn_msg("Reference found where even-sized list expected", file, line);
+        return;
+    }
+    perl_warn_msg(anon ? "Odd number of elements in anonymous hash"
+                       : "Odd number of elements in hash assignment", file, line);
+}
+
+void perl_warn_msg(const char *msg, const char *file, int line) {
+    char buf[1024];
+    /* (written apart from the die format: tests/d259_asset_sync.sh patches
+       that literal, which must stay unique) */
+    snprintf(buf, sizeof buf, "%s" " at %s line %d." "\n", msg, file ? file : "", line);
+    warn_emit(buf);
 }
 
 PerlValue *perl_system(PerlValue *cmd) {
@@ -17552,11 +17730,64 @@ static void getopt_parse_spec(const char *spec, GetoptSpec *out) {
     }
 }
 
-static GetoptSpec *getopt_find_spec(GetoptSpec *specs, int nspecs, const char *name) {
+/* D299c: Getopt::Long::Configure state (perl's defaults: ignore_case,
+   permute, auto_abbrev). */
+static int s_go_bundling = 0, s_go_ignore_case = 1, s_go_pass_through = 0,
+           s_go_permute = 1, s_go_auto_abbrev = 1;
+
+PerlValue *perl_getopt_configure(PerlArray *args) {
+    for (long long i = 0; args && i < args->len; i++) {
+        char *o = perl_to_string_dup(args->elems[i]);
+        char *opt = o;
+        int on = 1;
+        for (char *p = o; *p; p++) *p = (char)tolower((unsigned char)*p);
+        if (!strncmp(opt, "no_", 3)) { on = 0; opt += 3; }
+        else if (!strncmp(opt, "no", 2) && strcmp(opt, "no") != 0) { on = 0; opt += 2; }
+        if (!strcmp(opt, "default") || !strcmp(opt, "posix_default")) {
+            s_go_bundling = 0; s_go_ignore_case = 1; s_go_pass_through = 0;
+            s_go_permute = 1; s_go_auto_abbrev = 1;
+        } else if (!strcmp(opt, "bundling") || !strcmp(opt, "bundling_override")) {
+            s_go_bundling = on;
+        } else if (!strcmp(opt, "ignore_case") || !strcmp(opt, "ignorecase")) {
+            s_go_ignore_case = on;
+        } else if (!strcmp(opt, "pass_through") || !strcmp(opt, "passthrough")) {
+            s_go_pass_through = on;
+        } else if (!strcmp(opt, "permute")) {
+            s_go_permute = on;
+        } else if (!strcmp(opt, "require_order")) {
+            s_go_permute = !on;
+        } else if (!strcmp(opt, "gnu_getopt")) {
+            if (on) { s_go_bundling = 1; s_go_permute = 1; }
+        } else if (!strcmp(opt, "auto_abbrev")) {
+            s_go_auto_abbrev = on;
+        }
+        free(o);
+    }
+    return perl_alloc_int(1);
+}
+
+/* exact (case per ignore_case) match, else a unique abbreviation of a
+   long name when auto_abbrev is on */
+static GetoptSpec *getopt_find_spec_cfg(GetoptSpec *specs, int nspecs, const char *name,
+                                        int icase, int allowAbbrev) {
     for (int k = 0; k < nspecs; k++)
         for (int a = 0; a < specs[k].nnames; a++)
-            if (strcmp(specs[k].names[a], name) == 0) return &specs[k];
-    return NULL;
+            if ((icase ? strcasecmp(specs[k].names[a], name) : strcmp(specs[k].names[a], name)) == 0)
+                return &specs[k];
+    if (!allowAbbrev || !s_go_auto_abbrev) return NULL;
+    size_t nl = strlen(name);
+    GetoptSpec *hit = NULL;
+    for (int k = 0; k < nspecs; k++)
+        for (int a = 0; a < specs[k].nnames; a++)
+            if ((icase ? strncasecmp(specs[k].names[a], name, nl) : strncmp(specs[k].names[a], name, nl)) == 0) {
+                if (hit && hit != &specs[k]) return NULL;   /* ambiguous */
+                hit = &specs[k];
+            }
+    return hit;
+}
+
+static GetoptSpec *getopt_find_spec(GetoptSpec *specs, int nspecs, const char *name) {
+    return getopt_find_spec_cfg(specs, nspecs, name, s_go_ignore_case, 1);
 }
 
 /* Write `val` (a freshly-allocated temp — always freed by the caller
@@ -17566,6 +17797,10 @@ static GetoptSpec *getopt_find_spec(GetoptSpec *specs, int nspecs, const char *n
    matches "no destination" not being fatal in practice here). */
 static void getopt_store(GetoptSpec *sp, PerlHash *optHash, PerlValue *val) {
     if (sp->target) {
+        /* D299c: an array / hash ref destination collects, as perl's,
+           with or without the @ / % in the spec */
+        if (!sp->collect && sp->type && sp->target->tag == PERL_REF_ARRAY) sp->collect = '@';
+        if (!sp->collect && sp->type && sp->target->tag == PERL_REF_HASH) sp->collect = '%';
         if (sp->collect == '@' && sp->target->tag == PERL_REF_ARRAY) {
             perl_array_push((PerlArray *)sp->target->pval, val);
         } else if (sp->collect == '%' && sp->target->tag == PERL_REF_HASH) {
@@ -17629,6 +17864,41 @@ PerlValue *perl_getopt_long(PerlArray *args, PerlArray *argv_arr) {
         PerlValue *tok = argv_arr->elems[idx];
         const char *s = perl_to_string(tok);
         if (!noMoreOpts && strcmp(s, "--") == 0) { noMoreOpts = 1; idx++; continue; }
+        /* D299c: bundling: `-abc` is -a -b -c; an option taking a value
+           takes the rest of the word (`-cfoo`) or the next argument */
+        if (!noMoreOpts && s_go_bundling && s[0] == '-' && s[1] != '-' && s[1] != '\0') {
+            const char *p = s + 1;
+            int consumedNext = 0, bad = 0;
+            while (*p) {
+                char one[2] = { *p, 0 };
+                GetoptSpec *sp = getopt_find_spec_cfg(specs, nspecs, one, 0, 0);
+                if (!sp) {
+                    if (s_go_pass_through) { bad = 2; break; }
+                    fprintf(stderr, "Unknown option: %s\n", one);
+                    ok = 0; p++; continue;
+                }
+                PerlValue *val;
+                if (sp->type) {
+                    const char *raw;
+                    if (p[1]) raw = p + 1;
+                    else if (idx + 1 < n) { raw = perl_to_string(argv_arr->elems[idx + 1]); consumedNext = 1; }
+                    else { fprintf(stderr, "Option %s requires an argument\n", one); ok = 0; break; }
+                    if (sp->type == 'i')      val = perl_alloc_int((long long)atoll(raw));
+                    else if (sp->type == 'f') val = perl_alloc_float(atof(raw));
+                    else                      val = perl_alloc_string(raw);
+                    getopt_store(sp, optHash, val);
+                    perl_free(val);
+                    break;
+                }
+                val = perl_alloc_bool(1);
+                getopt_store(sp, optHash, val);
+                perl_free(val);
+                p++;
+            }
+            if (bad == 2) perl_array_push(leftover, tok);
+            idx += consumedNext ? 2 : 1;
+            continue;
+        }
         if (!noMoreOpts && s[0] == '-' && s[1] != '\0') {
             int isLong = (s[1] == '-');
             const char *body = isLong ? s + 2 : s + 1;
@@ -17642,14 +17912,20 @@ PerlValue *perl_getopt_long(PerlArray *args, PerlArray *argv_arr) {
             memcpy(namebuf, name, namelen); namebuf[namelen] = '\0';
 
             GetoptSpec *sp = getopt_find_spec(specs, nspecs, namebuf);
+            if (!sp && negate) {          /* --no-x for a non-negatable "no-x" */
+                sp = NULL;
+            }
             if (!sp) {
-                /* Real Getopt::Long always lowercases the name in this
-                   message, even though option matching itself is
-                   case-sensitive — verified against real Getopt::Long. */
+                if (s_go_pass_through) {  /* D299c: left in @ARGV, not an error */
+                    perl_array_push(leftover, tok);
+                    idx++;
+                    continue;
+                }
+                /* the message has the name lowercased under ignore_case */
                 char lower[256];
                 size_t nl = strlen(namebuf);
                 for (size_t li = 0; li < nl && li < sizeof(lower) - 1; li++)
-                    lower[li] = (char)tolower((unsigned char)namebuf[li]);
+                    lower[li] = s_go_ignore_case ? (char)tolower((unsigned char)namebuf[li]) : namebuf[li];
                 lower[nl < sizeof(lower) - 1 ? nl : sizeof(lower) - 1] = '\0';
                 fprintf(stderr, "Unknown option: %s\n", lower);
                 ok = 0; idx++; continue;
@@ -17680,6 +17956,7 @@ PerlValue *perl_getopt_long(PerlArray *args, PerlArray *argv_arr) {
         } else {
             perl_array_push(leftover, tok);
             idx++;
+            if (!s_go_permute) noMoreOpts = 1;   /* D299c: require_order */
         }
     }
     if (argv_arr) perl_array_replace(argv_arr, leftover);
@@ -21613,6 +21890,12 @@ static PerlValue *enc_iconv(const char *tocode, const char *fromcode,
                             PerlValue *str, int check) {
     long long slen = 0;
     char *in = perl_to_string_dup_len(str, &slen);
+    int encoding = strcasecmp(fromcode, "UTF-8") == 0;
+    /* D299c: perl's UTF-16 / UTF-32 encode is a big-endian BOM + data */
+    const char *bom = NULL;
+    size_t bomlen = 0;
+    if (encoding && !strcasecmp(tocode, "UTF-16")) { tocode = "UTF-16BE"; bom = "\xFE\xFF"; bomlen = 2; }
+    else if (encoding && !strcasecmp(tocode, "UTF-32")) { tocode = "UTF-32BE"; bom = "\0\0\xFE\xFF"; bomlen = 4; }
     iconv_t cd = iconv_open(tocode, fromcode);
     if (cd == (iconv_t)-1) {
         free(in);
@@ -21620,21 +21903,60 @@ static PerlValue *enc_iconv(const char *tocode, const char *fromcode,
     }
     size_t inleft = (size_t)slen;
     char *inptr = in;
-    size_t outcap = inleft * 4 + 8, outleft = outcap;
-    char *out = malloc(outcap), *outptr = out;
-    size_t n = iconv(cd, &inptr, &inleft, &outptr, &outleft);
-    int failed = (n == (size_t)-1) || inleft != 0;
-    iconv_close(cd);
-    if (failed && check) {
-        free(in); free(out);
-        perl_die_croak("%s: argument does not map to %s", "encode", tocode);
+    size_t outcap = inleft * 4 + 16;
+    char *out = malloc(outcap);
+    size_t used = 0;
+    if (bom) { memcpy(out, bom, bomlen); used = bomlen; }
+    for (;;) {
+        char *outptr = out + used;
+        size_t outleft = outcap - used;
+        size_t n = inleft ? iconv(cd, &inptr, &inleft, &outptr, &outleft)
+                          : iconv(cd, NULL, NULL, &outptr, &outleft);   /* flush shift state */
+        used = (size_t)(outptr - out);
+        if (n != (size_t)-1) {
+            if (!inleft) {
+                char *op = out + used;
+                size_t ol = outcap - used;
+                if (iconv(cd, NULL, NULL, &op, &ol) != (size_t)-1) used = (size_t)(op - out);
+                break;
+            }
+            continue;
+        }
+        if (errno == E2BIG) {
+            outcap = outcap * 2 + 16;
+            out = realloc(out, outcap);
+            continue;
+        }
+        /* EILSEQ / EINVAL: a character the target cannot hold, or a bad
+           input byte. CHECK dies; the default substitutes, as Encode does
+           ('?' when encoding, U+FFFD when decoding). */
+        if (check) {
+            iconv_close(cd);
+            free(in); free(out);
+            perl_die_croak("%s: argument does not map to %s", encoding ? "encode" : "decode", tocode);
+        }
+        size_t skip = 1;
+        if (encoding) {
+            unsigned char c = (unsigned char)*inptr;
+            skip = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
+            if (skip > inleft) skip = inleft;
+        }
+        if (outcap - used < 8) { outcap = outcap * 2 + 16; out = realloc(out, outcap); }
+        if (encoding) out[used++] = '?';
+        else { out[used++] = (char)0xEF; out[used++] = (char)0xBF; out[used++] = (char)0xBD; }
+        inptr += skip; inleft -= skip;
     }
-    PerlValue *r = perl_alloc_string_len(out, (long long)(outptr - out));
+    iconv_close(cd);
+    PerlValue *r = perl_alloc_string_len(out, (long long)used);
     free(in); free(out);
     return r;
 }
+static const char *enc_alias_iconv_name(const char *n);
 static const char *enc_canon(const char *n) {
     if (!n) return "UTF-8";
+    /* D299c: an alias (Latin-1, utf_8, UCS-2, ...) names its encoding */
+    const char *an = enc_alias_iconv_name(n);
+    if (an) return an;
     if (!strcasecmp(n, "utf8") || !strcasecmp(n, "utf-8") ||
         !strcasecmp(n, "utf-8-strict")) return "UTF-8";
     if (!strcasecmp(n, "latin1") || !strcasecmp(n, "iso-8859-1") ||
@@ -21682,6 +22004,21 @@ static const struct EncAlias *enc_find(const char *raw) {
         {"utf32le", "UTF-32LE", "Encode::Unicode"},
         {"utf-32be", "UTF-32BE", "Encode::Unicode"},
         {"utf32be", "UTF-32BE", "Encode::Unicode"},
+        /* D299c: more of Encode::Alias's spellings (after `_` -> `-`) */
+        {"iso646-us", "ascii", "Encode::XS"},
+        {"646", "ascii", "Encode::XS"},
+        {"latin-1", "iso-8859-1", "Encode::XS"},
+        {"utf16-le", "UTF-16LE", "Encode::Unicode"},
+        {"utf16-be", "UTF-16BE", "Encode::Unicode"},
+        {"utf32-le", "UTF-32LE", "Encode::Unicode"},
+        {"utf32-be", "UTF-32BE", "Encode::Unicode"},
+        {"ucs-2", "UCS-2BE", "Encode::Unicode"},
+        {"ucs2", "UCS-2BE", "Encode::Unicode"},
+        {"ucs-2be", "UCS-2BE", "Encode::Unicode"},
+        {"ucs-2le", "UCS-2LE", "Encode::Unicode"},
+        {"iso-10646-1", "UCS-2BE", "Encode::Unicode"},
+        {"ucs-4", "UTF-32", "Encode::Unicode"},
+        {"utf-7", "UTF-7", "Encode::Unicode::UTF7"},
         {NULL, NULL, NULL}
     };
     int i;
@@ -21697,7 +22034,23 @@ static const struct EncAlias *enc_find(const char *raw) {
     key[j] = 0;
     for (i = 0; table[i].key; i++)
         if (strcmp(table[i].key, key) == 0) return &table[i];
+    /* D299c: Encode::Alias treats `_` as `-` (utf_8, ISO_8859-1) */
+    int changed = 0;
+    for (size_t k = 0; k < j; k++) if (key[k] == '_') { key[k] = '-'; changed = 1; }
+    if (changed)
+        for (i = 0; table[i].key; i++)
+            if (strcmp(table[i].key, key) == 0) return &table[i];
     return NULL;
+}
+
+/* The iconv name of an Encode alias, or NULL when the name is unknown. */
+static const char *enc_alias_iconv_name(const char *n) {
+    const struct EncAlias *a = enc_find(n);
+    if (!a) return NULL;
+    if (!strcmp(a->name, "utf8") || !strcmp(a->name, "utf-8-strict")) return "UTF-8";
+    if (!strcmp(a->name, "iso-8859-1")) return "ISO-8859-1";
+    if (!strcmp(a->name, "ascii")) return "ASCII";
+    return a->name;
 }
 
 static int enc_is_encoding_obj(const PerlValue *obj) {
@@ -21707,7 +22060,8 @@ static int enc_is_encoding_obj(const PerlValue *obj) {
     return strcmp(c, "Encode::Encoding") == 0
         || strcmp(c, "Encode::XS") == 0
         || strcmp(c, "Encode::utf8") == 0
-        || strcmp(c, "Encode::Unicode") == 0;
+        || strcmp(c, "Encode::Unicode") == 0
+        || strcmp(c, "Encode::Unicode::UTF7") == 0;
 }
 
 static PerlValue *enc_make(const struct EncAlias *a) {

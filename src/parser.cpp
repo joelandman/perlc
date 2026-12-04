@@ -180,7 +180,24 @@ Token Parser::consume(TK k, const char *msg) {
 
 NodePtr Parser::parseProgram() {
     NodeList stmts;
+    std::string lastFile;            /* "" = the main script */
     while (!check(TK::EOF_TOK)) {
+        /* D299d: `use warnings` is file-scoped; inlined modules precede the
+           main script in one token stream. Mark each change of source file
+           so codegen keeps a separate warnings state per file. */
+        if (cur().file && cur().file != lastFile) {
+            auto m = std::make_unique<Node>();
+            m->kind = NK::WarningsStmt; m->sval = "file"; m->name = cur().file;
+            m->line = cur().line;
+            stmts.push_back(std::move(m));
+            lastFile = cur().file;
+        } else if (!cur().file && !lastFile.empty() && cur().line > 0) {
+            auto m = std::make_unique<Node>();
+            m->kind = NK::WarningsStmt; m->sval = "file"; m->name = "";
+            m->line = cur().line;
+            stmts.push_back(std::move(m));
+            lastFile.clear();
+        }
         /* D125: `use`/`no` handling now lives in its own method, shared
            with parseStmt() so pragmas/module-`use`s inside any nested
            scope parse the same way the file top-level ones always did. */
@@ -334,9 +351,14 @@ NodePtr Parser::parseUseNoStmt() {
                 n->kind = NK::WarningsStmt;
                 n->sval = "enable";
                 n->line = line;
-                if (check(TK::STRING)) {
-                    n->name = cur().text; /* category, e.g. "uninitialized" */
+                /* D299d: a category: 'x', "x", qw(x y), and FATAL => ... */
+                while (check(TK::STRING) || check(TK::QWORDS) || check(TK::IDENT)) {
+                    std::string t = cur().text;
+                    if (!t.empty() && t[0] == '\x01') t = t.substr(1);
+                    if (!n->name.empty()) n->name += " ";
+                    n->name += t;
                     advance();
+                    if (!match(TK::COMMA) && !match(TK::FATARROW)) break;
                 }
                 match(TK::SEMI);
                 stmts.push_back(std::move(n));
@@ -522,9 +544,14 @@ NodePtr Parser::parseUseNoStmt() {
                 n->kind = NK::WarningsStmt;
                 n->sval = "disable";
                 n->line = cur().line;
-                if (check(TK::STRING)) {
-                    n->name = cur().text; /* category, e.g. "uninitialized" */
+                /* D299d: a category: 'x', "x", qw(x y), and FATAL => ... */
+                while (check(TK::STRING) || check(TK::QWORDS) || check(TK::IDENT)) {
+                    std::string t = cur().text;
+                    if (!t.empty() && t[0] == '\x01') t = t.substr(1);
+                    if (!n->name.empty()) n->name += " ";
+                    n->name += t;
                     advance();
+                    if (!match(TK::COMMA) && !match(TK::FATARROW)) break;
                 }
                 match(TK::SEMI);
                 stmts.push_back(std::move(n));
@@ -4826,12 +4853,31 @@ NodePtr Parser::parsePrimary() {
     if (check(TK::KW_DELETE)) {
         advance();
         bool hasParen = match(TK::LPAREN);
-        if (check(TK::ARRAY)) {
-            /* slice-form: delete @name{...} or delete @name[...] */
+        bool kvSlice = check(TK::HASH) && pos_ + 2 < toks_.size() &&
+                       (toks_[pos_ + 2].kind == TK::LBRACE || toks_[pos_ + 2].kind == TK::LBRACKET ||
+                        toks_[pos_ + 1].kind == TK::SCALAR);
+        if (check(TK::ARRAY) || kvSlice) {
+            /* slice-form: delete @name{...} or delete @name[...]; D299c:
+               also @{EXPR}{...} / @$ref{...} (n->left is the reference)
+               and the key/value slices %h{...} / %a[...] (ival 1) */
             advance();
-            std::string nm = cur().text; advance();
+            std::string nm;
+            NodePtr refExpr;
+            if (check(TK::LBRACE)) {
+                advance();
+                refExpr = parseExpr();
+                consume(TK::RBRACE, "}");
+            } else if (check(TK::SCALAR)) {
+                advance();
+                refExpr = makeScalar(cur().text, line);
+                advance();
+            } else {
+                nm = cur().text; advance();
+            }
             auto n = std::make_unique<Node>(); n->kind = NK::DeleteFunc;
             n->name = nm; n->line = line;
+            n->left = std::move(refExpr);
+            if (kvSlice) n->ival = 1;
             if (check(TK::LBRACKET)) {
                 advance();
                 n->sval = "array_slice";
@@ -7552,7 +7598,14 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line) {
     flush();
 
     if (parts.empty()) return makeStr("", line);
-    if (parts.size() == 1) return std::move(parts[0]);
+    if (parts.size() == 1) {
+        /* D299d: "$x" is a string: a reference stringifies, undef is ""
+           (perl's stringify op; ival 1 names it "string" in warnings) */
+        if (parts[0]->kind == NK::StringLit) return std::move(parts[0]);
+        auto b = makeBin(".", makeStr("", line), std::move(parts[0]), line);
+        b->ival = 1;
+        return b;
+    }
 
     /* fold into left-associative concat chain */
     auto result = std::move(parts[0]);

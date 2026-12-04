@@ -51,6 +51,10 @@ public:
     void setDataSection(std::string s) { dataSection_ = std::move(s); hasDataSection_ = true; }
     void setEnglishEnabled(bool v) { englishEnabled_ = v; }
     void setThreadsShared(bool v) { threadsShared_ = v; }
+    void setGlobalWarnings(bool v) {   /* D299d: -w */
+        defaultWarn_.uninit = defaultWarn_.numeric = defaultWarn_.misc = defaultWarn_.untie = v;
+        warn_ = defaultWarn_;
+    }
     void setAutodieEnabled(bool v) { autodieEnabled_ = v; }
     void setOpenStdUtf8(bool v) { openStdUtf8_ = v; }
     void setIncDirs(std::vector<std::string> dirs) { incDirs_ = std::move(dirs); }
@@ -553,6 +557,7 @@ private:
     struct InlineSub {
         std::vector<std::string> params;  /* param names without $ */
         const Node *bodyExpr;            /* the single return expression */
+        const Node *def = nullptr;       /* D299d: its SubDef (warnings state) */
     };
     std::unordered_map<std::string, InlineSub> inlineSubs_;
     llvm::Value *tryEmitInline(const Node &callNode);  /* returns nullptr if not inlineable */
@@ -592,10 +597,12 @@ private:
        glob registry with a per-module cached pointer. */
     llvm::Value *undeclaredPackageContainer(const std::string &name, bool isHash);
     llvm::Value *undeclaredPackageSlot(const std::string &name, bool isHash);
+    llvm::Value *undeclaredPackageScalarSlot(const std::string &nm);   /* D299c */
     /* true when a `my`/`our`/file-scope/glob declaration already owns the name */
     bool lookupArrayScoped(const std::string &name) const;
     bool lookupHashScoped(const std::string &name) const;
     std::unordered_map<std::string, llvm::GlobalVariable *> undeclArrayCache_;
+    std::unordered_map<std::string, llvm::GlobalVariable *> undeclScalarCache_;   /* D299c */
     std::unordered_map<std::string, llvm::GlobalVariable *> undeclHashCache_;
      void trackPv(llvm::Value *pv);
      void emitScopeCleanup();  /* free all tracked pvs in all active scopes */
@@ -676,6 +683,22 @@ private:
     int  doFrameDepth_ = 0;
     bool fnNeedsWantarray_ = false;
     bool doBlockValue_ = false;     /* the next emitBlockLast is a do-block */
+    /* D299d: lexical `use warnings` state (categories perlc emits) */
+    struct WarnState { bool uninit = false, numeric = false, misc = false, untie = false; };
+    WarnState warn_;
+    WarnState defaultWarn_;   /* every file's starting state (-w: all on) */
+    std::vector<WarnState> warnStack_;
+    std::unordered_map<const Node *, WarnState> subWarn_;
+    std::unordered_map<std::string, WarnState> warnFiles_;   /* per source file */
+    std::unordered_map<const Node *, std::string> subFile_;   /* a named sub's source file */
+    llvm::Value *warnFileGV();
+    std::string warnFile_;
+    const char *matchOp_ = "pattern match (m//)";   /* emitMatchSubject's op name */
+    std::unordered_map<std::string, std::string> ourPkg_;   /* D299d: `our` name -> package */
+    static void applyWarnings(const Node &n, WarnState &w);
+    void collectSubWarnings(const Node &program);
+    void emitWarnArg(llvm::Value *pv, const Node *operand, const char *op, int line,
+                     bool sole, bool numeric);
     std::vector<std::unique_ptr<Node>> synthNodes_;   /* D299: nodes codegen builds (kept alive) */
     bool noTieSync_ = false;       /* emitArrayPtr: skip the tied-array sync */
     std::unordered_set<std::string> escapedCtrs_; /* lexical containers never freed */

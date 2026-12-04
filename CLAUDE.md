@@ -13,7 +13,7 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
 
 ## Open (2026-12-03)
 
-`make test-all` is 903/903 (and `make test-opt2` 903/903), then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 911/911 (and `make test-opt2` 911/911), then `D271_OK`, `D276_OK`, and `D259_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
@@ -48,7 +48,18 @@ in a sub body see its lexicals (first instance), `do { return }` returns,
 statement-temporary leaks in print/printf/split/substr/index/tr/match/
 select, scope exit in reverse order, plus the bugs listed in TESTS.md
 D299), and D299b (hash keys with and without the UTF-8 flag are one key
-when perl's are; `use utf8` literals and barewords). Still open:
+when perl's are; `use utf8` literals and barewords), and D299c (the
+survey-only list: slice deletes, Getopt::Long Configure, undeclared
+package scalars, Encode aliases), and D299d (run-time warnings under `use
+warnings`). Still open:
+
+- Warnings not covered (D299d): `sort`'s "in sort", compile-time warnings,
+  categories other than uninitialized/numeric/misc/untie, FATAL.
+- Not open, a design note (D299d): `warn_` is the lexical `use warnings`
+  state (scope stack, per source file via WarningsStmt "file" markers,
+  per named sub via `subWarn_`). A new operation that perl warns about
+  calls `emitWarnArg(value, operandNode, "op name", line, sole, numeric)`
+  after evaluating each operand.
 
 - Not open, a design note (D299b): a hash key from a Perl value goes
   through `hash_key_dup` (Latin-1 downgrade, or a "wide" key), which sets

@@ -2335,6 +2335,22 @@ int main(int argc, char **argv) {
         CodeGen cg(debugSymbols, optLevel);
         if (lexer.hasDataSection()) cg.setDataSection(lexer.dataSection());
         cg.setEnglishEnabled(parser.getEnglishEnabled());
+        {   /* D299d: `#!perl -w` turns on warnings everywhere ($^W) */
+            bool dashW = false;
+            if (src.rfind("#!", 0) == 0) {
+                std::string first = src.substr(0, src.find('\n'));
+                if (first.find("perl") != std::string::npos) {
+                    std::istringstream fs(first.substr(first.find("perl")));
+                    std::string w;
+                    fs >> w;   /* the interpreter word */
+                    while (fs >> w)
+                        if (w.size() > 1 && w[0] == '-' && w[1] != '-' &&
+                            w.find('w') != std::string::npos && w.find('W') == std::string::npos)
+                            dashW = true;
+                }
+            }
+            cg.setGlobalWarnings(dashW);
+        }
         cg.setThreadsShared(parser.getThreadsShared());
         cg.setAutodieEnabled(parser.getAutodieEnabled());
         cg.setOpenStdUtf8(parser.getOpenStdUtf8());
