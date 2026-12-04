@@ -657,7 +657,18 @@ NodePtr Parser::parseBlock() {
     return makeBlock(std::move(stmts), line);
 }
 
+/* D299f: a statement that follows one perlc ended without its `;` (a
+   construct perlc reads differently from perl) is marked, so compile-time
+   void warnings skip it. */
 NodePtr Parser::parseStmt() {
+    bool after = noSemi_;
+    noSemi_ = false;
+    NodePtr n = parseStmtInner();
+    if (after && n && n->kind == NK::ExprStmt) n->name = "nosemi";
+    return n;
+}
+
+NodePtr Parser::parseStmtInner() {
     int line = cur().line;
 
     /* A bare `;` is a legal null/empty statement in real Perl — most
@@ -866,9 +877,11 @@ NodePtr Parser::parseStmt() {
             if (match(TK::ASSIGN)) n->left = parseLowNot();
             return parseModifier(std::move(n), line);
         }
+        bool fusedBar = cur().text == "|";   /* D299f: $| is one token */
         consume(TK::SCALAR, "$");
         std::string varName;
-        if (check(TK::SLASH))     { advance(); varName = "/"; }
+        if (fusedBar) varName = "|";
+        else if (check(TK::SLASH))     { advance(); varName = "/"; }
         else if (check(TK::NOT))  { advance(); varName = "!"; }
         else if (check(TK::DOT))  { advance(); varName = "."; }
         else if (check(TK::COMMA)){ advance(); varName = ","; }
@@ -2470,6 +2483,7 @@ NodePtr Parser::parseModifier(NodePtr stmt, int line) {
         if (neg) cond = makeUnary("!", std::move(cond), line);
         NodeList body; body.push_back(std::move(stmt));
         auto n = std::make_unique<Node>(); n->kind = NK::While; n->line = line;
+        n->name = "modifier";   /* D299f: perl voids it with the enclosing unit (sval is a label) */
         n->cond = std::move(cond); n->body = makeBlock(std::move(body), line);
         match(TK::SEMI);
         return n;
@@ -2521,7 +2535,7 @@ NodePtr Parser::parseModifier(NodePtr stmt, int line) {
     /* D191: tolerate a trailing comma after the statement (`push @a,` or
        `my $x = 5,` before `;`/`}`). */
     consumeTrailingComma();
-    match(TK::SEMI);
+    if (!match(TK::SEMI) && !check(TK::RBRACE) && !check(TK::EOF_TOK)) noSemi_ = true;
     return stmt;
 }
 
@@ -3480,7 +3494,12 @@ NodePtr Parser::parseSubscript(NodePtr base, int line) {
 }
 
 NodePtr Parser::parsePostfix() {
+    bool bareTok = check(TK::IDENT);
+    std::string bareText = bareTok ? cur().text : std::string();
     auto expr = parsePrimary();
+    /* D299f: a bareword read as a string (no void warning for it) */
+    if (bareTok && expr && expr->kind == NK::StringLit && expr->sval == bareText)
+        expr->name = "bareword";
     int ln = expr->line;
     /* enter subscript chain for explicit -> or adjacent [ / { after a subscript kind */
     auto isSubscriptable = [](NK k) {
@@ -4286,6 +4305,10 @@ NodePtr Parser::parsePrimary() {
         if (cur().text == "]") {
             advance();
             return makeScalar("]", line);
+        }
+        if (cur().text == "|") {   /* D299f: $| (single token) */
+            advance();
+            return makeScalar("|", line);
         }
         advance(); /* skip $ */
         /* $@ — eval error variable */
@@ -6112,7 +6135,7 @@ NodePtr Parser::parsePrimary() {
         advance(); bool hp = match(TK::LPAREN);
         auto fh = parseFhArg(hp);
         NodePtr layer;
-        if (match(TK::COMMA)) layer = parseListOpArg(hp);
+        if (match(TK::COMMA) || match(TK::FATARROW)) layer = parseListOpArg(hp);   /* D299f: => */
         if (hp) consume(TK::RPAREN, ")");
         auto n = std::make_unique<Node>(); n->kind = NK::BinmodeFunc; n->line = line;
         n->left = std::move(fh); n->right = std::move(layer); return n;
@@ -7623,6 +7646,7 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line) {
     auto result = std::move(parts[0]);
     for (size_t j = 1; j < parts.size(); j++)
         result = makeBin(".", std::move(result), std::move(parts[j]), line);
+    result->ival = 2;   /* D299f: an interpolated string ("Useless use of string") */
     return result;
 }
 

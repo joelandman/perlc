@@ -103,6 +103,7 @@ private:
     std::map<std::string,std::map<std::string,std::string>> importMap_;  /* pkg → (short → qualified call names) */
     std::map<std::string,NodePtr>     constMap_;   /* constant name → parsed AST */
     std::map<std::string,std::string> protoMap_;   /* sub name → prototype string */
+    bool noSemi_ = false;        /* D299f: the last statement ended without `;` mid-block */
     bool inKeyContext_ = false;  /* true when parsing hash keys — barewords are strings */
 
     /* D56: warnings pragma state */
@@ -136,6 +137,7 @@ private:
     bool   match(TK k);
 
     NodePtr parseStmt();
+    NodePtr parseStmtInner();
     NodePtr parseTie(int line); /* tie VAR, CLASS, LIST — statement or expression */
     NodePtr parseBlock();
     bool scanBraceHashLike();

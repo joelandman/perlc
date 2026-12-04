@@ -18,6 +18,8 @@
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <stdexcept>
 #include <sstream>
+#include <cmath>
+#include <climits>
 #include <fstream>
 #include <unistd.h>
 #include <set>
@@ -1936,6 +1938,7 @@ void CodeGen::applyWarnings(const Node &n, WarnState &w) {
         set(w.uninit, w.fUninit); set(w.numeric, w.fNumeric); set(w.misc, w.fMisc);
         set(w.untie, w.fUntie); set(w.substr, w.fSubstr); set(w.io, w.fIo);
         set(w.recursion, w.fRecursion); set(w.printf_, w.fPrintf);
+        set(w.void_, w.fVoid); set(w.redefine, w.fRedefine);
     };
     while (ss >> c) {
         if (c == "FATAL") { mode = 1; continue; }
@@ -1950,6 +1953,8 @@ void CodeGen::applyWarnings(const Node &n, WarnState &w) {
         else if (c == "io" || c == "closed" || c == "unopened") set(w.io, w.fIo);
         else if (c == "recursion") set(w.recursion, w.fRecursion);
         else if (c == "printf" || c == "missing" || c == "redundant") set(w.printf_, w.fPrintf);
+        else if (c == "void") set(w.void_, w.fVoid);
+        else if (c == "redefine") set(w.redefine, w.fRedefine);
     }
     if (!any) setAll();   /* `use warnings`, `use warnings FATAL => ...` without a list */
 }
@@ -2017,6 +2022,487 @@ void CodeGen::collectSubWarnings(const Node &program) {
     };
     WarnState w = defaultWarn_;
     walk(program, w);
+}
+
+/* D299f: compile-time warnings perl prints before the program runs:
+   "Useless use of ... in void context" (void) and "Subroutine NAME
+   redefined" (redefine). Perl voids a sub body, a loop body, a map/grep/
+   sort block and a do/eval block in a value position when it finishes
+   compiling it, and the rest of the main program at the end, so each such
+   unit's messages are appended when its walk completes. */
+static char myDeclSigil(const Node &my);
+static std::string myDeclBare(const Node &my);
+namespace {
+struct CtConst { bool isStr = false, isInt = false, uv = false; std::string s; long long i = 0; double d = 0; };
+}
+static bool ctPureLit(const Node &e) {
+    switch (e.kind) {
+    case NK::IntLit: case NK::FloatLit: case NK::StringLit: case NK::UndefLit: return true;
+    case NK::BinOp: case NK::UnaryOp:
+        return (!e.left || ctPureLit(*e.left)) && (!e.right || ctPureLit(*e.right)) &&
+               (!e.cond || ctPureLit(*e.cond));
+    default: return false;
+    }
+}
+static std::string ctNum(double d) {
+    if (std::isinf(d)) return d < 0 ? "-Inf" : "Inf";
+    if (std::isnan(d)) return "NaN";
+    char b[64]; snprintf(b, sizeof b, "%.15g", d); return b;
+}
+static std::string ctStr(const CtConst &c) {
+    if (c.uv) return std::to_string((unsigned long long)c.i);
+    return c.isStr ? c.s : c.isInt ? std::to_string(c.i) : ctNum(c.d);
+}
+static double ctD(const CtConst &c) { return c.isInt ? (double)c.i : c.d; }
+static bool ctFold(const Node &e, CtConst &out) {
+    CtConst a, b;
+    switch (e.kind) {
+    case NK::IntLit: out.isInt = true; out.i = e.ival; return true;
+    case NK::FloatLit: out.d = e.fval; return true;
+    case NK::StringLit: out.isStr = true; out.s = e.sval; return true;
+    case NK::UnaryOp:
+        if (e.sval == "~" && e.left && ctFold(*e.left, a) && a.isInt && !a.uv) {
+            out.isInt = out.uv = true; out.i = ~a.i; return true;
+        }
+        if (e.sval != "-" || !e.left || !ctFold(*e.left, a) || a.isStr || a.uv) return false;
+        if (a.isInt && a.i != LLONG_MIN) { out.isInt = true; out.i = -a.i; } else out.d = -ctD(a);
+        return true;
+    case NK::BinOp: {
+        const std::string &op = e.sval;
+        if (!e.left || !e.right || !ctFold(*e.left, a) || !ctFold(*e.right, b)) return false;
+        if (op == ".") { out.isStr = true; out.s = ctStr(a) + ctStr(b); return true; }
+        if (op == "x") {
+            if (e.left->kind == NK::ArrayLit || b.isStr || !b.isInt || b.i < 0 || b.i > 1000) return false;
+            out.isStr = true; std::string base = ctStr(a);
+            for (long long k = 0; k < b.i; k++) out.s += base;
+            return true;
+        }
+        auto numify = [](CtConst &x) {   /* a string that is wholly a number */
+            if (!x.isStr) return true;
+            if (x.s.empty()) return false;
+            char *end; const char *p = x.s.c_str();
+            long long iv = strtoll(p, &end, 10);
+            if (!*end && end != p) { x.isStr = false; x.isInt = true; x.i = iv; return true; }
+            double dv = strtod(p, &end);
+            if (*end || end == p || isspace((unsigned char)*p)) return false;
+            x.isStr = false; x.d = dv; return true;
+        };
+        if (a.uv || b.uv || !numify(a) || !numify(b)) return false;
+        long long r;
+        if (op == "+" || op == "-" || op == "*") {
+            if (a.isInt && b.isInt &&
+                !(op == "+" ? __builtin_add_overflow(a.i, b.i, &r)
+                  : op == "-" ? __builtin_sub_overflow(a.i, b.i, &r)
+                              : __builtin_mul_overflow(a.i, b.i, &r))) {
+                out.isInt = true; out.i = r; return true;
+            }
+            out.d = op == "+" ? ctD(a) + ctD(b) : op == "-" ? ctD(a) - ctD(b) : ctD(a) * ctD(b);
+            return true;
+        }
+        if (op == "/") { if (ctD(b) == 0) return false; out.d = ctD(a) / ctD(b); return true; }
+        if (op == "%") {
+            if (!a.isInt || !b.isInt || b.i == 0) return false;
+            long long m = a.i % b.i;
+            if (m != 0 && ((m < 0) != (b.i < 0))) m += b.i;
+            out.isInt = true; out.i = m; return true;
+        }
+        if (op == "**") {
+            double d = std::pow(ctD(a), ctD(b));
+            if (a.isInt && b.isInt && b.i >= 0 && std::fabs(d) < 9007199254740992.0) {
+                out.isInt = true; out.i = (long long)d;
+            } else out.d = d;
+            return true;
+        }
+        return false;
+    }
+    case NK::SqrtFunc:
+        if (!e.left || !ctFold(*e.left, a) || a.isStr || ctD(a) < 0) return false;
+        out.d = std::sqrt(ctD(a));
+        return true;
+    case NK::HexFunc: case NK::OctFunc: case NK::ChrFunc: case NK::OrdFunc:
+    case NK::LengthFunc: case NK::UcFunc: case NK::LcFunc: {
+        if (!e.left || !ctFold(*e.left, a)) return false;
+        std::string s = ctStr(a);
+        if (e.kind == NK::LengthFunc) { out.isInt = true; out.i = (long long)s.size(); return true; }
+        if (e.kind == NK::OrdFunc) {
+            if (s.empty() || (unsigned char)s[0] >= 0x80) return false;
+            out.isInt = true; out.i = (unsigned char)s[0]; return true;
+        }
+        if (e.kind == NK::ChrFunc) {
+            if (a.isStr || !a.isInt || a.i < 0 || a.i > 127) return false;
+            out.isStr = true; out.s = std::string(1, (char)a.i); return true;
+        }
+        if (e.kind == NK::UcFunc || e.kind == NK::LcFunc) {
+            for (char c : s) if ((unsigned char)c >= 0x80) return false;
+            out.isStr = true; out.s = s;
+            for (char &c : out.s) c = e.kind == NK::UcFunc ? (char)toupper((unsigned char)c)
+                                                         : (char)tolower((unsigned char)c);
+            return true;
+        }
+        if (!a.isStr) return false;
+        const char *p = s.c_str();
+        int base = e.kind == NK::HexFunc ? 16 : 8;
+        if (e.kind == NK::HexFunc && (!strncmp(p, "0x", 2) || !strncmp(p, "0X", 2))) p += 2;
+        else if (e.kind == NK::OctFunc && (p[0] == 'x' || p[0] == 'X')) { p++; base = 16; }
+        else if (e.kind == NK::OctFunc && (!strncmp(p, "0x", 2) || !strncmp(p, "0X", 2))) { p += 2; base = 16; }
+        else if (e.kind == NK::OctFunc && (p[0] == 'b' || p[0] == 'B')) { p++; base = 2; }
+        else if (e.kind == NK::OctFunc && (!strncmp(p, "0b", 2) || !strncmp(p, "0B", 2))) { p += 2; base = 2; }
+        if (!*p) return false;
+        char *end; long long v = strtoll(p, &end, base);
+        if (*end) return false;
+        out.isInt = true; out.i = v; return true;
+    }
+    default: return false;
+    }
+}
+/* perl's pv_pretty: quoted, escaped, at most 32 characters, then "..." */
+static std::string ctQuote(const std::string &s) {
+    std::string o;
+    bool cut = false;
+    for (size_t k = 0; k < s.size(); k++) {
+        unsigned char c = (unsigned char)s[k];
+        std::string piece;
+        if (c == '"') piece = "\\\"";
+        else if (c == '\\') piece = "\\\\";
+        else if (c == '\n') piece = "\\n";
+        else if (c == '\r') piece = "\\r";
+        else if (c == '\t') piece = "\\t";
+        else if (c == '\f') piece = "\\f";
+        else if (c >= 0xc4 && c < 0xf5) {   /* UTF-8 of a code point above 0xFF */
+            int len = c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+            unsigned cp = c & (len == 2 ? 0x1f : len == 3 ? 0x0f : 0x07);
+            bool ok = k + len <= s.size();
+            for (int j = 1; ok && j < len; j++) {
+                unsigned char cc = (unsigned char)s[k + j];
+                if ((cc & 0xc0) != 0x80) ok = false; else cp = (cp << 6) | (cc & 0x3f);
+            }
+            if (ok) {
+                char b[16]; snprintf(b, sizeof b, "\\x{%x}", cp); piece = b;
+                if (o.size() + piece.size() > 32) { cut = true; break; }
+                o += piece; k += len - 1; continue;
+            }
+            char b[8]; snprintf(b, sizeof b, "\\%o", c); piece = b;
+        }
+        else if (c < 0x20 || c >= 0x7f) {
+            bool digitNext = k + 1 < s.size() && isdigit((unsigned char)s[k + 1]);
+            char b[8]; snprintf(b, sizeof b, digitNext ? "\\%03o" : "\\%o", c); piece = b;
+        } else piece = std::string(1, (char)c);
+        if (o.size() + piece.size() > 32) { cut = true; break; }
+        o += piece;
+    }
+    return "\"" + o + "\"" + (cut ? "..." : "");
+}
+
+void CodeGen::collectCompileWarnings(const Node &program) {
+    ctWarnings_.clear();
+    struct Ctx { WarnState w; std::string file, pkg = "main"; };
+    std::unordered_map<std::string, WarnState> files;
+    std::vector<std::unordered_map<std::string, bool>> lex(1);   /* sigil+name -> `my` */
+    std::unordered_set<std::string> defined;
+    std::vector<CtWarn> &out = ctWarnings_;
+    auto isPrivate = [&](const std::string &key) {
+        for (auto it = lex.rbegin(); it != lex.rend(); ++it) {
+            auto f = it->find(key);
+            if (f != it->end()) return f->second;
+        }
+        return false;
+    };
+    auto declare = [&](const Node &my) {
+        char sg = myDeclSigil(my);
+        lex.back()[std::string(1, sg) + myDeclBare(my)] = !(my.ival & 2);
+    };
+
+    std::function<void(const Node &, std::vector<CtWarn> &, Ctx &)> useless;
+    std::function<void(const Node &, std::vector<CtWarn> &, Ctx &)> walkExpr;
+    std::function<void(const Node &, bool, std::vector<CtWarn> &, Ctx &)> walkStmt;
+    std::function<void(const NodeList &, bool, std::vector<CtWarn> &, Ctx &)> walkStmts;
+
+    auto warnVoid = [&](std::vector<CtWarn> &sink, Ctx &c, const std::string &what, int line) {
+        if (c.w.void_)
+            sink.push_back({"Useless use of " + what + " in void context", c.file, line, c.w.fVoid});
+    };
+    /* a block whose own scope holds its `my`s */
+    auto walkBlock = [&](const Node &b, bool lastVoid, std::vector<CtWarn> &sink, Ctx &c) {
+        Ctx inner = c;
+        lex.emplace_back();
+        if (b.kind == NK::Block || b.kind == NK::FlatBlock) walkStmts(b.args, lastVoid, sink, inner);
+        else walkStmt(b, lastVoid, sink, inner);
+        lex.pop_back();
+    };
+    /* a unit: its messages land when it is complete */
+    auto unit = [&](const Node &b, bool lastVoid, Ctx &c) {
+        std::vector<CtWarn> pending;
+        walkBlock(b, lastVoid, pending, c);
+        out.insert(out.end(), pending.begin(), pending.end());
+    };
+
+    useless = [&](const Node &e, std::vector<CtWarn> &sink, Ctx &c) {
+        static const std::unordered_map<std::string, std::string> binDesc = {
+            {"+", "addition (+)"}, {"-", "subtraction (-)"}, {"*", "multiplication (*)"},
+            {"/", "division (/)"}, {"%", "modulus (%)"}, {"**", "exponentiation (**)"},
+            {".", "concatenation (.) or string"}, {"x", "repeat (x)"},
+            {"==", "numeric eq (==)"}, {"!=", "numeric ne (!=)"}, {"<", "numeric lt (<)"},
+            {">", "numeric gt (>)"}, {"<=", "numeric le (<=)"}, {">=", "numeric ge (>=)"},
+            {"<=>", "numeric comparison (<=>)"}, {"eq", "string eq"}, {"ne", "string ne"},
+            {"lt", "string lt"}, {"gt", "string gt"}, {"le", "string le"}, {"ge", "string ge"},
+            {"cmp", "string comparison (cmp)"}, {"&", "bitwise and (&)"},
+            {"|", "bitwise or (|)"}, {"^", "bitwise xor (^)"}, {"<<", "left bitshift (<<)"},
+            {">>", "right bitshift (>>)"}};
+        CtConst k;
+        switch (e.kind) {
+        case NK::IntLit: case NK::FloatLit: case NK::StringLit: case NK::BinOp: case NK::UnaryOp:
+        case NK::HexFunc: case NK::OctFunc: case NK::ChrFunc: case NK::OrdFunc:
+        case NK::LengthFunc: case NK::UcFunc: case NK::LcFunc: case NK::SqrtFunc:
+            if (e.kind == NK::StringLit && e.name == "bareword") return;
+            if (ctFold(e, k)) {
+                if (!k.isStr && (ctD(k) == 0 || ctD(k) == 1)) return;
+                warnVoid(sink, c, "a constant (" + (k.isStr ? ctQuote(k.s) : ctStr(k)) + ")", e.line);
+                return;
+            }
+            break;
+        default: break;
+        }
+        switch (e.kind) {
+        case NK::ScalarVar:
+            warnVoid(sink, c, isPrivate("$" + e.name) ? "private variable" : "a variable", e.line); return;
+        case NK::ArrayVar:
+            warnVoid(sink, c, isPrivate("@" + e.name) ? "private array" : "a variable", e.line); return;
+        case NK::HashVar:
+            warnVoid(sink, c, isPrivate("%" + e.name) ? "private hash" : "a variable", e.line); return;
+        case NK::DerefScalar: case NK::DerefArray: case NK::DerefHash:
+            warnVoid(sink, c, "a variable", e.line); return;
+        case NK::ArrayElem: warnVoid(sink, c, "array element", e.line); return;
+        case NK::HashElem: warnVoid(sink, c, "hash element", e.line); return;
+        case NK::ArrowDeref:
+            if (e.sval == "array" || e.sval == "hash")
+                warnVoid(sink, c, e.sval == "array" ? "array element" : "hash element", e.line);
+            return;
+        case NK::ArraySlice: warnVoid(sink, c, "array slice", e.line); return;
+        case NK::HashSlice: warnVoid(sink, c, "hash slice", e.line); return;
+        case NK::InterpolatedStr: warnVoid(sink, c, "string", e.line); return;
+        case NK::ArrayLit: for (auto &a : e.args) if (a) useless(*a, sink, c); return;
+        case NK::AnonArray: case NK::RepeatArray: warnVoid(sink, c, "anonymous array ([])", e.line); return;
+        case NK::AnonHash: warnVoid(sink, c, "anonymous hash ({})", e.line); return;
+        case NK::RefScalar: case NK::RefArray: case NK::RefHash:
+            warnVoid(sink, c, "single ref constructor", e.line); return;
+        case NK::WantarrayFunc: warnVoid(sink, c, "wantarray", e.line); return;
+        case NK::LengthFunc: warnVoid(sink, c, "length", e.line); return;
+        case NK::DefinedFunc: warnVoid(sink, c, "defined operator", e.line); return;
+        case NK::RefFunc: warnVoid(sink, c, "reference-type operator", e.line); return;
+        case NK::UcFunc: warnVoid(sink, c, "uc", e.line); return;
+        case NK::LcFunc: warnVoid(sink, c, "lc", e.line); return;
+        case NK::UcfirstFunc: warnVoid(sink, c, "ucfirst", e.line); return;
+        case NK::LcfirstFunc: warnVoid(sink, c, "lcfirst", e.line); return;
+        case NK::JoinFunc: warnVoid(sink, c, "join or string", e.line); return;
+        case NK::SprintfFunc: warnVoid(sink, c, "sprintf", e.line); return;
+        case NK::SortFunc: warnVoid(sink, c, "sort", e.line); return;
+        case NK::ReverseFunc: warnVoid(sink, c, "reverse", e.line); return;
+        case NK::AbsFunc: warnVoid(sink, c, "abs", e.line); return;
+        case NK::IntFunc: warnVoid(sink, c, "int", e.line); return;
+        case NK::SqrtFunc: warnVoid(sink, c, "sqrt", e.line); return;
+        case NK::HexFunc: warnVoid(sink, c, "hex", e.line); return;
+        case NK::OctFunc: warnVoid(sink, c, "oct", e.line); return;
+        case NK::ChrFunc: warnVoid(sink, c, "chr", e.line); return;
+        case NK::OrdFunc: warnVoid(sink, c, "ord", e.line); return;
+        case NK::IndexFunc: warnVoid(sink, c, "index", e.line); return;
+        case NK::RindexFunc: warnVoid(sink, c, "rindex", e.line); return;
+        case NK::TimeFunc: warnVoid(sink, c, "time", e.line); return;
+        case NK::SubstrFunc:
+            if (e.args.size() < 4) warnVoid(sink, c, "substr", e.line);
+            return;
+        case NK::UnaryOp:
+            if (e.left && ctPureLit(*e.left)) return;
+            if (e.sval == "-") warnVoid(sink, c, "negation (-)", e.line);
+            else if (e.sval == "!") warnVoid(sink, c, "not", e.line);
+            else if (e.sval == "~") warnVoid(sink, c, "1's complement (~)", e.line);
+            return;
+        case NK::BinOp: {
+            const std::string &op = e.sval;
+            if (op == "&&" || op == "||" || op == "//" || op == "and" || op == "or") {
+                if (e.right) useless(*e.right, sink, c);
+                return;
+            }
+            if (op == "?:") {
+                if (e.cond) { CtConst cc; if (ctFold(*e.cond, cc)) return; }
+                if (e.left) useless(*e.left, sink, c);
+                if (e.right) useless(*e.right, sink, c);
+                return;
+            }
+            if (ctPureLit(e)) return;
+            if (op == "x" && e.left && e.left->kind == NK::ArrayLit) return;
+            if (op == "." && e.ival) { warnVoid(sink, c, "string", e.line); return; }
+            auto d = binDesc.find(op);
+            if (d != binDesc.end()) warnVoid(sink, c, d->second, e.line);
+            return;
+        }
+        default: return;
+        }
+    };
+
+    walkExpr = [&](const Node &e, std::vector<CtWarn> &sink, Ctx &c) {
+        switch (e.kind) {
+        case NK::AnonSub: if (e.body) unit(*e.body, false, c); return;
+        case NK::Block: unit(e, false, c); return;                     /* do { } in a value position */
+        case NK::EvalBlock: if (e.body) unit(*e.body, false, c); return;
+        case NK::My: declare(e); if (e.right) walkExpr(*e.right, sink, c); return;
+        case NK::MapFunc: case NK::GrepFunc: case NK::SortFunc: case NK::FirstFunc:
+        case NK::AnyFunc: case NK::AllFunc: case NK::NoneFunc: case NK::ReduceFunc:
+            if (e.body) unit(*e.body, false, c);
+            for (auto &a : e.args) if (a) walkExpr(*a, sink, c);
+            for (const Node *x : {e.left.get(), e.right.get()}) if (x) walkExpr(*x, sink, c);
+            return;
+        default: break;
+        }
+        for (const Node *x : {e.left.get(), e.right.get(), e.cond.get(), e.init.get(),
+                              e.step.get(), e.body.get(), e.contBlock.get()})
+            if (x) walkExpr(*x, sink, c);
+        for (auto &a : e.args) if (a) walkExpr(*a, sink, c);
+        for (auto &b : e.branches) {
+            if (b.cond) walkExpr(*b.cond, sink, c);
+            if (b.body) walkExpr(*b.body, sink, c);
+        }
+    };
+
+    walkStmt = [&](const Node &n, bool isVoid, std::vector<CtWarn> &sink, Ctx &c) {
+        switch (n.kind) {
+        case NK::WarningsStmt:
+            if (n.sval == "file") {
+                files[c.file] = c.w;
+                c.file = n.name;
+                auto it = files.find(c.file);
+                c.w = it != files.end() ? it->second : defaultWarn_;
+                c.pkg = "main";
+            } else applyWarnings(n, c.w);
+            return;
+        case NK::PackageStmt: c.pkg = n.sval; return;
+        case NK::ExprStmt:
+            if (!n.left) return;
+            if (n.name == "nosemi") isVoid = false;   /* perlc split a statement perl reads whole */
+            if (n.left->kind == NK::Block) { walkBlock(*n.left, isVoid, sink, c); return; }
+            if (n.left->kind == NK::EvalBlock) {
+                if (n.left->body) walkBlock(*n.left->body, isVoid, sink, c);
+                return;
+            }
+            if (isVoid) useless(*n.left, sink, c);
+            walkExpr(*n.left, sink, c);
+            return;
+        case NK::Block: walkBlock(n, isVoid, sink, c); return;
+        case NK::FlatBlock: walkStmts(n.args, isVoid, sink, c); return;
+        case NK::If:
+            for (auto &b : n.branches) {
+                if (b.cond) {
+                    walkExpr(*b.cond, sink, c);
+                    CtConst cc;
+                    if (ctFold(*b.cond, cc) && !(cc.isStr ? (!cc.s.empty() && cc.s != "0") : ctD(cc) != 0))
+                        continue;
+                }
+                if (b.body) walkBlock(*b.body, isVoid, sink, c);
+            }
+            return;
+        case NK::While: {
+            CtConst cc;
+            if (n.cond) {
+                if (n.name == "modifier" && ctFold(*n.cond, cc) &&
+                    !(cc.isStr ? (!cc.s.empty() && cc.s != "0") : ctD(cc) != 0))
+                    return;
+                walkExpr(*n.cond, sink, c);
+            }
+            if (n.name == "modifier") { if (n.body) walkBlock(*n.body, true, sink, c); return; }
+            std::vector<CtWarn> pending;
+            if (n.body) walkBlock(*n.body, true, pending, c);
+            if (n.contBlock) walkBlock(*n.contBlock, true, pending, c);
+            out.insert(out.end(), pending.begin(), pending.end());
+            return;
+        }
+        case NK::For: case NK::Foreach: {
+            std::vector<CtWarn> pending;
+            Ctx inner = c;
+            lex.emplace_back();
+            for (const Node *x : {n.init.get(), n.cond.get(), n.step.get()})
+                if (x) { if (x->kind == NK::My) declare(*x); walkExpr(*x, sink, inner); }
+            for (auto &a : n.args) if (a) walkExpr(*a, sink, inner);
+            if (n.kind == NK::Foreach && n.name != "_") lex.back()["$" + n.name] = true;
+            if (n.body) walkBlock(*n.body, true, pending, inner);
+            if (n.contBlock) walkBlock(*n.contBlock, true, pending, inner);
+            lex.pop_back();
+            out.insert(out.end(), pending.begin(), pending.end());
+            return;
+        }
+        case NK::DoWhile:
+            if (n.body) walkBlock(*n.body, true, sink, c);
+            if (n.cond) walkExpr(*n.cond, sink, c);
+            return;
+        case NK::SubDef: {
+            if (!n.body) return;
+            Ctx inner = c;
+            unit(*n.body, false, inner);
+            std::string key = n.name.find("::") != std::string::npos ? n.name : "main::" + n.name;
+            if (!defined.insert(key).second && c.w.redefine) {
+                std::string shown = n.name;
+                if (c.pkg != "main" && shown.compare(0, c.pkg.size() + 2, c.pkg + "::") == 0)
+                    shown = shown.substr(c.pkg.size() + 2);
+                out.push_back({"Subroutine " + shown + " redefined", c.file, n.line, c.w.fRedefine});
+            }
+            return;
+        }
+        case NK::BeginBlock: case NK::EndBlock:
+            if (n.body) unit(*n.body, false, c);
+            if (n.kind == NK::EndBlock) out.push_back({"", "", n.line, false, &n});
+            return;
+        case NK::My: declare(n); if (n.right) walkExpr(*n.right, sink, c); return;
+        default:
+            walkExpr(n, sink, c);
+            return;
+        }
+    };
+
+    walkStmts = [&](const NodeList &stmts, bool lastVoid, std::vector<CtWarn> &sink, Ctx &c) {
+        auto runtimeStmt = [](const Node *x) {
+            return x && x->kind != NK::SubDef && x->kind != NK::WarningsStmt &&
+                   x->kind != NK::PackageStmt && x->kind != NK::FormatDecl &&
+                   x->kind != NK::BeginBlock && x->kind != NK::EndBlock && x->kind != NK::UseStmt;
+        };
+        long last = -1;
+        for (size_t k = 0; k < stmts.size(); k++) if (runtimeStmt(stmts[k].get())) last = (long)k;
+        for (size_t k = 0; k < stmts.size(); k++)
+            if (stmts[k]) walkStmt(*stmts[k], (long)k == last ? lastVoid : true, sink, c);
+    };
+
+    /* the program: inlined modules (each file's last statement is
+       require's value), then the main script (all of it void) */
+    Ctx c; c.w = defaultWarn_;
+    std::vector<CtWarn> mainPending;
+    const NodeList &top = program.args;
+    std::vector<long> lastOf(top.size(), -1);
+    {
+        long segStart = 0, lastRt = -1;
+        auto close = [&](long end) { for (long k = segStart; k < end; k++) lastOf[k] = lastRt; };
+        for (size_t k = 0; k < top.size(); k++) {
+            const Node *x = top[k].get();
+            if (x && x->kind == NK::WarningsStmt && x->sval == "file") {
+                close((long)k); segStart = (long)k; lastRt = -1;
+            } else if (x && x->kind != NK::SubDef && x->kind != NK::WarningsStmt &&
+                       x->kind != NK::PackageStmt && x->kind != NK::BeginBlock &&
+                       x->kind != NK::EndBlock && x->kind != NK::FormatDecl &&
+                       x->kind != NK::UseStmt) {
+                lastRt = (long)k;
+            }
+        }
+        close((long)top.size());
+    }
+    long mainStart = 0;   /* inlined modules come first; the last file is the script */
+    for (size_t k = 0; k < top.size(); k++)
+        if (top[k] && top[k]->kind == NK::WarningsStmt && top[k]->sval == "file") mainStart = (long)k;
+    for (size_t k = 0; k < top.size(); k++) {
+        if (!top[k]) continue;
+        bool isVoid = !((long)k == lastOf[k] && (long)k < mainStart);
+        if (top[k]->kind == NK::WarningsStmt && top[k]->sval == "file") {
+            out.insert(out.end(), mainPending.begin(), mainPending.end());   /* a module's own end */
+            mainPending.clear();
+        }
+        walkStmt(*top[k], isVoid, mainPending, c);
+    }
+    out.insert(out.end(), mainPending.begin(), mainPending.end());
 }
 
 /* D299d: the source file a warning names (an inlined module's own file) */
@@ -8658,6 +9144,12 @@ void CodeGen::compile(const Node &program, const std::string &modName,
         subs_.erase(std::remove_if(subs_.begin(), subs_.end(), [&](const Node *sd) {
             return sd && !sd->body && defined.count(sd->name);
         }), subs_.end());
+        /* D299f: a sub defined twice is its last definition, as in perl */
+        std::unordered_map<std::string, const Node *> lastDef;
+        for (auto *sd : subs_) if (sd && sd->body) lastDef[sd->name] = sd;
+        subs_.erase(std::remove_if(subs_.begin(), subs_.end(), [&](const Node *sd) {
+            return sd && sd->body && lastDef[sd->name] != sd;
+        }), subs_.end());
     }
     /* D292: which subs write their @_ elements */
     s_aliasSubs.clear(); s_aliasMethods.clear(); s_aliasCodeRefs = false;
@@ -9133,6 +9625,27 @@ void CodeGen::compile(const Node &program, const std::string &modName,
         /* capture local() save depth at function entry */
         localDepthAlloca_ = createEntryAlloca(i32Ty, nullptr, "local.depth");
         builder_.CreateStore(callRT("perl_local_save_depth", {}), localDepthAlloca_);
+
+        /* D299f: compile-time warnings, in perl's order, before anything runs
+           (after the exit handler: a FATAL one still runs END blocks) */
+        collectCompileWarnings(program);
+        endRegBB_.clear();
+        for (auto &cw : ctWarnings_) {
+            if (cw.endBlock) {   /* filled in when the END block is emitted */
+                auto *bb = BasicBlock::Create(ctx_, "endreg", mainFn);
+                auto *next = BasicBlock::Create(ctx_, "endreg.next", mainFn);
+                builder_.CreateBr(bb);
+                IRBuilder<>(bb).CreateBr(next);
+                builder_.SetInsertPoint(next);
+                endRegBB_[cw.endBlock] = bb;
+                continue;
+            }
+            emitFatalNext(cw.fatal);
+            callRT("perl_warn_msg", {builder_.CreateGlobalStringPtr(cw.msg, "w.ct"),
+                                     cw.file.empty() ? srcFileGV()
+                                                     : builder_.CreateGlobalStringPtr(cw.file, "w.file"),
+                                     ConstantInt::get(Type::getInt32Ty(ctx_), cw.line)});
+        }
 
         /* D64: same pre-scan as emitSub/AnonSub, for the top-level program body */
         collectClosureCapturedNames(program, capturedNamesInCurrentFn_);
@@ -16204,7 +16717,14 @@ void CodeGen::emitStmtInner(const Node &n) {
         builder_.SetInsertPoint(savedBB);
         /* D290: END blocks run from the exit handler, after the main
            lexicals are released and before global destruction */
-        callRT("perl_register_end", {endFn});
+        auto er = endRegBB_.find(&n);
+        if (er != endRegBB_.end()) {
+            IRBuilder<> rb(er->second->getTerminator());
+            rb.CreateCall(getRTFunc("perl_register_end"), {endFn});
+            endRegBB_.erase(er);   /* registered once */
+        } else {
+            callRT("perl_register_end", {endFn});
+        }
         break;
     }
 
@@ -17345,6 +17865,7 @@ Value *CodeGen::emitExpr(const Node &n) {
         }
         if (n.sval == "~") {
             Value *operand = emitExpr(*n.left);
+            emitWarnArg(operand, n.left.get(), "1's complement (~)", n.line, true, false);   /* D299f */
             Value *result  = callRT("perl_bitnot", {operand});
             freeIfOwned(operand);
             return result;
@@ -22948,6 +23469,11 @@ Value *CodeGen::emitBinOp(const Node &n) {
             {"eq", "string eq", 0}, {"ne", "string ne", 0}, {"lt", "string lt", 0},
             {"gt", "string gt", 0}, {"le", "string le", 0}, {"ge", "string ge", 0},
             {"cmp", "string comparison (cmp)", 0}, {"x", "repeat (x)", 0},
+            /* D299f: bitwise ops (uninitialized only: & | ^ on two strings
+               are string ops) */
+            {"&", "bitwise and (&)", 0}, {"|", "bitwise or (|)", 0},
+            {"^", "bitwise xor (^)", 0}, {"<<", "left bitshift (<<)", 1},
+            {">>", "right bitshift (>>)", 1},
             {nullptr, nullptr, 0}
         };
         for (auto *w = WOPS; w->op; w++)

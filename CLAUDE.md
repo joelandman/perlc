@@ -13,7 +13,7 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
 
 ## Open (2026-12-03)
 
-`make test-all` is 913/913 (and `make test-opt2` 913/913), then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 915/915 (and `make test-opt2` 915/915), then `D271_OK`, `D276_OK`, and `D259_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
@@ -51,11 +51,22 @@ D299), and D299b (hash keys with and without the UTF-8 flag are one key
 when perl's are; `use utf8` literals and barewords), and D299c (the
 survey-only list: slice deletes, Getopt::Long Configure, undeclared
 package scalars, Encode aliases), and D299d (run-time warnings under `use
-warnings`). Still open:
+warnings`), and D299e/D299f (more categories, FATAL, compile-time
+`void`/`redefine`). Still open:
 
-- Warnings not covered: compile-time warnings (`once`, `void`,
-  `redefine`, `syntax`, ...). Run-time categories covered: uninitialized,
-  numeric, misc, untie (D299d), substr, io, printf, recursion, FATAL (D299e).
+- Warnings not covered, a decision (2026-12-04): compile-time categories
+  other than `void` and `redefine` (`once`, `syntax`, `parenthesis`, `qw`,
+  ...), and compile warnings inside `eval STRING` / `do FILE`. Covered:
+  uninitialized, numeric, misc, untie (D299d), substr, io, printf,
+  recursion, FATAL (D299e), void, redefine (D299f). Do not start the
+  others unless asked; `once` would misfire on names perlc's native
+  modules define.
+- Not open, a design note (D299f): compile-time warnings come from
+  `collectCompileWarnings` (an AST pass with its own warnings-state walk),
+  printed at the start of `main`. A unit (sub, loop body, map block,
+  value-position do/eval) appends its messages when its walk completes.
+  END blocks register at program start through `endRegBB_`, at their place
+  in that list.
 - Not open, a decision (2026-12-04): `sort` stays unwarned. Perl's "in
   sort" count (one per undef element plus one per comparison touching
   undef) follows perl's own merge order (pp_sort.c, GPL/Artistic); matching

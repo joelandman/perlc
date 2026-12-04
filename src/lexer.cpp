@@ -1172,6 +1172,12 @@ std::vector<Token> Lexer::tokenize() {
       toks.back().text = "]";
       continue;
     }
+    /* D299f: $| as one token, so `$|=1` is not `$` followed by `|=` */
+    if (c == '$' && pos_ < src_.size() && src_[pos_] == '|') {
+      pos_++;
+      toks.back().text = "|";
+      continue;
+    }
              /* ${^NAME} special lexical "control" scalar (encoding.pm's
                 ${^ENCODING}, ${^E_NCODING}, ${^GLOBAL_PERIOD}). Multi-char
                 caret-form control vars must use the brace form because

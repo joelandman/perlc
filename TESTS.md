@@ -255,6 +255,36 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D299f (2026-12-04): compile-time warnings `void` and `redefine`.**
+"Useless use of ... in void context" and "Subroutine NAME redefined" are
+collected by a pass over the AST (`collectCompileWarnings`) and printed at
+the start of `main`, before the program runs, in perl's order: perl voids a
+sub body, a loop body, a map/grep/sort block and a value-position do/eval
+block when it finishes compiling it, and the rest of the main program at
+the end. Constants are folded as perl folds them (`1+2` is "a constant
+(3)", `hex "ff"` is 255, `~0` unsigned) and shown as pv_pretty shows them
+(quoted, escaped, 32 characters then `...`); numeric 0 and 1 and `undef`
+are exempt. A sub's last statement is its value; each inlined module's last
+statement is `require`'s value; the main script's last statement is void.
+`no warnings 'void'` / `'redefine'`, FATAL (dies before the program runs,
+END blocks that perl had compiled still run) and `-w` (now all categories)
+apply. A bareword read as a string, and a statement that follows one perlc
+ended without its `;` (constructs perlc reads differently from perl), do
+not warn. Checked against `perl -c` over the test corpus and the 82 system
+scripts perlc compiles: no differences. Found along the way:
+- a sub defined twice called its first definition; perl uses the last;
+- `END` blocks were registered when execution reached them, so a program
+  that exits first (`exit main(); ... END { }`) never ran them; they now
+  register at program start, in compile order;
+- `$|=1` (no spaces) lexed as `$` `|=` and did not set `$|`;
+- `binmode FH => LAYER` dropped the layer;
+- uninitialized warnings for `&`, `|`, `^`, `<<`, `>>`, `~` were missing.
+Not covered: the other compile-time categories (`once`, `syntax`,
+`parenthesis`, `qw`, "Scalar value @h{...} better written", ...), compile
+warnings inside `eval STRING` / `do FILE`, run-time redefinition (`*f =
+sub {}`, "Constant subroutine redefined"), `END` inside a constant-false
+`if`. Tests: `tests/warnings_compile_{smoke,deep}.pl`.
+
 **D299e (2026-12-04): more warning categories, and FATAL.** Under the same
 lexical scoping as D299d:
 - `use warnings FATAL => ...` dies with the warning's text (the category

@@ -53,6 +53,8 @@ public:
     void setThreadsShared(bool v) { threadsShared_ = v; }
     void setGlobalWarnings(bool v) {   /* D299d: -w */
         defaultWarn_.uninit = defaultWarn_.numeric = defaultWarn_.misc = defaultWarn_.untie = v;
+        defaultWarn_.substr = defaultWarn_.io = defaultWarn_.recursion = defaultWarn_.printf_ = v;
+        defaultWarn_.void_ = defaultWarn_.redefine = v;
         warn_ = defaultWarn_;
     }
     void setAutodieEnabled(bool v) { autodieEnabled_ = v; }
@@ -685,10 +687,19 @@ private:
     bool doBlockValue_ = false;     /* the next emitBlockLast is a do-block */
     /* D299d: lexical `use warnings` state (categories perlc emits) */
     struct WarnState { bool uninit = false, numeric = false, misc = false, untie = false,
-                       substr = false, io = false, recursion = false, printf_ = false;
+                       substr = false, io = false, recursion = false, printf_ = false,
+                       void_ = false, redefine = false;
                        /* FATAL => ... (bit per category, same order) */
                        bool fUninit = false, fNumeric = false, fMisc = false, fUntie = false,
-                            fSubstr = false, fIo = false, fRecursion = false, fPrintf = false; };
+                            fSubstr = false, fIo = false, fRecursion = false, fPrintf = false,
+                            fVoid = false, fRedefine = false; };
+    /* D299f: compile-time warnings, printed when main starts */
+    struct CtWarn { std::string msg, file; int line; bool fatal; const Node *endBlock = nullptr; };
+    /* D299f: an END block registers at program start (perl compiles it), at
+       its place among the compile-time warnings: one block per END */
+    std::unordered_map<const Node *, llvm::BasicBlock *> endRegBB_;
+    std::vector<CtWarn> ctWarnings_;
+    void collectCompileWarnings(const Node &program);
     void emitFatalNext(bool fatal);
     void instrumentRecursion(llvm::Function *fn, const Node &sub);
     std::unordered_map<std::string, llvm::GlobalVariable *> recursionDepth_;
