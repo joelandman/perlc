@@ -53,8 +53,15 @@ survey-only list: slice deletes, Getopt::Long Configure, undeclared
 package scalars, Encode aliases), and D299d (run-time warnings under `use
 warnings`). Still open:
 
-- Warnings not covered (D299d): `sort`'s "in sort", compile-time warnings,
-  categories other than uninitialized/numeric/misc/untie, FATAL.
+- Warnings not covered (D299d): compile-time warnings, categories other
+  than uninitialized/numeric/misc/untie, FATAL.
+- Not open, a decision (2026-12-04): `sort` stays unwarned. Perl's "in
+  sort" count (one per undef element plus one per comparison touching
+  undef) follows perl's own merge order (pp_sort.c, GPL/Artistic); matching
+  it is significant work for little value. A custom comparator's own
+  operators do warn, with perl's text but perlc's comparison count (e.g. 1
+  vs 2, 8 vs 7). Sorted results are identical. Do not start this unless
+  asked.
 - Not open, a design note (D299d): `warn_` is the lexical `use warnings`
   state (scope stack, per source file via WarningsStmt "file" markers,
   per named sub via `subWarn_`). A new operation that perl warns about

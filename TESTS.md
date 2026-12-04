@@ -280,8 +280,19 @@ Warnings go through `$SIG{__WARN__}` like `warn`. Under warnings, a boxed
 file-scope scalar in a numeric operation takes the checked boxed path
 instead of the unboxed float/int fast path. Found along the way:
 `"$r"` / `"$u"` alone did not stringify (a reference stayed a reference,
-undef stayed undef); `chomp`/`chop` turned undef into `""`. Not covered:
-`sort` ("in sort": its count follows perl's merge order), compile-time
+undef stayed undef); `chomp`/`chop` turned undef into `""`. Not covered,
+by decision (2026-12-04: significant work for little value): `sort`. Perl
+warns "in sort" once per undef element, then once per comparison that
+touches an undef; that count follows perl's own merge sort (pp_sort.c,
+McIlroy), whose comparison order perlc's stable merge sort does not
+reproduce (matching it needs that algorithm, and perl's code is
+GPL/Artistic while perlc is Apache-2.0). So a plain `sort` / `sort { $a
+<=> $b }` / `sort { $a cmp $b }` over undef values prints no warnings
+(perl: e.g. 7 for `(3, undef, 1, undef)`). A custom comparator's own
+operators do warn (`sort { $a->[0] <=> $b->[0] }`: "in numeric comparison
+(<=>)"), with perl's text but perlc's comparison count, which differs
+either way (measured: 1 vs perl's 2 for 3 elements, 8 vs 7 for 8). The
+sorted result is the same in all cases. Also not covered: compile-time
 warnings (`once`, void context, ...), other categories, FATAL warnings
 (reported, not fatal), `$^W` set at run time, string-eval code. `-w` on
 the `#!` line turns warnings on in every file (lexical `no warnings`
@@ -1256,8 +1267,11 @@ Still open:
     anonymous sub statements and forward declarations: D289.)
   - (`@_` forwarding, `%h` arguments, `map`/`grep` over a slice: closed
     by D299.)
-  - (Run-time warnings: D299d; `sort` and compile-time warnings are not
-    covered, see D299d.)
+  - (Run-time warnings: D299d.) Not covered, by decision: `sort` over
+    undef values prints no "in sort" warnings, and a custom comparator's
+    own warnings (`sort { $a->[0] <=> $b->[0] }`) have perl's text but a
+    different count (perlc's merge order is not perl's); results are the
+    same. Compile-time warnings are not covered either. See D299d.
 - Method-call argument leak: closed by D279 (2026-11-30).
 - List-context temporaries leak: closed by D280 (2026-11-30).
 - Context bugs found while testing D280: closed by D281 (2026-11-30).
