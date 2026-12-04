@@ -684,7 +684,16 @@ private:
     bool fnNeedsWantarray_ = false;
     bool doBlockValue_ = false;     /* the next emitBlockLast is a do-block */
     /* D299d: lexical `use warnings` state (categories perlc emits) */
-    struct WarnState { bool uninit = false, numeric = false, misc = false, untie = false; };
+    struct WarnState { bool uninit = false, numeric = false, misc = false, untie = false,
+                       substr = false, io = false, recursion = false, printf_ = false;
+                       /* FATAL => ... (bit per category, same order) */
+                       bool fUninit = false, fNumeric = false, fMisc = false, fUntie = false,
+                            fSubstr = false, fIo = false, fRecursion = false, fPrintf = false; };
+    void emitFatalNext(bool fatal);
+    void instrumentRecursion(llvm::Function *fn, const Node &sub);
+    std::unordered_map<std::string, llvm::GlobalVariable *> recursionDepth_;
+    void emitSprintfWarnCtx(const char *op, int line);
+    void emitFhWarn(llvm::Value *fh, const char *op, const std::string &name, bool lexical, int line);
     WarnState warn_;
     WarnState defaultWarn_;   /* every file's starting state (-w: all on) */
     std::vector<WarnState> warnStack_;

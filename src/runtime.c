@@ -1266,6 +1266,7 @@ static void cleanup_unwind_to(long depth) {
         else if (e.kind == 2) perl_hash_free((PerlHash *)e.p);
         else if (e.kind == 3) perl_array_release((PerlArray *)e.p);
         else if (e.kind == 4) perl_hash_release((PerlHash *)e.p);
+        else if (e.kind == 7) (*(int *)e.p)--;   /* D299e: a sub's recursion depth */
         else if (e.kind == 5 || e.kind == 6) {   /* D299: eval-only detach / clear */
             void **slot = e.p;
             if (*slot) {
@@ -10796,6 +10797,7 @@ int perl_close_fh(PerlValue *fh) {
         int r = fclose((FILE*)fh->pval);
         fh->pval = NULL;
         fh->tag  = PERL_UNDEF;
+        fh->flags |= PV_FLAG_FH_CLOSED;   /* D299e: "closed", not "unopened" */
         s_dollar_dot.ival = 0;  /* D32: real Perl resets $. on close() */
         return r == 0;
     }
@@ -13030,8 +13032,22 @@ PerlValue *perl_closedir_fh(PerlValue *dh) {
 
 /* ── sprintf / printf ────────────────────────────────────────────────────── */
 
+/* D299e: warnings for the next sprintf/printf (set by codegen under `use
+   warnings`): flags 1 numeric, 2 printf (missing / redundant / invalid);
+   fatal is the same mask for FATAL categories. Read once, then cleared. */
+static __thread struct { const char *op, *file; int line, flags, fatal; } s_spf;
+void perl_sprintf_warnctx(const char *op, const char *file, int line, int flags, int fatal) {
+    s_spf.op = op; s_spf.file = file; s_spf.line = line; s_spf.flags = flags; s_spf.fatal = fatal;
+}
+
 PerlValue *perl_sprintf(PerlValue *fmt_pv, PerlArray *args) {
     char *fmt = perl_to_string_dup(fmt_pv);
+    const char *wop = s_spf.op, *wfile = s_spf.file;
+    int wline = s_spf.line, wflags = s_spf.flags, wfatal = s_spf.fatal;
+    s_spf.flags = 0;
+    int explicitUsed = 0, invalidSeen = 0;
+#define SPF_WARN(cat, msg) do { if (wflags & (cat)) { if (wfatal & (cat)) perl_warn_fatal_next(); \
+        char _m[256]; snprintf(_m, sizeof _m, "%s in %s", (msg), wop); perl_warn_msg(_m, wfile, wline); } } while (0)
 
     /* dynamic output buffer */
     size_t cap = 256, pos = 0;
@@ -13054,6 +13070,7 @@ PerlValue *perl_sprintf(PerlValue *fmt_pv, PerlArray *args) {
             while (*p && isdigit((unsigned char)*p)) p++;
             if (*p == '$') {
                 explicit_arg = strtoll(start, NULL, 10) - 1;
+                explicitUsed = 1;
                 p++; /* skip $ */
             } else {
                 p = start; /* digits are width, not position */
@@ -13078,6 +13095,7 @@ PerlValue *perl_sprintf(PerlValue *fmt_pv, PerlArray *args) {
                 }
             }
             if (warg < 0) warg = seqidx++;
+            if (!(warg >= 0 && warg < args->len)) SPF_WARN(2, "Missing argument");
             PerlValue *wa = (warg >= 0 && warg < args->len) ? args->elems[warg]
                                                             : perl_alloc_undef();
             long long w = perl_to_int(wa);
@@ -13108,11 +13126,35 @@ PerlValue *perl_sprintf(PerlValue *fmt_pv, PerlArray *args) {
         }
         /* skip length modifiers (l, ll, h, hh, L, z, t, j) — we normalise internally */
         while (*p && strchr("lhLztj", *p)) p++;
+        const char *convAt = p;
         char conv = *p ? *p++ : 's';
+        int badV = conv == 'v' && !(*p && strchr("diouxXbB", *p));
+        if (badV && *p) p++;   /* "%v " : the next character is part of it */
+        if (badV || (conv != 'v' && !strchr("csdiuoxXeEfgGbBaAnp", conv))) {
+            invalidSeen = 1;
+            /* perl: the conversion is printed as is and takes no argument */
+            const char *pct = convAt;
+            while (pct > fmt && *pct != '%') pct--;
+            char inv[160];
+            int il = (int)(p - pct);
+            if (il > 100) il = 100;
+            snprintf(inv, sizeof inv, "Invalid conversion in %s: \"%.*s\"", wop, il, pct);
+            if (wflags & 2) {
+                if (wfatal & 2) perl_warn_fatal_next();
+                perl_warn_msg(inv, wfile, wline);
+            }
+            OUT_PUTS(pct, (size_t)(p - pct));
+            continue;
+        }
 
         long long varg = (explicit_arg >= 0) ? explicit_arg : seqidx++;
+        if (!(varg >= 0 && varg < args->len)) SPF_WARN(2, "Missing argument");
         PerlValue *arg = (varg >= 0 && varg < args->len) ? args->elems[varg]
                                                          : perl_alloc_undef();
+        if ((wflags & 1) && arg->tag == PERL_STRING && strchr("diuoxXeEfgGbBc", conv)) {
+            if (wfatal & 1) perl_warn_fatal_next();
+            perl_warn_numeric(arg, wop, wfile, wline);
+        }
 
         char tmp[512];
         switch (conv) {
@@ -13191,9 +13233,11 @@ PerlValue *perl_sprintf(PerlValue *fmt_pv, PerlArray *args) {
         }
         OUT_PUTS(tmp, strlen(tmp));
     }
+    if (!explicitUsed && !invalidSeen && seqidx < args->len) SPF_WARN(2, "Redundant argument");
     out[pos] = '\0';
 #undef OUT_ENSURE
 #undef OUT_PUTS
+#undef SPF_WARN
 
     free(fmt);
     /* D85: preserve the tracked byte length, not strlen(out) — note a %s
@@ -15189,7 +15233,18 @@ void perl_warn_uninitialized(const char *context, const char *filename, int line
 }
 
 /* ── D299d: runtime warnings (use warnings) ─────────────────────────────── */
+/* D299e: set (by `use warnings FATAL => ...` code) right before a warning
+   call: the warning dies instead, with the same message */
+static __thread int s_warn_fatal_next;
+void perl_warn_fatal_next(void) { s_warn_fatal_next = 1; }
+
 static void warn_emit(const char *msg) {
+    if (s_warn_fatal_next) {
+        s_warn_fatal_next = 0;
+        PerlValue m = { .tag = PERL_STRING, .sval = (char *)msg, .slen = (long long)strlen(msg) };
+        perl_die(&m, NULL, 0);
+        return;
+    }
     if (s_sig_warn_depth == 0) {
         s_sig_warn_depth++;
         PerlValue *msg_pv = perl_alloc_string(msg);
@@ -15320,6 +15375,32 @@ void perl_warn_odd_hash(PerlArray *list, int anon, const char *file, int line) {
     }
     perl_warn_msg(anon ? "Odd number of elements in anonymous hash"
                        : "Odd number of elements in hash assignment", file, line);
+}
+
+/* D299e: "OP() on closed filehandle NAME" / "... on unopened filehandle
+   NAME" (a bareword never opened). An open or tied handle says nothing. */
+void perl_warn_fh(PerlValue *fh, const char *op, const char *name, int lexical,
+                  const char *file, int line) {
+    if (!fh) return;
+    if (fh->tag == PERL_FILEHANDLE && fh->pval) return;
+    if (fh_tie_object(fh)) return;
+    if (fh->tag == PERL_REF_SCALAR) return;   /* a glob ref: resolved elsewhere */
+    char msg[512];
+    if (fh->tag == PERL_UNDEF && (fh->flags & PV_FLAG_FH_CLOSED))
+        snprintf(msg, sizeof msg, "%s() on closed filehandle %s", op, name);
+    else if (fh->tag == PERL_UNDEF && !lexical)
+        snprintf(msg, sizeof msg, "%s() on unopened filehandle %s", op, name);
+    else
+        return;
+    perl_warn_msg(msg, file, line);
+}
+
+/* D299e: at the call site that took a sub to depth 100 (the caller frame) */
+void perl_warn_recursion(const char *msg) {
+    const char *file = NULL;
+    int line = 0;
+    perl_current_call_frame(&file, &line);
+    perl_warn_msg(msg, file, line);
 }
 
 void perl_warn_msg(const char *msg, const char *file, int line) {

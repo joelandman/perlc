@@ -611,6 +611,18 @@ bool Parser::scanBraceHashLike() {
     if (i >= toks_.size() || toks_[i].kind != TK::LBRACE) return false;
     i++; /* past { */
     if (i < toks_.size() && toks_[i].kind == TK::RBRACE) return true; /* {} */
+    /* D299e: a statement keyword first is a block (`{ use warnings FATAL =>
+       'all'; ... }`, `{ my %h = (a => 1); ... }`), whatever follows */
+    if (i < toks_.size()) {
+        TK f = toks_[i].kind;
+        if (f == TK::KW_USE || f == TK::KW_MY || f == TK::KW_OUR || f == TK::KW_LOCAL ||
+            f == TK::KW_IF || f == TK::KW_UNLESS || f == TK::KW_WHILE || f == TK::KW_UNTIL ||
+            f == TK::KW_FOR || f == TK::KW_FOREACH || f == TK::KW_RETURN || f == TK::KW_SUB ||
+            f == TK::KW_PACKAGE || (f == TK::IDENT && toks_[i].text == "no" &&
+                                    i + 1 < toks_.size() && toks_[i + 1].kind != TK::FATARROW &&
+                                    toks_[i + 1].kind != TK::COMMA))
+            return false;
+    }
     int depth = 1;
     bool leadingHash = i < toks_.size() && toks_[i].kind == TK::HASH;
     while (i < toks_.size()) {

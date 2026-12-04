@@ -90,6 +90,9 @@ typedef struct PerlCplxRow {
    number on the SV and does not warn again until it is reassigned
    (perl_assign resets the flags). */
 #define PV_FLAG_NUMWARNED         (1u << 25)
+/* D299e: on a PERL_UNDEF only: a filehandle that was closed (perl's
+   "closed filehandle" warning; a never-opened bareword is "unopened") */
+#define PV_FLAG_FH_CLOSED         (1u << 25)
 /* D154: set on a promoted element: still a PERL_FLOAT (the 2D compound-
    assign fast paths rely on promoted rows holding NVs and update fval in
    place), but it came from an integer literal — Data::Dumper prints it as
@@ -502,6 +505,10 @@ void perl_warn_uninit_elem(int is_hash, const char *name, void *ctr, PerlValue *
                            int need_exists, const char *op, const char *file, int line);
 void perl_warn_numeric(PerlValue *v, const char *op, const char *file, int line);
 void perl_warn_msg(const char *msg, const char *file, int line);
+void perl_warn_fatal_next(void);
+void perl_warn_recursion(const char *msg);
+void perl_sprintf_warnctx(const char *op, const char *file, int line, int flags, int fatal);
+void perl_warn_fh(PerlValue *fh, const char *op, const char *name, int lexical, const char *file, int line);
 void perl_warn_odd_hash(PerlArray *list, int anon, const char *file, int line);
 void perl_untie_warn(void *target, int kind, const char *file, int line);
 PerlValue *perl_blockstatic_new_sv(void);

@@ -13,6 +13,7 @@
 #include <llvm/Transforms/Scalar.h>
 #include <llvm/Transforms/IPO.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <stdexcept>
@@ -1123,6 +1124,10 @@ void CodeGen::declareRuntime() {
                                    Type::getInt32Ty(ctx_), i8p, i8p, Type::getInt32Ty(ctx_));
     RT("perl_warn_numeric",        voidTy, pv, i8p, i8p, Type::getInt32Ty(ctx_));
     RT("perl_warn_msg",            voidTy, i8p, i8p, Type::getInt32Ty(ctx_));
+    RT("perl_warn_fatal_next",     voidTy);
+    RT("perl_warn_recursion",      voidTy, i8p);
+    RT("perl_sprintf_warnctx",     voidTy, i8p, i8p, Type::getInt32Ty(ctx_), Type::getInt32Ty(ctx_), Type::getInt32Ty(ctx_));
+    RT("perl_warn_fh",             voidTy, pv, i8p, i8p, Type::getInt32Ty(ctx_), i8p, Type::getInt32Ty(ctx_));
     RT("perl_warn_odd_hash",       voidTy, av, Type::getInt32Ty(ctx_), i8p, Type::getInt32Ty(ctx_));
     RT("perl_untie_warn",          voidTy, i8p, Type::getInt32Ty(ctx_), i8p, Type::getInt32Ty(ctx_));
     RT("perl_hash_set_str",      voidTy, av, strPtrTy, pv);
@@ -1920,16 +1925,59 @@ void CodeGen::applyWarnings(const Node &n, WarnState &w) {
     std::istringstream ss(n.name);
     std::string c;
     bool any = false;
+    int mode = 0;   /* 0 plain, 1 FATAL, 2 NONFATAL */
+    auto set = [&](bool &cat, bool &fat) {
+        cat = on;
+        if (!on) fat = false;
+        else if (mode == 1) fat = true;
+        else if (mode == 2) fat = false;
+    };
+    auto setAll = [&] {
+        set(w.uninit, w.fUninit); set(w.numeric, w.fNumeric); set(w.misc, w.fMisc);
+        set(w.untie, w.fUntie); set(w.substr, w.fSubstr); set(w.io, w.fIo);
+        set(w.recursion, w.fRecursion); set(w.printf_, w.fPrintf);
+    };
     while (ss >> c) {
-        if (c == "FATAL" || c == "NONFATAL") continue;
+        if (c == "FATAL") { mode = 1; continue; }
+        if (c == "NONFATAL") { mode = 2; continue; }
         any = true;
-        if (c == "all") { w.uninit = w.numeric = w.misc = w.untie = on; }
-        else if (c == "untie") w.untie = on;
-        else if (c == "uninitialized") w.uninit = on;
-        else if (c == "numeric") w.numeric = on;
-        else if (c == "misc") w.misc = on;
+        if (c == "all") setAll();
+        else if (c == "uninitialized") set(w.uninit, w.fUninit);
+        else if (c == "numeric") set(w.numeric, w.fNumeric);
+        else if (c == "misc") set(w.misc, w.fMisc);
+        else if (c == "untie") set(w.untie, w.fUntie);
+        else if (c == "substr") set(w.substr, w.fSubstr);
+        else if (c == "io" || c == "closed" || c == "unopened") set(w.io, w.fIo);
+        else if (c == "recursion") set(w.recursion, w.fRecursion);
+        else if (c == "printf" || c == "missing" || c == "redundant") set(w.printf_, w.fPrintf);
     }
-    if (!any) { w.uninit = w.numeric = w.misc = w.untie = on; }
+    if (!any) setAll();   /* `use warnings`, `use warnings FATAL => ...` without a list */
+}
+
+/* D299e: a print/readline on a closed or never-opened handle */
+void CodeGen::emitFhWarn(Value *fh, const char *op, const std::string &name, bool lexical, int line) {
+    if (!warn_.io || !fh) return;
+    emitFatalNext(warn_.fIo);
+    callRT("perl_warn_fh", {fh, builder_.CreateGlobalStringPtr(op, "w.fhop"),
+                            builder_.CreateGlobalStringPtr(lexical ? "$" + name : name, "w.fhname"),
+                            ConstantInt::get(Type::getInt32Ty(ctx_), lexical ? 1 : 0), warnFileGV(),
+                            ConstantInt::get(Type::getInt32Ty(ctx_), line)});
+}
+
+/* D299e: sprintf/printf argument warnings: the runtime formatter reads this */
+void CodeGen::emitSprintfWarnCtx(const char *op, int line) {
+    int flags = (warn_.numeric ? 1 : 0) | (warn_.printf_ ? 2 : 0);
+    if (!flags) return;
+    int fatal = (warn_.fNumeric ? 1 : 0) | (warn_.fPrintf ? 2 : 0);
+    auto *i32 = Type::getInt32Ty(ctx_);
+    callRT("perl_sprintf_warnctx", {builder_.CreateGlobalStringPtr(op, "w.spop"), warnFileGV(),
+                                    ConstantInt::get(i32, line), ConstantInt::get(i32, flags),
+                                    ConstantInt::get(i32, fatal)});
+}
+
+/* D299e: a FATAL category: the next warning dies with the same message */
+void CodeGen::emitFatalNext(bool fatal) {
+    if (fatal) callRT("perl_warn_fatal_next", {});
 }
 
 /* The warnings state at each named sub's definition (subs are emitted
@@ -2022,6 +2070,7 @@ void CodeGen::emitWarnArg(Value *pv, const Node *operand, const char *op, int li
             builder_.CreateCondBr(builder_.CreateLoad(Type::getInt1Ty(ctx_), guard), cBB, wBB);
             builder_.SetInsertPoint(wBB);
             builder_.CreateStore(ConstantInt::getTrue(ctx_), guard);
+            emitFatalNext(warn_.fNumeric);
             callRT("perl_warn_numeric", {pv, builder_.CreateGlobalStringPtr(op, "w.op"), warnFileGV(),
                                          ConstantInt::get(Type::getInt32Ty(ctx_), line)});
             builder_.CreateBr(cBB);
@@ -2059,6 +2108,7 @@ void CodeGen::emitWarnArg(Value *pv, const Node *operand, const char *op, int li
                 std::string pkg = currentPackage_.empty() ? "main" : currentPackage_;
                 shown = pkg == "main" ? nm : pkg + "::" + nm;
             }
+            emitFatalNext(warn_.fUninit);
             callRT("perl_warn_uninit", {builder_.CreateGlobalStringPtr("$" + shown), opS,
                                         warnFileGV(), lineV});
             done = true;
@@ -2072,6 +2122,7 @@ void CodeGen::emitWarnArg(Value *pv, const Node *operand, const char *op, int li
             Value *ctr = isHash ? lookupHash(operand->name) : lookupArray(operand->name);
             if (ctr) {
                 Value *key = emitExpr(*operand->left);
+                emitFatalNext(warn_.fUninit);
                 callRT("perl_warn_uninit_elem",
                        {ConstantInt::get(i32, isHash ? 1 : 0),
                         builder_.CreateGlobalStringPtr(operand->name), ctr, key,
@@ -2080,6 +2131,7 @@ void CodeGen::emitWarnArg(Value *pv, const Node *operand, const char *op, int li
                 done = true;
             }
         }
+        if (!done) emitFatalNext(warn_.fUninit);
         if (!done)
             callRT("perl_warn_uninit", {ConstantPointerNull::get(PointerType::getUnqual(ctx_)),
                                         opS, warnFileGV(), lineV});
@@ -2090,6 +2142,7 @@ void CodeGen::emitWarnArg(Value *pv, const Node *operand, const char *op, int li
         auto *sBB = BasicBlock::Create(ctx_, "w.str", fn);
         builder_.CreateCondBr(builder_.CreateICmpEQ(tag, ConstantInt::get(i32, 3)), sBB, contBB);
         builder_.SetInsertPoint(sBB);
+        emitFatalNext(warn_.fNumeric);
         callRT("perl_warn_numeric", {pv, opS, warnFileGV(), lineV});
     }
     builder_.CreateBr(contBB);
@@ -3529,12 +3582,14 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         }
         if (auto *slot = lookupVar(n.sval)) {
             Value *fh = builder_.CreateLoad(perlPtrTy_, slot);
+            emitFhWarn(fh, "readline", n.sval, true, n.line);   /* D299e */
             return callRT("perl_readline_all", {fh});
         }
         if (isGlobName(n.sval) || !n.sval.empty()) {
             globNames_.insert(n.sval);
             Value *key = builder_.CreateGlobalStringPtr(n.sval);
             Value *fh = callRT("perl_glob_get_scalar", {key});
+            emitFhWarn(fh, "readline", n.sval, false, n.line);
             return callRT("perl_readline_all", {fh});
         }
         return callRT("perl_array_new", {});
@@ -9722,12 +9777,66 @@ void CodeGen::emitSub(const Node &n) {
     /* restore insert point to end of main (for any remaining stmts) */
     /* caller will set insert point back */
 
+    instrumentRecursion(fn, n);   /* D299e */
+
     /* Stage 40 (E6): also emit the known-arity i64-args variant for subs
        the Stage-37 lattice qualified. */
     if (isOptStageEnabled("st40")) {
         auto aip = subAiParams_.find(&n);
         if (aip != subAiParams_.end())
             emitSubAiVariant(n, aip->second);
+    }
+}
+
+/* D299e: perl's "Deep recursion on subroutine "NAME"" when a sub's depth
+   reaches 100 (each time it does), under `use warnings` at its definition.
+   A per-thread depth counter: +1 at entry, -1 before every return; a die
+   past the frame undoes it through the cleanup stack (kind 7). */
+void CodeGen::instrumentRecursion(Function *fn, const Node &sub) {
+    auto sw = subWarn_.find(&sub);
+    if (!fn || fn->empty() || sw == subWarn_.end() || !sw->second.recursion) return;
+    auto *i32 = Type::getInt32Ty(ctx_);
+    std::string qual = sub.name.find("::") == std::string::npos ? "main::" + sub.name : sub.name;
+    GlobalVariable *&ctr = recursionDepth_[qual];
+    if (!ctr) {
+        ctr = new GlobalVariable(*mod_, i32, false, GlobalValue::InternalLinkage,
+                                 ConstantInt::get(i32, 0), "rec.depth." + qual, nullptr,
+                                 GlobalValue::GeneralDynamicTLSModel);
+    }
+    BasicBlock &entry = fn->getEntryBlock();
+    auto ip = entry.begin();
+    while (ip != entry.end() && llvm::isa<AllocaInst>(&*ip)) ++ip;
+    IRBuilder<> b(&entry, ip);
+    Value *addr = b.CreateThreadLocalAddress(ctr);
+    Value *d = b.CreateAdd(b.CreateLoad(i32, addr), ConstantInt::get(i32, 1));
+    b.CreateStore(d, addr);
+    Value *depthSlot = nullptr;
+    if (dieCleanup_) {
+        IRBuilder<> ab(&entry, entry.begin());
+        depthSlot = ab.CreateAlloca(Type::getInt64Ty(ctx_), nullptr, "rec.cdepth");
+        b.CreateStore(b.CreateCall(getRTFunc("perl_cleanup_depth"), {}), depthSlot);
+        b.CreateCall(getRTFunc("perl_cleanup_push"), {addr, ConstantInt::get(i32, 7)});
+    }
+    /* split: warn when the new depth is exactly 100 */
+    Instruction *cmpAt = &*b.GetInsertPoint();
+    Value *is100 = b.CreateICmpEQ(d, ConstantInt::get(i32, 100));
+    Instruction *thenTerm = llvm::SplitBlockAndInsertIfThen(is100, cmpAt, false);
+    {
+        IRBuilder<> wb(thenTerm);
+        if (sw->second.fRecursion) wb.CreateCall(getRTFunc("perl_warn_fatal_next"), {});
+        wb.CreateCall(getRTFunc("perl_warn_recursion"),
+                      {wb.CreateGlobalStringPtr("Deep recursion on subroutine \"" + qual + "\"")});
+    }
+    std::vector<ReturnInst *> rets;
+    for (auto &bb : *fn)
+        if (auto *r = llvm::dyn_cast<ReturnInst>(bb.getTerminator())) rets.push_back(r);
+    for (auto *r : rets) {
+        IRBuilder<> rb(r);
+        Value *a = rb.CreateThreadLocalAddress(ctr);
+        rb.CreateStore(rb.CreateSub(rb.CreateLoad(i32, a), ConstantInt::get(i32, 1)), a);
+        if (depthSlot)
+            rb.CreateCall(getRTFunc("perl_cleanup_truncate"),
+                          {rb.CreateLoad(Type::getInt64Ty(ctx_), depthSlot)});
     }
 }
 
@@ -12869,6 +12978,7 @@ void CodeGen::emitSubAiVariant(const Node &n, const std::vector<std::string> &pn
     allNamesCaptured_ = savedAllCap;
     stmtLabels_ = std::move(savedLabels);
     aiParams_.clear();
+    instrumentRecursion(fnAi, n);   /* D299e */
 }
 
 /* Stage 24a: skip push/pop wantarray for functions with no wantarray expr and
@@ -13582,6 +13692,7 @@ Value *CodeGen::emitPrintf(const Node &n) {
     }
     Value *cnt;
     Value *ownedFh = nullptr;
+    emitSprintfWarnCtx("printf", n.line);   /* D299e */
     if (n.right) {
         /* D257: printf {$fh} — the brace expression is the handle. */
         Value *fh = emitExpr(*n.right);
@@ -13597,6 +13708,7 @@ Value *CodeGen::emitPrintf(const Node &n) {
             Value *key = builder_.CreateGlobalStringPtr(globBareName(n.name));
             fh = callRT("perl_glob_get_scalar", {key});
         }
+        emitFhWarn(fh, "printf", n.name, lookupVar(n.name) != nullptr, n.line);   /* D299e */
         cnt = callRT("perl_printf_fh", {fh, fmt, av});
     } else {
         cnt = callRT("perl_printf", {fmt, av});
@@ -13901,7 +14013,7 @@ void CodeGen::emitStmtInner(const Node &n) {
                     listArr = callRT("perl_array_new", {});
                     pushExprValue(listArr, *n.right);
                 }
-                if (warn_.misc) callRT("perl_warn_odd_hash", {listArr, ConstantInt::get(Type::getInt32Ty(ctx_), false ? 1 : 0), warnFileGV(), ConstantInt::get(Type::getInt32Ty(ctx_), n.line)});   /* D299d */
+                if (warn_.misc) emitFatalNext(warn_.fMisc); if (warn_.misc) callRT("perl_warn_odd_hash", {listArr, ConstantInt::get(Type::getInt32Ty(ctx_), false ? 1 : 0), warnFileGV(), ConstantInt::get(Type::getInt32Ty(ctx_), n.line)});   /* D299d */
                 callRT("perl_hash_from_list", {hv, listArr});
                 /* the hash holds copies; a borrowed @arr stays */
                 if (isFreshArrayValue(listArr))
@@ -14611,6 +14723,8 @@ void CodeGen::emitStmtInner(const Node &n) {
             fh = emitExpr(*n.left);
             if (isOwnedTemp(fh)) ownedFh = fh;
         }
+        if (fh && !n.name.empty() && n.name != "STDERR" && n.name != "STDOUT" && n.name != "STDIN")
+            emitFhWarn(fh, isSay ? "say" : "print", n.name, lookupVar(n.name) != nullptr, n.line);   /* D299e */
         if (fh) {
             /* print/say to filehandle */
             if (n.args.empty()) {
@@ -16676,12 +16790,14 @@ Value *CodeGen::emitExpr(const Node &n) {
         }
         if (auto *slot = lookupVar(n.sval)) {
             Value *fh = builder_.CreateLoad(perlPtrTy_, slot);
+            emitFhWarn(fh, "readline", n.sval, true, n.line);   /* D299e */
             return callRT("perl_readline", {fh});
         }
         if (isGlobName(n.sval) || !n.sval.empty()) {
             globNames_.insert(n.sval);
             Value *key = builder_.CreateGlobalStringPtr(n.sval);
             Value *fh = callRT("perl_glob_get_scalar", {key});
+            emitFhWarn(fh, "readline", n.sval, false, n.line);
             return callRT("perl_readline", {fh});
         }
         return perlUndef();
@@ -17102,6 +17218,7 @@ Value *CodeGen::emitExpr(const Node &n) {
         auto *i32 = Type::getInt32Ty(ctx_);
         if (n.left)
             if (Value *cont = emitTieContainer(*n.left, isHash)) {
+                if (warn_.untie) emitFatalNext(warn_.fUntie);
                 if (warn_.untie)   /* D299d: "untie attempted while N inner references still exist" */
                     callRT("perl_untie_warn", {cont, ConstantInt::get(i32, isHash ? 2 : 1),
                                                warnFileGV(), ConstantInt::get(i32, n.line)});
@@ -17110,6 +17227,7 @@ Value *CodeGen::emitExpr(const Node &n) {
             }
         if (n.left) {
             Value *cell = emitTieRawCell(*n.left);
+            if (warn_.untie) emitFatalNext(warn_.fUntie);
             if (warn_.untie)
                 callRT("perl_untie_warn", {cell, ConstantInt::get(i32, 0), warnFileGV(),
                                            ConstantInt::get(i32, n.line)});
@@ -17535,7 +17653,7 @@ Value *CodeGen::emitExpr(const Node &n) {
                         Value *tmpArr = callRT("perl_array_new", {});
                         Value *startIdx = ConstantInt::get(Type::getInt64Ty(ctx_), (long long)i);
                         callRT("perl_array_extend_from", {tmpArr, rhsArr, startIdx});
-                        if (warn_.misc) callRT("perl_warn_odd_hash", {tmpArr, ConstantInt::get(Type::getInt32Ty(ctx_), false ? 1 : 0), warnFileGV(), ConstantInt::get(Type::getInt32Ty(ctx_), n.line)});   /* D299d */
+                        if (warn_.misc) emitFatalNext(warn_.fMisc); if (warn_.misc) callRT("perl_warn_odd_hash", {tmpArr, ConstantInt::get(Type::getInt32Ty(ctx_), false ? 1 : 0), warnFileGV(), ConstantInt::get(Type::getInt32Ty(ctx_), n.line)});   /* D299d */
                         callRT("perl_hash_from_list", {targetHv, tmpArr});
                         callRT("perl_array_free", {tmpArr});
                     }
@@ -17745,7 +17863,7 @@ Value *CodeGen::emitExpr(const Node &n) {
                 else     pushExprValue(listArr, *n.right);
             }
             callRT("perl_hash_clear", {hv});
-            if (warn_.misc) callRT("perl_warn_odd_hash", {listArr, ConstantInt::get(Type::getInt32Ty(ctx_), false ? 1 : 0), warnFileGV(), ConstantInt::get(Type::getInt32Ty(ctx_), n.line)});   /* D299d */
+            if (warn_.misc) emitFatalNext(warn_.fMisc); if (warn_.misc) callRT("perl_warn_odd_hash", {listArr, ConstantInt::get(Type::getInt32Ty(ctx_), false ? 1 : 0), warnFileGV(), ConstantInt::get(Type::getInt32Ty(ctx_), n.line)});   /* D299d */
             callRT("perl_hash_from_list", {hv, listArr});
             /* D150: scalar value is the RHS element count (pairs * 2,
                duplicates included), as in perl. */
@@ -17777,7 +17895,7 @@ Value *CodeGen::emitExpr(const Node &n) {
             }
             if (hv) {
                 callRT("perl_hash_clear", {hv});
-                if (warn_.misc) callRT("perl_warn_odd_hash", {listArr, ConstantInt::get(Type::getInt32Ty(ctx_), false ? 1 : 0), warnFileGV(), ConstantInt::get(Type::getInt32Ty(ctx_), n.line)});   /* D299d */
+                if (warn_.misc) emitFatalNext(warn_.fMisc); if (warn_.misc) callRT("perl_warn_odd_hash", {listArr, ConstantInt::get(Type::getInt32Ty(ctx_), false ? 1 : 0), warnFileGV(), ConstantInt::get(Type::getInt32Ty(ctx_), n.line)});   /* D299d */
                 callRT("perl_hash_from_list", {hv, listArr});
             }
             Value *cnt = callRT("perl_array_len", {listArr});
@@ -19128,6 +19246,20 @@ Value *CodeGen::emitExpr(const Node &n) {
         } else {
             res = callRT("perl_substr2", {str, off});
         }
+        if (warn_.substr) {   /* D299e: an offset past the end gives undef */
+            auto *i32 = Type::getInt32Ty(ctx_);
+            auto *fn = builder_.GetInsertBlock()->getParent();
+            auto *wBB = BasicBlock::Create(ctx_, "w.substr", fn);
+            auto *cBB = BasicBlock::Create(ctx_, "w.substrc", fn);
+            builder_.CreateCondBr(builder_.CreateICmpEQ(builder_.CreateLoad(i32, res),
+                                                        ConstantInt::get(i32, 0)), wBB, cBB);
+            builder_.SetInsertPoint(wBB);
+            emitFatalNext(warn_.fSubstr);
+            callRT("perl_warn_msg", {builder_.CreateGlobalStringPtr("substr outside of string"),
+                                     warnFileGV(), ConstantInt::get(i32, n.line)});
+            builder_.CreateBr(cBB);
+            builder_.SetInsertPoint(cBB);
+        }
         freeIfOwned(off);
         freeIfOwned(str);
         return res;
@@ -19151,6 +19283,7 @@ Value *CodeGen::emitExpr(const Node &n) {
                 pushListOrScalar(av, v);
             }
         }
+        emitSprintfWarnCtx("sprintf", n.line);   /* D299e */
         Value *res = callRT("perl_sprintf", {fmt, av});
         callRT("perl_array_free", {av});
         freeIfOwned(fmt);
@@ -20015,7 +20148,7 @@ Value *CodeGen::emitExpr(const Node &n) {
                 freeIfOwned(pv);
             }
         }
-        if (warn_.misc) callRT("perl_warn_odd_hash", {listArr, ConstantInt::get(Type::getInt32Ty(ctx_), true ? 1 : 0), warnFileGV(), ConstantInt::get(Type::getInt32Ty(ctx_), n.line)});   /* D299d */
+        if (warn_.misc) emitFatalNext(warn_.fMisc); if (warn_.misc) callRT("perl_warn_odd_hash", {listArr, ConstantInt::get(Type::getInt32Ty(ctx_), true ? 1 : 0), warnFileGV(), ConstantInt::get(Type::getInt32Ty(ctx_), n.line)});   /* D299d */
         callRT("perl_hash_from_list", {hv, listArr});
         callRT("perl_array_free", {listArr});
         return callRT("perl_ref_hash", {hv});

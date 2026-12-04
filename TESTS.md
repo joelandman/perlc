@@ -255,6 +255,29 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D299e (2026-12-04): more warning categories, and FATAL.** Under the same
+lexical scoping as D299d:
+- `use warnings FATAL => ...` dies with the warning's text (the category
+  list, `all`, and `NONFATAL => ...` to turn it back off); every warning
+  site marks the next warning fatal when its category is.
+- `substr`: "substr outside of string" (rvalue substr past the end).
+- `io` (`closed`, `unopened`): "OP() on closed filehandle $fh" / "OP() on
+  unopened filehandle NAME" for print, printf, say and readline; a closed
+  handle keeps a mark (bit 25 on the undef cell) so it is not "unopened".
+- `printf` (`missing`, `redundant`): sprintf / printf "Missing argument",
+  "Redundant argument" (none with explicit `%N$` indexes or after an
+  invalid conversion), "Argument ... isn't numeric" for numeric
+  conversions, "Invalid conversion in OP: "%y"". An invalid conversion is
+  now printed as is, as perl does, with or without warnings.
+- `recursion`: "Deep recursion on subroutine "main::f"" each time a sub's
+  depth reaches 100 (a per-thread counter per sub, +1 at entry, -1 before
+  each return, undone on die through the cleanup stack).
+Found along the way: a bare block starting with a statement keyword (`{
+use warnings FATAL => 'all'; ... }`, `{ my %h = (a => 1); ... }`) parsed as
+an anonymous hash. Not covered: compile-time warnings (`once`, `void`,
+`redefine`, `syntax`, ...), see the open list. Tests:
+`tests/warnings_more_{smoke,deep}.pl`.
+
 **D299d (2026-12-03): run-time warnings.** perlc emitted no perl warnings.
 Under `use warnings` (also `use v5.36`), with `no warnings` and the
 categories `uninitialized`, `numeric`, `misc`, `untie` scoped like perl's

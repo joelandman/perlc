@@ -13,7 +13,7 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
 
 ## Open (2026-12-03)
 
-`make test-all` is 911/911 (and `make test-opt2` 911/911), then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 913/913 (and `make test-opt2` 913/913), then `D271_OK`, `D276_OK`, and `D259_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
@@ -53,8 +53,9 @@ survey-only list: slice deletes, Getopt::Long Configure, undeclared
 package scalars, Encode aliases), and D299d (run-time warnings under `use
 warnings`). Still open:
 
-- Warnings not covered (D299d): compile-time warnings, categories other
-  than uninitialized/numeric/misc/untie, FATAL.
+- Warnings not covered: compile-time warnings (`once`, `void`,
+  `redefine`, `syntax`, ...). Run-time categories covered: uninitialized,
+  numeric, misc, untie (D299d), substr, io, printf, recursion, FATAL (D299e).
 - Not open, a decision (2026-12-04): `sort` stays unwarned. Perl's "in
   sort" count (one per undef element plus one per comparison touching
   undef) follows perl's own merge order (pp_sort.c, GPL/Artistic); matching
