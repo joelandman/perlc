@@ -1112,6 +1112,46 @@ std::vector<Token> Lexer::tokenize() {
                 stampFile(toks);
                 return toks;
             }
+            /* D299h: `format [NAME] =` at a statement start: the body is
+               raw text up to a line holding only "." */
+            if (t.kind == TK::KW_FORMAT &&
+                (toks.empty() || toks.back().kind == TK::SEMI || toks.back().kind == TK::RBRACE ||
+                 toks.back().kind == TK::LBRACE)) {
+                size_t p = pos_;
+                while (p < src_.size() && (src_[p] == ' ' || src_[p] == '\t')) p++;
+                size_t ns = p;
+                while (p < src_.size() && (isalnum((unsigned char)src_[p]) || src_[p] == '_' ||
+                                           src_[p] == ':')) p++;
+                std::string fname = src_.substr(ns, p - ns);
+                while (p < src_.size() && (src_[p] == ' ' || src_[p] == '\t')) p++;
+                if (p < src_.size() && src_[p] == '=' && (p + 1 >= src_.size() || src_[p + 1] != '=' )) {
+                    size_t q = p + 1;
+                    while (q < src_.size() && (src_[q] == ' ' || src_[q] == '\t' || src_[q] == '\r')) q++;
+                    if (q >= src_.size() || src_[q] == '\n') {
+                        int fline = line_;
+                        toks.push_back(t);
+                        if (!fname.empty()) toks.push_back({TK::IDENT, fname, fline});
+                        toks.push_back({TK::ASSIGN, "=", fline});
+                        if (q < src_.size()) { q++; line_++; }
+                        std::string body;
+                        while (q < src_.size()) {
+                            size_t e = src_.find('\n', q);
+                            std::string ln = src_.substr(q, e == std::string::npos ? std::string::npos : e - q);
+                            q = e == std::string::npos ? src_.size() : e + 1;
+                            line_++;
+                            std::string tr = ln;
+                            while (!tr.empty() && (tr.back() == ' ' || tr.back() == '\t' || tr.back() == '\r')) tr.pop_back();
+                            if (tr == ".") break;
+                            body += ln;
+                            body += '\n';
+                        }
+                        toks.push_back({TK::FORMAT_BODY, body, fline + 1});
+                        toks.push_back({TK::SEMI, ";", line_});
+                        pos_ = q;
+                        continue;
+                    }
+                }
+            }
             toks.push_back(t);
             continue;
         }
@@ -1171,6 +1211,23 @@ std::vector<Token> Lexer::tokenize() {
       pos_++;
       toks.back().text = "]";
       continue;
+    }
+    /* D299h: the format variables $~ $^ $% $= $- $: as one token (not $-[ / $:: ) */
+    if (c == '$' && pos_ < src_.size()) {
+      char v = src_[pos_];
+      char nx = pos_ + 1 < src_.size() ? src_[pos_ + 1] : 0;
+      bool fuse = (v == '~') ||
+                  (v == '^' && !(isalpha((unsigned char)nx) || nx == '_' || nx == '[' || nx == '{' ||
+                                 nx == '?' || nx == ']' || nx == '\\')) ||
+                  (v == '%' && nx != '{' && nx != '$' && !isalpha((unsigned char)nx) && nx != '_' && nx != '^' && nx != ':') ||
+                  (v == '=' && nx != '=' && nx != '~' && nx != '>') ||
+                  (v == '-' && nx != '[' && nx != '>' && nx != '{') ||
+                  (v == ':' && nx != ':');
+      if (fuse && !(toks.size() >= 2 && toks[toks.size() - 2].kind == TK::ARROW)) {
+        pos_++;
+        toks.back().text = std::string(1, v);
+        continue;
+      }
     }
     /* D299f: $| as one token, so `$|=1` is not `$` followed by `|=` */
     if (c == '$' && pos_ < src_.size() && src_[pos_] == '|') {

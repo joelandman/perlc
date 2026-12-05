@@ -255,6 +255,45 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D299h (2026-12-04): format / write, rand, and what real scripts hit.**
+- **format / write (MVP blocker #5) rewritten.** The old version rebuilt
+  picture lines from tokens (losing their spacing) and emulated fields with
+  sprintf: nothing beyond the simplest `@<<<` matched perl. Now the lexer
+  hands the raw body to the parser (`FORMAT_BODY`), which compiles
+  `format NAME =` to the sub `PKG::__PERLC_FORMAT__NAME` whose body is one
+  `formline(PICTURE, ARGS)` per picture line (a `{ }` argument block, `#`
+  comments); the runtime implements formline (`@<` `@>` `@|` `@##.##` `@0#`
+  `@*` `^<` `^*` `^###`, `~` / `~~`, `...`, `$:` breaking, trailing-space
+  trim, perl's numeric overflow rule, "isn't numeric in formline") and
+  write (per-handle `$~` `$^` `$%` `$=` `$-`, the top format and `$^L` at
+  page breaks, `select`, `write(FH)`, lexical handles, `local $~`,
+  "Undefined format"). `$^A` / formline, and the format variables
+  interpolate. Checked with 28 programs built from perlform and web
+  tutorials, and `/usr/bin/ucfq`'s report.
+- **rand / srand:** `rand()` and bare `rand` returned 0 (an omitted or zero
+  argument means 1); srand returned nothing (now the seed, "0 but true"
+  for 0); the generator is perl's 48-bit drand48, so `srand(N)` sequences,
+  `shuffle` and `sample` match perl. Bare `rand` before `,` `)` parses.
+- **String ranges** (`"a".."e"`, `"aa".."zz"`, `"08".."11"`, `$s.."z"`)
+  were 0; they count with the magic increment now (numeric when either end
+  is a number, or the left is a numeric string not starting with 0). The
+  magic `++` pattern is perl's `/^[a-zA-Z]*[0-9]*$/` ("007"++ is "008"),
+  and `++` on other non-numeric strings warns.
+- From `/usr/bin/ucfq` (a real format user), all pre-existing:
+  Getopt::Long::Parser (`new`, `configure`, `getoptions`), GetOptions code
+  ref handlers (never called; a negated option passes 0), indirect-object
+  `new Class [ARGS]`, `%{$h{k}} = LIST` / `@{$h{k}} = LIST` not
+  autovivifying, `keys %{{...}}` reading a freed hash, a sub returning
+  `keys` / `values` giving the count in list context, piped opens
+  (`"cmd |"`, `"| cmd"`, `-|` / `|-`, the list form; close sets `$?`) not
+  implemented at all, `($x = EXPR) =~ s///` / `tr///` changing a copy,
+  `$main::0`, `"$?"` not interpolating.
+Not covered: `select((select($fh), $~ = "X")[0])`-style one-liners are
+fine, but formats inside `eval STRING`, `$^` / `$~` on a tied handle, and
+`write` to a format named by a glob reference are not tested.
+Tests: `tests/format_write_{smoke,deep}.pl`, `tests/rand_range_{smoke,deep}.pl`,
+`tests/getopt_parser_{smoke,deep}.pl`, `tests/d299h_misc_{smoke,deep}.pl`.
+
 **D299g (2026-12-04): $_ through called subs, user subs over native
 names, the rest of List::Util, and smaller bugs.** Found by finishing the
 open list (the `/usr/bin/ptar` compile error) and by the D299f tests:

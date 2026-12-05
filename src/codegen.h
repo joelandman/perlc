@@ -702,6 +702,7 @@ private:
     std::unordered_set<const Node *> openPredeclared_;   /* elsif (open my $fh ...) hoisted */
     void collectCompileWarnings(const Node &program);
     llvm::Value *defaultUnderscore();
+    void emitIncWarn(llvm::Value *pv, const char *op, int line);
     void emitFatalNext(bool fatal);
     void instrumentRecursion(llvm::Function *fn, const Node &sub);
     std::unordered_map<std::string, llvm::GlobalVariable *> recursionDepth_;

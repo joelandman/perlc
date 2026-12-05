@@ -1138,7 +1138,19 @@ PerlValue *perl_can_check(PerlValue *obj, PerlValue *method_pv);
 
 /* ── time / randomness / process ────────────────────────────────────────── */
 PerlValue *perl_rand_val(PerlValue *max);       /* rand [max] — float [0,max) */
-void       perl_srand_val(PerlValue *seed);     /* srand [seed] */
+PerlValue *perl_srand_val(PerlValue *seed);     /* srand [seed]: returns the seed */
+double     perl_drand01(void);                  /* D299h: perl's generator */
+PerlValue *perl_formline(PerlArray *args, int warnNum, const char *file, int line);   /* D299h */
+PerlValue *perl_write(PerlValue *fh, const char *name, const char *pkg, const char *file, int line);
+PerlValue *perl_fmtvar_cell(int code);
+PerlHash *perl_cell_autoviv_hash(PerlValue *cell);
+PerlArray *perl_cell_autoviv_array(PerlValue *cell);
+void perl_warn_inc(PerlValue *v, const char *op, const char *file, int line);
+PerlValue *perl_open_pipe_list(PerlValue *target, PerlValue *mode_pv, PerlArray *argv_av);
+PerlValue *perl_get_fmt_name(void); PerlValue *perl_get_fmt_top(void);
+PerlValue *perl_get_fmt_page(void); PerlValue *perl_get_fmt_len(void);
+PerlValue *perl_get_fmt_left(void); PerlValue *perl_get_fmt_chop(void);
+PerlValue *perl_get_fmt_accum(void); PerlValue *perl_get_fmt_ff(void);
 PerlValue *perl_time_val(void);                 /* time() — epoch seconds */
 PerlArray *perl_localtime_val(PerlValue *t);    /* localtime — 9-element list */
 PerlArray *perl_gmtime_val(PerlValue *t);       /* gmtime — 9-element list */

@@ -726,6 +726,15 @@ static std::string subLLVMName(const std::string &name) {
 /* D195: `::NAME` is main::NAME. A sub declared `sub NAME` in package main
    is emitted under the bare name. Prefer an exact match, then that bare
    sub. A real `sub main::Other::NAME` is left qualified. */
+/* D299h: `($x = EXPR)` (possibly a one-element paren list) as the target of
+   =~ s/// or tr///: the assignment, whose scalar left side is changed */
+static const Node *parenAssign(const Node &e) {
+    const Node *x = &e;
+    if (x->kind == NK::ArrayLit && x->args.size() == 1 && x->args[0]) x = x->args[0].get();
+    if (x->kind == NK::Assign && x->left && x->left->kind != NK::ArrayLit) return x;
+    return nullptr;
+}
+
 /* D299f: List::Util functions implemented by perl_list_util */
 static bool listUtilNative(const std::string &b) {
     static const std::unordered_set<std::string> names = {
@@ -1494,6 +1503,16 @@ void CodeGen::declareRuntime() {
     /* special globals */
     RT("perl_get_input_sep",    pv);
     RT("perl_get_dollar_pipe",  pv);
+    RT("perl_get_fmt_name", pv);  RT("perl_get_fmt_top", pv);   /* D299h: $~ $^ */
+    RT("perl_get_fmt_page", pv);  RT("perl_get_fmt_len", pv);   /* $% $= */
+    RT("perl_get_fmt_left", pv);  RT("perl_get_fmt_chop", pv);  /* $- $: */
+    RT("perl_get_fmt_accum", pv); RT("perl_get_fmt_ff", pv);    /* $^A $^L */
+    RT("perl_formline",         pv, arrayPtrTy_, Type::getInt32Ty(ctx_), i8p, Type::getInt32Ty(ctx_));
+    RT("perl_cell_autoviv_hash", av, pv);
+    RT("perl_warn_inc",          voidTy, pv, i8p, i8p, Type::getInt32Ty(ctx_));
+    RT("perl_cell_autoviv_array", arrayPtrTy_, pv);
+    RT("perl_open_pipe_list",   pv, pv, pv, arrayPtrTy_);
+    RT("perl_write",            pv, pv, i8p, i8p, i8p, Type::getInt32Ty(ctx_));
     RT("perl_eval_capture_clear", voidTy, pv);
     RT("perl_evaldetach_track",   i8p, i8p, pv, i64);
     RT("perl_evaldetach_run",     voidTy, i8p);
@@ -1536,7 +1555,7 @@ RT("perl_clear_named_captures", voidTy);
     RT("perl_closedir_fh",      pv,     pv);
     /* time / randomness / sleep */
     RT("perl_rand_val",     pv,     pv);
-    RT("perl_srand_val",    voidTy, pv);
+    RT("perl_srand_val",    pv,     pv);
     RT("perl_time_val",     pv);
     RT("perl_localtime_val",av,     pv);
     RT("perl_gmtime_val",   av,     pv);
@@ -2548,6 +2567,15 @@ void CodeGen::collectCompileWarnings(const Node &program) {
         walkStmt(*top[k], isVoid, mainPending, c);
     }
     out.insert(out.end(), mainPending.begin(), mainPending.end());
+}
+
+/* D299h: "Argument "STR" isn't numeric in preincrement (++)" for a string
+   that is neither a number nor magic-incrementable */
+void CodeGen::emitIncWarn(Value *pv, const char *op, int line) {
+    if (!warn_.numeric || !pv) return;
+    emitFatalNext(warn_.fNumeric);
+    callRT("perl_warn_inc", {pv, builder_.CreateGlobalStringPtr(op, "w.incop"), warnFileGV(),
+                             ConstantInt::get(Type::getInt32Ty(ctx_), line)});
 }
 
 /* D299f: $_ for a builtin's implicit operand: the scope's $_ (a foreach /
@@ -3616,8 +3644,8 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         if (n.left) {                      /* keys %{$ref} or keys %$ref */
             Value *ref = emitExpr(*n.left);
             Value *h   = callRT("perl_deref_hash", {ref});
-            freeIfOwned(ref);
             av = callRT("perl_hash_keys", {h});
+            freeIfOwned(ref);   /* D299h: after the keys (`keys %{{...}}` owns its hash) */
         } else if (n.name == "+") {
             av = callRT("perl_plus_hash_keys", {});
         } else {
@@ -3632,8 +3660,9 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         if (n.left) {                      /* values %{$ref} or values %$ref */
             Value *ref = emitExpr(*n.left);
             Value *h   = callRT("perl_deref_hash", {ref});
-            freeIfOwned(ref);
-            return callRT("perl_hash_values", {h});
+            Value *vals = callRT("perl_hash_values", {h});
+            freeIfOwned(ref);   /* D299h: after the values */
+            return vals;
         }
         Value *h = lookupHash(n.name);
         return h ? callRT("perl_hash_values", {h}) : callRT("perl_array_new", {});
@@ -5297,6 +5326,7 @@ bool CodeGen::isOwnedTemp(llvm::Value *v) {
         /* fresh values: a literal, a code-ref call result, a closure, a size */
         "perl_alloc_string_len", "perl_call_code_ref", "perl_make_closure",
         "perl_list_util",   /* D299f: every path returns a fresh value */
+        "perl_srand_val", "perl_rand_val",
         "perl_make_code_ref", "perl_hash_size", "perl_alloc_float_array",
         "perl_array_to_list_return", "perl_grep_list_return",
         "perl_array_to_count_or_list", "perl_array_to_sort_return",
@@ -6789,6 +6819,7 @@ bool CodeGen::emitUnboxedNumericVoid(const Node &n) {
                 callRT("perl_tied_rmw_end", {pv, prev});
                 return true;
             }
+            emitIncWarn(pv, isInc ? "preincrement (++)" : "predecrement (--)", n.line);   /* D299h */
             callRT(isInc ? "perl_inc" : "perl_dec", {pv});
             return true;
         }
@@ -13578,7 +13609,9 @@ static bool hasWantarrayOrUserCall(const Node &n) {
         NK lk = n.left->kind;
         if (lk == NK::ArrayLit || lk == NK::ArrayVar || lk == NK::MapFunc ||
             lk == NK::GrepFunc || lk == NK::SortFunc || lk == NK::DerefArray ||
-            lk == NK::ReverseFunc || lk == NK::SpliceFunc) return true;
+            lk == NK::ReverseFunc || lk == NK::SpliceFunc ||
+            ((lk == NK::KeysFunc || lk == NK::ValuesFunc) && n.left->sval != "scalar"))
+            return true;   /* D299h */
     }
     /* D115: bare `return;` (no expression) also reads the wantarray
        stack now, to decide between an empty list and undef — without
@@ -13589,7 +13622,8 @@ static bool hasWantarrayOrUserCall(const Node &n) {
     /* implicit list return from grep/map/sort also reads wantarray stack */
     if (n.kind == NK::MapFunc || n.kind == NK::GrepFunc ||
         n.kind == NK::SortFunc || n.kind == NK::SpliceFunc ||
-        n.kind == NK::EachFunc) return true;
+        n.kind == NK::EachFunc ||
+        ((n.kind == NK::KeysFunc || n.kind == NK::ValuesFunc) && n.sval != "scalar")) return true;
     /* implicit last-expr `(1,2,3)` / `@arr` — string eval and `sub f{(1,2)}` */
     if (n.kind == NK::ArrayLit || n.kind == NK::ArrayVar) return true;
     bool r = false;
@@ -13674,7 +13708,8 @@ static bool hasDefaultVarUse(const Node &n) {
 /* D299f: does this code call perl code (a sub, method or code ref) that
    could read or write the global $_? */
 static bool callsPerlCode(const Node &n) {
-    if (n.kind == NK::Call || n.kind == NK::MethodCall || n.kind == NK::CallCodeRef)
+    if (n.kind == NK::Call || n.kind == NK::MethodCall || n.kind == NK::CallCodeRef ||
+        n.kind == NK::WriteStmt)   /* write runs a format */
         return true;
     if (n.kind == NK::SubDef) return false;
     for (const Node *c : {n.left.get(), n.right.get(), n.cond.get(), n.body.get(),
@@ -13690,8 +13725,14 @@ static bool foreachAliasesUs(const Node &n) {
     return n.kind == NK::Foreach && n.name == "_" &&
            ((n.body && callsPerlCode(*n.body)) || (n.contBlock && callsPerlCode(*n.contBlock)));
 }
+/* D299h: `for $n (...)` over a package variable, with a body that calls
+   perl code: the variable is localized and set to each element */
+static bool foreachSetsGlobal(const Node &n) {
+    return n.kind == NK::Foreach && n.ival == 1 && n.name != "_" &&
+           ((n.body && callsPerlCode(*n.body)) || (n.contBlock && callsPerlCode(*n.contBlock)));
+}
 static bool hasLocalStmt(const Node &n) {
-    if (foreachAliasesUs(n)) return true;   /* D299f: pushes a $_ alias entry */
+    if (foreachAliasesUs(n) || foreachSetsGlobal(n)) return true;   /* D299f/h: local entries */
     if (n.kind == NK::LocalStmt || n.kind == NK::LocalArray || n.kind == NK::LocalHash ||
         n.kind == NK::LocalGlob) return true;
     /* D2026-11-06: lock() pushes its auto-unlock entry onto the SAME
@@ -14088,7 +14129,9 @@ Value *CodeGen::emitBlockLast(const Node &n) {
                                    (lk == NK::ReverseFunc && le.sval != "scalar_ctx") ||
                                    lk == NK::ArrayLit ||
                                    lk == NK::ArrayVar || lk == NK::SpliceFunc ||
-                                   lk == NK::EachFunc);
+                                   lk == NK::EachFunc ||
+                                   ((lk == NK::KeysFunc || lk == NK::ValuesFunc) &&
+                                    le.sval != "scalar"));   /* D299h */
             if (isListProducer && currentSubNeedsWantarray_) {
                 Value *av = emitArrayPtr(le);
                 if (!av) av = callRT("perl_array_new", {});
@@ -14096,7 +14139,8 @@ Value *CodeGen::emitBlockLast(const Node &n) {
                 /* grep/map return COUNT in scalar context (not last element);
                    sort returns undef in scalar context (D29). */
                 if (lk == NK::GrepFunc || lk == NK::MapFunc || lk == NK::SortFunc ||
-                    lk == NK::ReverseFunc || lk == NK::EachFunc || returnsArrayCount(le)) {
+                    lk == NK::ReverseFunc || lk == NK::EachFunc || returnsArrayCount(le) ||
+                    lk == NK::KeysFunc || lk == NK::ValuesFunc) {
                     auto *i32Ty = Type::getInt32Ty(ctx_);
                     Value *ctx = callRT("perl_current_wantarray_ctx", {});
                     /* D87: only ctx==1 is list; void(2) and scalar(0) are not */
@@ -14155,6 +14199,8 @@ Value *CodeGen::emitBlockLast(const Node &n) {
                                 work->left->kind == NK::MapFunc  || work->left->kind == NK::GrepFunc ||
                                 work->left->kind == NK::SortFunc || work->left->kind == NK::DerefArray ||
                                 work->left->kind == NK::SpliceFunc ||
+                                ((work->left->kind == NK::KeysFunc || work->left->kind == NK::ValuesFunc) &&
+                                 work->left->sval != "scalar") ||
                                 (work->left->kind == NK::ReverseFunc &&
                                  work->left->sval != "scalar_ctx"))) {
                 Value *av = emitArrayPtr(*work->left);
@@ -14164,6 +14210,7 @@ Value *CodeGen::emitBlockLast(const Node &n) {
                    sort returns undef in scalar context (D29). */
                 if (work->left->kind == NK::GrepFunc || work->left->kind == NK::MapFunc ||
                     work->left->kind == NK::SortFunc || work->left->kind == NK::ReverseFunc ||
+                    work->left->kind == NK::KeysFunc || work->left->kind == NK::ValuesFunc ||
                     returnsArrayCount(*work->left)) {
                     auto *i32Ty = Type::getInt32Ty(ctx_);
                     Value *ctx = callRT("perl_current_wantarray_ctx", {});
@@ -15462,52 +15509,23 @@ void CodeGen::emitStmtInner(const Node &n) {
     }
 
     case NK::WriteStmt: {
-        /* Source-to-source: emit format body inline.
-         * n.name = optional target format name (for known FHs like STDOUT)
-         * n.left = format name expression (for write EXPR where EXPR is a bareword)
-         * Look up format in registry to get variable expressions. */
-        std::string fmtName;
+        /* D299h: write [FILEHANDLE] runs the handle's format (runtime) */
+        Value *fh = nullptr;
+        std::string nm;
         if (!n.name.empty()) {
-            fmtName = n.name;
+            nm = n.name;
+            if (nm == "STDOUT") fh = callRT("perl_get_stdout", {});
+            else if (nm == "STDERR") fh = callRT("perl_get_stderr", {});
+            else if (auto *slot = lookupVar(nm)) { fh = builder_.CreateLoad(perlPtrTy_, slot); nm.clear(); }
+            else fh = callRT("perl_glob_get_scalar", {builder_.CreateGlobalStringPtr(globBareName(nm))});
         } else if (n.left) {
-            /* Extract format name from the left expression.
-             * For bareword format names (write F), extract the identifier. */
-            if (n.left->kind == NK::ScalarVar) {
-                fmtName = n.left->name;
-                if (!fmtName.empty() && fmtName[0] == '$') fmtName = fmtName.substr(1);
-            } else if (n.left->kind == NK::StringLit) {
-                fmtName = n.left->sval;
-            }
-            /* For other expression types (e.g. $fh), we'd need runtime lookup
-             * which is beyond MVP — fall back to STDOUT. */
-            if (fmtName.empty()) fmtName = "STDOUT";
-        } else {
-            fmtName = "STDOUT";
+            fh = emitExpr(*n.left);
         }
-        auto it = formatRegistry_.find(fmtName);
-        if (it == formatRegistry_.end()) break;
-
-        for (auto &ff : it->second) {
-            std::string picText = ff.pictureText;
-            auto [fmtStr, argExprs] = parsePictureLine(picText, ff.varExprs, 0);
-
-            if (!fmtStr.empty()) {
-                Value *fmtPV = callRT("perl_alloc_string_len",
-                    {builder_.CreateGlobalStringPtr(fmtStr),
-                     ConstantInt::get(Type::getInt64Ty(ctx_), fmtStr.size())});
-                Value *av = callRT("perl_array_new", {});
-                for (auto &ae : argExprs) {
-                    Value *v = emitExpr(*ae);
-                    pushListOrScalar(av, v);
-                }
-                Value *sprintfResult = callRT("perl_sprintf", {fmtPV, av});
-                callRT("perl_print", {sprintfResult});
-                callRT("perl_print_ors", {});
-                callRT("perl_array_free", {av});
-                callRT("perl_free", {sprintfResult});
-                callRT("perl_free", {fmtPV});
-            }
-        }
+        Value *r = callRT("perl_write", {fh ? fh : (Value *)ConstantPointerNull::get(perlPtrTy_),
+                                         builder_.CreateGlobalStringPtr(nm),
+                                         builder_.CreateGlobalStringPtr(currentPackage_.empty() ? "main" : currentPackage_),
+                                         warnFileGV(), ConstantInt::get(Type::getInt32Ty(ctx_), n.line)});
+        callRT("perl_free", {r});
         break;
     }
 
@@ -15995,8 +16013,13 @@ void CodeGen::emitStmtInner(const Node &n) {
            Emits a counted i64 loop with the loop var as an int alloca.
            Eliminates perl_range alloc, per-iter perl_array_get/perl_assign,
            and all perl_to_int($VAR) calls in the body via emitIdx. */
+        auto strEnd = [](const Node *e) {   /* D299h: "a".."e" counts strings */
+            return e && (e->kind == NK::StringLit || e->kind == NK::InterpolatedStr ||
+                         (e->kind == NK::BinOp && e->sval == "."));
+        };
         bool isIntRange = (n.args.size() == 1 &&
-                           n.args[0]->kind == NK::Range);
+                           n.args[0]->kind == NK::Range &&
+                           !strEnd(n.args[0]->left.get()) && !strEnd(n.args[0]->right.get()));
         /* Stage 28: inner loops (nested within another loop) get unroll+vectorize
            hints on their back-branch so LLVM's SLP vectorizer can combine two
            independent sqrt computations (e.g. two j-iterations) into sqrtpd. */
@@ -16082,6 +16105,19 @@ void CodeGen::emitStmtInner(const Node &n) {
                 }
             }
 
+            /* D299h: `for $n (LO..HI)` with $n a package variable */
+            Value *gCellR = nullptr;
+            AllocaInst *gDepthR = nullptr;
+            if (foreachSetsGlobal(n)) {
+                Value *gs = lookupVar(loopNm);
+                if (!gs) gs = undeclaredPackageScalarSlot(loopNm);
+                if (gs) {
+                    gCellR = builder_.CreateLoad(perlPtrTy_, gs, "fe.gcell");
+                    gDepthR = createEntryAlloca(Type::getInt32Ty(ctx_), nullptr, "fe.gdepth");
+                    builder_.CreateStore(callRT("perl_local_save_depth", {}), gDepthR);
+                    callRT("perl_local_save", {gCellR});
+                }
+            }
             /* D299f: a body that calls perl code sees $_ as a boxed copy of
                the counter through the global $_ alias */
             AllocaInst *usDepthR = nullptr, *usPvR = nullptr;
@@ -16111,6 +16147,11 @@ void CodeGen::emitStmtInner(const Node &n) {
                 Value *upv = callRT("perl_alloc_int", {cur});
                 builder_.CreateStore(upv, usPvR);
                 callRT("perl_us_alias_enter", {upv});
+            }
+            if (gCellR) {
+                Value *gv = callRT("perl_alloc_int", {cur});
+                callRT("perl_assign", {gCellR, gv});
+                callRT("perl_free", {gv});
             }
 
             /* Stage 16/19: pre-emit row derefs for hot 2D patterns.
@@ -16243,6 +16284,8 @@ void CodeGen::emitStmtInner(const Node &n) {
             if (!n.sval.empty()) loopLabels_.pop_back();
             builder_.SetInsertPoint(exit);
             usRelease();
+            if (gDepthR)
+                callRT("perl_local_restore_to", {builder_.CreateLoad(Type::getInt32Ty(ctx_), gDepthR)});
             break;
         }
 
@@ -16360,6 +16403,19 @@ void CodeGen::emitStmtInner(const Node &n) {
         loopRedos_.push_back(bodyBB);
         if (!n.sval.empty()) loopLabels_.push_back({n.sval, exit, contTargetB, bodyBB});
 
+        /* D299h: `for $n (LIST)` with $n a package variable */
+        Value *gCell = nullptr;
+        AllocaInst *gDepth = nullptr;
+        if (foreachSetsGlobal(n)) {
+            Value *gs = lookupVar(n.name);
+            if (!gs) gs = undeclaredPackageScalarSlot(n.name);
+            if (gs) {
+                gCell = builder_.CreateLoad(perlPtrTy_, gs, "fe.gcell");
+                gDepth = createEntryAlloca(Type::getInt32Ty(ctx_), nullptr, "fe.gdepth");
+                builder_.CreateStore(callRT("perl_local_save_depth", {}), gDepth);
+                callRT("perl_local_save", {gCell});
+            }
+        }
         /* D299f: the local-stack depth each iteration's $_ alias returns to */
         AllocaInst *usDepth = nullptr;
         if (foreachAliasesUs(n)) {
@@ -16383,6 +16439,7 @@ void CodeGen::emitStmtInner(const Node &n) {
         Value *elemRef = callRT("perl_array_get_ref", {tmpArr, idx});
         builder_.CreateStore(elemRef, loopVar);
         if (usDepth) callRT("perl_us_alias_enter", {elemRef});
+        if (gCell) callRT("perl_assign", {gCell, elemRef});
 
         emitBlock(*n.body);
         if (!builder_.GetInsertBlock()->getTerminator())
@@ -16409,6 +16466,8 @@ void CodeGen::emitStmtInner(const Node &n) {
         builder_.SetInsertPoint(exit);
         if (usDepth)
             callRT("perl_local_restore_to", {builder_.CreateLoad(Type::getInt32Ty(ctx_), usDepth)});
+        if (gDepth)
+            callRT("perl_local_restore_to", {builder_.CreateLoad(Type::getInt32Ty(ctx_), gDepth)});
         if (ownedForeach)
             callRT("perl_array_free", {ownedForeach});
         if (ownsTmpArr)
@@ -16527,6 +16586,8 @@ void CodeGen::emitStmtInner(const Node &n) {
         if (n.left && (n.left->kind == NK::ArrayLit || n.left->kind == NK::ArrayVar ||
                        n.left->kind == NK::MapFunc  || n.left->kind == NK::GrepFunc ||
                         n.left->kind == NK::SortFunc || n.left->kind == NK::DerefArray ||
+                        ((n.left->kind == NK::KeysFunc || n.left->kind == NK::ValuesFunc) &&
+                         n.left->sval != "scalar") ||
                         (n.left->kind == NK::ReverseFunc &&
                          n.left->sval != "scalar_ctx"))) {
             /* return list-producing expr — wrap for list/scalar context at runtime */
@@ -16537,6 +16598,7 @@ void CodeGen::emitStmtInner(const Node &n) {
                sort returns undef in scalar context (D29). */
             if (n.left->kind == NK::GrepFunc || n.left->kind == NK::MapFunc ||
                 n.left->kind == NK::SortFunc || n.left->kind == NK::ReverseFunc ||
+                n.left->kind == NK::KeysFunc || n.left->kind == NK::ValuesFunc ||
                 returnsArrayCount(*n.left)) {
                 auto *i32Ty = Type::getInt32Ty(ctx_);
                 Value *ctx = callRT("perl_current_wantarray_ctx", {});
@@ -16768,6 +16830,14 @@ void CodeGen::emitStmtInner(const Node &n) {
         else if (n.name == "&") pv = callRT("perl_get_dollar_amp",  {});
         else if (n.name == "?") pv = callRT("perl_get_dollar_question", {});
         else if (n.name == "|") pv = callRT("perl_get_dollar_pipe", {});
+        else if (n.name == "~") pv = callRT("perl_get_fmt_name", {});   /* D299h */
+        else if (n.name == "^") pv = callRT("perl_get_fmt_top", {});
+        else if (n.name == "%") pv = callRT("perl_get_fmt_page", {});
+        else if (n.name == "=") pv = callRT("perl_get_fmt_len", {});
+        else if (n.name == "-") pv = callRT("perl_get_fmt_left", {});
+        else if (n.name == ":") pv = callRT("perl_get_fmt_chop", {});
+        else if (n.name == "^A") pv = callRT("perl_get_fmt_accum", {});
+        else if (n.name == "^L") pv = callRT("perl_get_fmt_ff", {});
         else {
             Value *slot = lookupVar(n.name);
             if (!slot) {
@@ -17230,6 +17300,14 @@ Value *CodeGen::emitExpr(const Node &n) {
         if (n.name == "!")  return callRT("perl_get_dollar_bang",  {});
         if (n.name == "/")  return callRT("perl_get_input_sep",    {});
         if (n.name == "|")  return callRT("perl_get_dollar_pipe",  {});
+        {   /* D299h: format variables */
+            static const std::unordered_map<std::string, const char *> fmtVars = {
+                {"~", "perl_get_fmt_name"}, {"^", "perl_get_fmt_top"}, {"%", "perl_get_fmt_page"},
+                {"=", "perl_get_fmt_len"}, {"-", "perl_get_fmt_left"}, {":", "perl_get_fmt_chop"},
+                {"^A", "perl_get_fmt_accum"}, {"^L", "perl_get_fmt_ff"}};
+            auto fv = fmtVars.find(n.name);
+            if (fv != fmtVars.end() && !lookupVar(n.name)) return callRT(fv->second, {});
+        }
         if (n.name == ".")  return callRT("perl_get_dollar_dot",   {});
         if (n.name == ",")  return callRT("perl_get_dollar_comma", {});
         if (n.name == "\\") return callRT("perl_get_dollar_bsl",   {});
@@ -17508,6 +17586,18 @@ Value *CodeGen::emitExpr(const Node &n) {
                 if (!slot) return perlUndef();
             }
             fh_pv = builder_.CreateLoad(perlPtrTy_, slot);
+        }
+        if (n.args.size() > 2 || (n.args.size() == 2 && n.args[1]->kind == NK::ArrayVar)) {
+            /* D299h: open(FH, MODE, LIST) — a command and its arguments */
+            Value *mode = emitExpr(*n.args[0]);
+            Value *av = callRT("perl_array_new", {});
+            for (size_t i = 1; i < n.args.size(); i++) {
+                if (Value *sub = emitArrayPtr(*n.args[i])) { extendFromList(av, sub); continue; }
+                pushExprValue(av, *n.args[i]);
+            }
+            Value *r = callRT("perl_open_pipe_list", {fh_pv, mode, av});
+            callRT("perl_array_free", {av});
+            return r;
         }
         if (n.args.size() >= 2)
             return callRT("perl_open_fh",  {fh_pv, emitExpr(*n.args[0]), emitExpr(*n.args[1])});
@@ -18095,6 +18185,7 @@ Value *CodeGen::emitExpr(const Node &n) {
                     return v;
                 }
             }
+            emitIncWarn(v, "preincrement (++)", n.line);   /* D299h */
             callRT("perl_inc", {v});
             return v;
         }
@@ -18108,6 +18199,7 @@ Value *CodeGen::emitExpr(const Node &n) {
                     return v;
                 }
             }
+            emitIncWarn(v, "predecrement (--)", n.line);
             callRT("perl_dec", {v});
             return v;
         }
@@ -18125,6 +18217,7 @@ Value *CodeGen::emitExpr(const Node &n) {
                 }
             }
             /* D299: perl's $x++ on undef yields 0 (post-- yields undef) */
+            emitIncWarn(orig, "postincrement (++)", n.line);   /* D299h */
             Value *copy = callRT("perl_postinc_old", {orig});
             callRT("perl_inc", {orig});
             return copy;
@@ -18556,9 +18649,21 @@ Value *CodeGen::emitExpr(const Node &n) {
            arrays in that list (a scalar emitExpr of %$ref is the
            key count). */
         if (n.left->kind == NK::DerefHash && n.left->left) {
-            Value *ref = emitExpr(*n.left->left);
-            Value *hv = callRT("perl_deref_hash", {ref});
-            freeDerefSource(ref);
+            /* D299h: `%{$h{k}} = LIST` / `%$r = LIST` with an undefined
+               element or variable autovivifies a hash into it */
+            Value *hv = nullptr;
+            NK lk = n.left->left->kind;
+            if (lk == NK::HashElem || lk == NK::ArrayElem || lk == NK::ArrowDeref ||
+                lk == NK::ScalarVar || lk == NK::DerefScalar) {
+                if (Value *slot = emitLValue(*n.left->left))
+                    hv = callRT("perl_cell_autoviv_hash",
+                                {builder_.CreateLoad(perlPtrTy_, slot, "hv.cell")});
+            }
+            if (!hv) {
+                Value *ref = emitExpr(*n.left->left);
+                hv = callRT("perl_deref_hash", {ref});
+                freeDerefSource(ref);
+            }
             Value *listArr = callRT("perl_array_new", {});
             if (n.right && n.right->kind == NK::ArrayLit) {
                 for (auto &elem : n.right->args) {
@@ -18590,9 +18695,20 @@ Value *CodeGen::emitExpr(const Node &n) {
         if (n.left && n.left->left &&
             (n.left->kind == NK::DerefArray ||
              (n.left->kind == NK::PostfixDeref && n.left->sval == "all_array"))) {
-            Value *ref = emitExpr(*n.left->left);
-            Value *av = callRT("perl_deref_array", {ref});
-            freeDerefSource(ref);
+            /* D299h: `@{$h{k}} = LIST` with an undefined element autovivifies */
+            Value *av = nullptr;
+            NK lk = n.left->left->kind;
+            if (lk == NK::HashElem || lk == NK::ArrayElem || lk == NK::ArrowDeref ||
+                lk == NK::ScalarVar || lk == NK::DerefScalar) {
+                if (Value *slot = emitLValue(*n.left->left))
+                    av = callRT("perl_cell_autoviv_array",
+                                {builder_.CreateLoad(perlPtrTy_, slot, "av.cell")});
+            }
+            if (!av) {
+                Value *ref = emitExpr(*n.left->left);
+                av = callRT("perl_deref_array", {ref});
+                freeDerefSource(ref);
+            }
             int savedCtx = callCtx_;
             callCtx_ = 1;
             Value *rhsArr = n.right ? emitArrayPtr(*n.right) : nullptr;
@@ -20383,9 +20499,9 @@ Value *CodeGen::emitExpr(const Node &n) {
     }
     case NK::SrandFunc: {
         Value *s = n.left ? emitExpr(*n.left) : perlUndef();
-        callRT("perl_srand_val", {s});
+        Value *r = callRT("perl_srand_val", {s});   /* D299h: the seed */
         if (n.left) freeIfOwned(s);
-        return perlUndef();
+        return r;
     }
     case NK::TimeFunc:
         return callRT("perl_time_val", {});
@@ -21115,7 +21231,13 @@ Value *CodeGen::emitExpr(const Node &n) {
         std::string flags = n.name.substr(sep + 1);
         bool isR = flags.find('r') != std::string::npos;
         Value *str = nullptr;
-        if (n.left && !isR) {
+        /* D299h: `($x = EXPR) =~ s///` assigns, then substitutes in $x */
+        if (const Node *asg = n.left && !isR ? parenAssign(*n.left) : nullptr) {
+            freeIfOwned(emitExpr(*asg));
+            if (Value *lv = emitLValue(*asg->left))
+                str = builder_.CreateLoad(perlPtrTy_, lv, "subst.lv");
+        }
+        if (!str && n.left && !isR && !parenAssign(*n.left)) {
             if (Value *lv = emitLValue(*n.left))
                 str = builder_.CreateLoad(perlPtrTy_, lv, "subst.lv");
         }
@@ -21577,7 +21699,12 @@ Value *CodeGen::emitExpr(const Node &n) {
     }
 
     case NK::TrOp: {
-        Value *str = emitExpr(*n.left);
+        Value *str = nullptr;
+        if (const Node *asg = parenAssign(*n.left)) {   /* D299h: ($x = EXPR) =~ tr/// */
+            freeIfOwned(emitExpr(*asg));
+            if (Value *lv = emitLValue(*asg->left)) str = builder_.CreateLoad(perlPtrTy_, lv, "tr.lv");
+        }
+        if (!str) str = emitExpr(*n.left);
         size_t s1 = n.sval.find('\x01'), s2 = n.sval.find('\x01', s1 + 1);
         std::string search = n.sval.substr(0, s1);
         std::string repl   = n.sval.substr(s1 + 1, s2 - s1 - 1);
@@ -22714,6 +22841,10 @@ Value *CodeGen::emitLValue(const Node &n) {
             {"&",   "perl_get_dollar_amp"},
             {"?",   "perl_get_dollar_question"},
             {"|",   "perl_get_dollar_pipe"},
+            {"~",   "perl_get_fmt_name"}, {"^", "perl_get_fmt_top"},   /* D299h */
+            {"%",   "perl_get_fmt_page"}, {"=", "perl_get_fmt_len"},
+            {"-",   "perl_get_fmt_left"}, {":", "perl_get_fmt_chop"},
+            {"^A",  "perl_get_fmt_accum"}, {"^L", "perl_get_fmt_ff"},
             {"AUTOLOAD", "perl_get_autoload_name"},
             {"0",   "perl_get_dollar0"},
         };
@@ -23874,6 +24005,27 @@ Value *CodeGen::emitCall(const Node &n) {
             synthNodes_.push_back(std::move(c));
             return emitCall(cr);
         }
+    }
+
+    /* D299h: formline PICTURE, LIST (also the body of a compiled format):
+       a variable is passed as itself, so a ^ field chops it */
+    if (n.name == "formline" && !mod_->getFunction(subLLVMName("formline"))) {
+        Value *av = callRT("perl_array_new", {});
+        int savedCtx = callCtx_;
+        callCtx_ = 0;
+        for (size_t i = 0; i < n.args.size(); i++) {
+            const Node &a = *n.args[i];
+            if (i > 0 && pushAliasArg(av, a)) continue;
+            if (a.kind != NK::AnonArray && a.kind != NK::AnonHash)
+                if (Value *sub = emitArrayPtr(a)) { extendFromList(av, sub); continue; }
+            pushExprValue(av, a);
+        }
+        callCtx_ = savedCtx;
+        if (warn_.numeric) emitFatalNext(warn_.fNumeric);
+        Value *r = callRT("perl_formline", {av, ConstantInt::get(Type::getInt32Ty(ctx_), warn_.numeric ? 1 : 0),
+                                            warnFileGV(), ConstantInt::get(Type::getInt32Ty(ctx_), n.line)});
+        callRT("perl_array_free", {av});
+        return r;
     }
 
     /* utf8::encode / utf8::decode mutate the scalar in place. Pod::Simple's

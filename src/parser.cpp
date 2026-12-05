@@ -905,10 +905,11 @@ NodePtr Parser::parseStmtInner() {
             if (match(TK::ASSIGN)) n->left = parseLowNot();
             return parseModifier(std::move(n), line);
         }
-        bool fusedBar = cur().text == "|";   /* D299f: $| is one token */
+        std::string fusedTxt = cur().text;   /* D299f/h: $| $~ $^ $% $= $- $: are one token */
+        bool fusedBar = fusedTxt.size() == 1 && strchr("|~^%=-:", fusedTxt[0]);
         consume(TK::SCALAR, "$");
         std::string varName;
-        if (fusedBar) varName = "|";
+        if (fusedBar) varName = fusedTxt;
         else if (check(TK::SLASH))     { advance(); varName = "/"; }
         else if (check(TK::NOT))  { advance(); varName = "!"; }
         else if (check(TK::DOT))  { advance(); varName = "."; }
@@ -1363,6 +1364,7 @@ NodePtr Parser::parseForeach() {
 NodePtr Parser::parseForeachBody(int line) {
     /* optional: my $var */
     std::string varName = "_";
+    bool globalLoopVar = false;
     if (check(TK::KW_MY)) {
         advance();
         consume(TK::SCALAR, "$");
@@ -1370,6 +1372,7 @@ NodePtr Parser::parseForeachBody(int line) {
     } else if (check(TK::SCALAR)) {
         advance(); /* skip $ */
         varName = cur().text; advance();
+        globalLoopVar = true;   /* D299h: `for $n (...)` localizes that variable */
     }
 
     consume(TK::LPAREN, "(");
@@ -1382,6 +1385,7 @@ NodePtr Parser::parseForeachBody(int line) {
     auto body = parseBlock();
 
     auto n = std::make_unique<Node>(); n->kind = NK::Foreach; n->name = varName; n->line = line;
+    if (globalLoopVar) n->ival = 1;
     /* store list in args, body in body */
     n->args = std::move(elems); n->body = std::move(body);
     /* `foreach (LIST) BLOCK continue BLOCK` */
@@ -4346,6 +4350,11 @@ NodePtr Parser::parsePrimary() {
             advance();
             return makeScalar("|", line);
         }
+        if (cur().text.size() == 1 && strchr("~^%=-:", cur().text[0])) {   /* D299h */
+            std::string v = cur().text;
+            advance();
+            return makeScalar(v, line);
+        }
         advance(); /* skip $ */
         /* $@ — eval error variable */
         if (check(TK::ARRAY) && cur().text == "@") {
@@ -5730,8 +5739,12 @@ NodePtr Parser::parsePrimary() {
         auto n = std::make_unique<Node>();
         n->kind = isRand ? NK::RandFunc : NK::SrandFunc; n->line = line;
         bool hp = match(TK::LPAREN);
-        if (!check(TK::RPAREN) && !check(TK::SEMI) && !check(TK::EOF_TOK) && !isModifier())
-            n->left = parseExpr();
+        /* D299h: bare `rand` / `srand` before a list separator or closer */
+        if (!check(TK::RPAREN) && !check(TK::SEMI) && !check(TK::EOF_TOK) && !isModifier() &&
+            !check(TK::COMMA) && !check(TK::RBRACE) && !check(TK::RBRACKET) &&
+            !check(TK::COLON) && !check(TK::QUESTION) && !check(TK::FATARROW) &&
+            !check(TK::KW_AND) && !check(TK::KW_OR) && !check(TK::AND2) && !check(TK::OR2))
+            n->left = hp ? parseExpr() : parseShift();
         if (hp) consume(TK::RPAREN, ")");
         return n;
     }
@@ -6359,6 +6372,30 @@ NodePtr Parser::parsePrimary() {
         std::string nm = cur().text; advance();
         /* bare word string comparison ops handled in parseCmp */
         if (check(TK::FATARROW)) return makeStr(nm, line);
+        /* D299h: indirect object `new ClassName [ARGS]` (`new IO::File`,
+           `new Getopt::Long::Parser`): ClassName->new(ARGS) */
+        if (nm == "new" && check(TK::IDENT) && !inKeyContext_ &&
+            (cur().text.find("::") != std::string::npos || isupper((unsigned char)cur().text[0])) &&
+            peek(1).kind != TK::FATARROW && peek(1).kind != TK::ARROW && peek(1).kind != TK::COMMA) {
+            std::string cls = cur().text; advance();
+            auto n = std::make_unique<Node>(); n->kind = NK::MethodCall;
+            n->sval = "new"; n->left = makeStr(cls, line); n->line = line;
+            if (match(TK::LPAREN)) {
+                while (!check(TK::RPAREN) && !check(TK::EOF_TOK)) {
+                    n->args.push_back(parseAssign());
+                    if (!match(TK::COMMA) && !match(TK::FATARROW)) break;
+                }
+                consume(TK::RPAREN, ")");
+            } else {
+                while (!check(TK::SEMI) && !check(TK::RPAREN) && !check(TK::RBRACE) &&
+                       !check(TK::RBRACKET) && !check(TK::EOF_TOK) && !isModifier() &&
+                       !check(TK::KW_OR) && !check(TK::KW_AND) && !check(TK::OR2) && !check(TK::AND2)) {
+                    n->args.push_back(parseAssign());
+                    if (!match(TK::COMMA) && !match(TK::FATARROW)) break;
+                }
+            }
+            return n;
+        }
         /* D116: __PACKAGE__/__LINE__ resolve to compile-time constants —
            checked after the FATARROW auto-quote rule above (real Perl:
            `__PACKAGE__ => 1` auto-quotes to the literal string
@@ -6950,11 +6987,29 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line) {
            script's `version->parse("$]")->normal`. */
         if (raw[i] == '$' && i + 1 < raw.size()) {
             char nc = raw[i+1];
-            if (nc == '.' || nc == ',' || nc == '!' || nc == '/' || nc == ']' || nc == '|') {
+            if (nc == '.' || nc == ',' || nc == '!' || nc == '/' || nc == ']' || nc == '|' ||
+                nc == '?') {   /* D299h: "$?" */
                 flush();
                 std::string vn(1, nc);
                 parts.push_back(makeScalar(vn, line));
                 i += 2; continue;
+            }
+            /* D299h: the format variables $~ $% $= $- $: $^ $^A $^L */
+            {
+                char n2 = i + 2 < raw.size() ? raw[i + 2] : 0;
+                if (nc == '^' && (n2 == 'A' || n2 == 'L')) {
+                    flush();
+                    parts.push_back(makeScalar(std::string("^") + n2, line));
+                    i += 3; continue;
+                }
+                if (nc == '~' || nc == '%' || nc == '=' ||
+                    (nc == '-' && n2 != '[' && n2 != '>' && n2 != '{') ||
+                    (nc == ':' && n2 != ':') ||
+                    (nc == '^' && !isalpha((unsigned char)n2) && n2 != '_' && n2 != '{' && n2 != '[')) {
+                    flush();
+                    parts.push_back(makeScalar(std::string(1, nc), line));
+                    i += 2; continue;
+                }
             }
             if (nc == '&') {
                 flush();
@@ -7712,96 +7767,82 @@ NodeList Parser::parseArgList() {
  *   args = empty (field info stored in sval)
  *
  * Reads tokens until the line number changes or we hit a terminator. */
-NodePtr Parser::parsePictureLine() {
-    if (check(TK::EOF_TOK) || check(TK::DOT)) return nullptr;
-    int startLine = cur().line;
-    std::string picText;
-    bool first = true;
-    while (!check(TK::EOF_TOK) && !check(TK::DOT) && cur().line == startLine) {
-        if (!first) picText += " ";
-        picText += cur().text;
-        advance();
-        first = false;
-    }
-    if (picText.empty()) return nullptr;
-    auto n = std::make_unique<Node>();
-    n->kind = NK::FlatBlock;   /* used as a container */
-    n->sval = std::move(picText);
-    n->line = startLine;
-    return n;
-}
-
-/* Parse a variable line: comma-separated Perl expressions on one line. */
-NodeList Parser::parseVariableLine() {
-    if (check(TK::EOF_TOK) || check(TK::DOT)) return {};
-    NodeList vars;
-    int startLine = cur().line;
-    while (!check(TK::EOF_TOK) && !check(TK::DOT) && cur().line == startLine) {
-        /* skip leading commas */
-        if (check(TK::COMMA)) { advance(); continue; }
-        if (!vars.empty() && !match(TK::COMMA)) break;
-        /* Parse a simple scalar variable: $name */
-        if (check(TK::SCALAR)) {
-            advance(); /* skip $ */
-            if (check(TK::IDENT)) {
-                std::string nm = cur().text; advance();
-                auto n = std::make_unique<Node>(); n->kind = NK::ScalarVar;
-                n->name = "$" + nm; n->line = startLine;
-                vars.push_back(std::move(n));
-            } else {
-                /* bare $ — treat as undef */
-                vars.push_back(makeStr("", startLine));
-            }
-        } else {
-            /* For more complex expressions, try parseLowNot but stop at line boundary */
-            size_t savedPos = pos_;
-            try {
-                auto expr = parseLowNot();
-                /* Check if we stayed on the same line */
-                if (cur().line == startLine) {
-                    vars.push_back(std::move(expr));
-                } else {
-                    /* Backtrack — we went past the line */
-                    pos_ = savedPos;
-                    break;
-                }
-            } catch (...) {
-                /* Backtrack on error */
-                pos_ = savedPos;
-                break;
-            }
-        }
-    }
-    return vars;
-}
-
+/* D299h: `format NAME =` (the lexer hands over the raw body). It becomes
+   the sub PERLC_FORMAT::NAME, one formline(PICTURE, ARGS) call per picture
+   line; a picture line with fields is followed by its argument line (or a
+   `{ ... }` block of them). `#` in column 1 is a comment. */
 NodePtr Parser::parseFormat() {
     int line = cur().line;
     consume(TK::KW_FORMAT);
-    std::string name = cur().text; advance();
-    consume(TK::ASSIGN);
+    std::string name = "STDOUT";
+    if (check(TK::IDENT)) { name = cur().text; advance(); }
+    consume(TK::ASSIGN, "=");
+    std::string body;
+    int bodyLine = line + 1;
+    if (check(TK::FORMAT_BODY)) { body = cur().text; bodyLine = cur().line; advance(); }
+    /* the `;` after the body is the statement's own (parseModifier takes it) */
 
-    auto n = std::make_unique<Node>();
-    n->kind = NK::FormatDecl;
-    n->name = std::move(name);
-    n->line = line;
-
-    /* Read alternating picture-line / variable-line pairs until '.' */
-    while (!check(TK::DOT) && !check(TK::EOF_TOK)) {
-        auto picLine = parsePictureLine();
-        if (!picLine || picLine->sval.empty()) break;
-
-        auto vars = parseVariableLine();
-
-        /* Store each field as a child: sval=picture text, args=variable exprs */
-        auto field = std::make_unique<Node>();
-        field->kind = NK::FlatBlock;
-        field->sval = std::move(picLine->sval);
-        field->args = std::move(vars);
-        field->line = picLine->line;
-        n->args.push_back(std::move(field));
+    std::vector<std::string> lines;
+    {
+        size_t p = 0;
+        while (p < body.size()) {
+            size_t e = body.find('\n', p);
+            lines.push_back(body.substr(p, e - p));
+            p = e == std::string::npos ? body.size() : e + 1;
+        }
     }
-    consume(TK::DOT);
+    NodeList stmts;
+    auto hasField = [](const std::string &l) {
+        return l.find('@') != std::string::npos || l.find('^') != std::string::npos;
+    };
+    for (size_t i = 0; i < lines.size(); i++) {
+        const std::string &pic = lines[i];
+        int ln = bodyLine + (int)i;
+        if (!pic.empty() && pic[0] == '#') continue;
+        auto call = std::make_unique<Node>();
+        call->kind = NK::Call; call->name = "formline"; call->line = ln;
+        call->args.push_back(makeStr(pic + "\n", ln));
+        if (hasField(pic) && i + 1 < lines.size()) {
+            /* the argument line; a leading `{` runs to its matching `}` */
+            std::string argText = lines[++i];
+            call->line = ln + 1;   /* warnings name the argument line */
+            size_t k = argText.find_first_not_of(" \t");
+            if (k != std::string::npos && argText[k] == '{') {
+                int depth = 0;
+                auto count = [&](const std::string &t) {
+                    for (char c : t) { if (c == '{') depth++; else if (c == '}') depth--; }
+                };
+                count(argText);
+                while (depth > 0 && i + 1 < lines.size()) { argText += "\n" + lines[++i]; count(lines[i]); }
+                size_t a = argText.find('{'), b = argText.rfind('}');
+                argText = argText.substr(a + 1, b == std::string::npos ? std::string::npos : b - a - 1);
+            }
+            Lexer lx(argText);
+            auto toks = lx.tokenize();
+            for (auto &t : toks) t.line += ln;   /* the argument line's own number */
+            Parser sub(std::move(toks));
+            sub.currentPackage_ = currentPackage_;
+            sub.importMap_ = importMap_;
+            while (!sub.check(TK::EOF_TOK)) {
+                if (sub.match(TK::COMMA)) continue;
+                call->args.push_back(sub.parseAssign());
+                if (!sub.match(TK::COMMA)) break;
+            }
+        }
+        auto es = std::make_unique<Node>();
+        es->kind = NK::ExprStmt; es->left = std::move(call); es->line = ln;
+        stmts.push_back(std::move(es));
+    }
+    auto n = std::make_unique<Node>();
+    n->kind = NK::SubDef;
+    /* in the declaring package, so its variables resolve there */
+    static const std::set<std::string> mainOnly = {"STDOUT", "STDERR", "STDIN", "ARGV",
+                                                  "STDOUT_TOP", "STDERR_TOP"};
+    n->name = (name.find("::") != std::string::npos ? name.substr(0, name.rfind("::"))
+               : (currentPackage_.empty() || mainOnly.count(name)) ? "main" : currentPackage_)
+              + "::__PERLC_FORMAT__" + name.substr(name.find("::") != std::string::npos ? name.rfind("::") + 2 : 0);
+    n->line = line;
+    n->body = makeBlock(std::move(stmts), line);
     return n;
 }
 
@@ -7812,18 +7853,14 @@ NodePtr Parser::parseWrite() {
     auto n = std::make_unique<Node>();
     n->kind = NK::WriteStmt;
     n->line = line;
-
-    /* write NAME;  – optional target format name (bareword) or filehandle */
+    /* write [FILEHANDLE] / write(FILEHANDLE) / write($fh) */
+    bool hp = match(TK::LPAREN);
     if (check(TK::IDENT)) {
-        std::string ident = cur().text;
-        /* For write, a bareword is the FORMAT NAME (not a filehandle).
-           Real Perl: `write FOO` uses format FOO. `write STDOUT` uses
-           format STDOUT (which also happens to be a filehandle name). */
-        n->name = ident; advance();
-    } else if (check(TK::SCALAR) && peek(1).kind == TK::IDENT) {
-        /* write $fh — scalar variable as format name */
-        n->left = parseLowNot();
+        n->name = cur().text; advance();
+    } else if (!check(TK::RPAREN) && !check(TK::SEMI) && !check(TK::RBRACE) &&
+               !check(TK::EOF_TOK) && !isModifier()) {
+        n->left = parsePrimary();
     }
-    match(TK::SEMI);
+    if (hp) consume(TK::RPAREN, ")");
     return n;
 }

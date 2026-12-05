@@ -13,7 +13,7 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
 
 ## Open (2026-12-03)
 
-`make test-all` is 923/923 (and `make test-opt2` 923/923), then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 931/931 (and `make test-opt2` 931/931), then `D271_OK`, `D276_OK`, and `D259_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
@@ -53,7 +53,8 @@ survey-only list: slice deletes, Getopt::Long Configure, undeclared
 package scalars, Encode aliases), and D299d (run-time warnings under `use
 warnings`), and D299e/D299f (more categories, FATAL, compile-time
 `void`/`redefine`), and D299g (`$_` through called subs, user subs over
-native names, the rest of List::Util). Still open:
+native names, the rest of List::Util), and D299h (format/write, rand,
+string ranges, piped opens, Getopt::Long::Parser). Still open:
 
 - Warnings not covered, a decision (2026-12-04): compile-time categories
   other than `void` and `redefine` (`once`, `syntax`, `parenthesis`, `qw`,
@@ -62,6 +63,11 @@ native names, the rest of List::Util). Still open:
   recursion, FATAL (D299e), void, redefine (D299f). Do not start the
   others unless asked; `once` would misfire on names perlc's native
   modules define.
+- Not open, a design note (D299h): `format NAME =` compiles to the sub
+  `PKG::__PERLC_FORMAT__NAME` (one `formline` call per picture line; the
+  lexer passes the raw body as `FORMAT_BODY`). `perl_formline` and
+  `perl_write` (runtime) do the rest; per-handle `$~ $^ $% $= $-` live in a
+  table keyed by `FILE*`, dropped on close. `rand` is perl's drand48.
 - Not open, a design note (D299g): the global `$_` is an alias
   (`perl_get_dollar_under`). A foreach over `$_` whose body calls perl
   code, and a map/grep block that does, point it at the current element
@@ -1594,7 +1600,7 @@ code. See `TESTS.md` → "Real-world module survey" for full detail.
 
 | Gap | Impact | Notes |
 |-----|--------|-------|
- | `format`/`write` | **FIXED** - compiles and produces formatted output. | Source-to-source transformation implemented (AST, parser, codegen). Root cause of empty output: WriteStmt passed LLVM global string ptr directly to `perl_sprintf` instead of wrapping it as a PerlValue. Fixed by calling `perl_alloc_string_len` to create a proper PerlValue. Also: `lookupVar` now tries bare name in scopes (declareVar stores without sigil). |
+ | `format`/`write` | **Implemented (D299h)** — byte-for-byte with perl on 28 perlform/tutorial programs and `/usr/bin/ucfq`. | Raw body → `PKG::__PERLC_FORMAT__NAME` sub of `formline` calls; runtime `perl_formline` / `perl_write` with per-handle `$~ $^ $% $= $-`, top formats, `$^L`, `$^A`. |
  | `qr//` | **FIXED** — compiled regex as value type works. | Verified: `qr/pattern/` creates a Regexp value, `fileparse($path, qr/.../)` works, and `$s =~ $qrvar` matching works. |
  | `$s =~ $var` (W28) | **FIXED** — pattern in variable works via qr// value type. | Verified: `my $p = qr/hello/; $s =~ $p` correctly matches. Blocks Encode/Alias removed. |
  | Config native module (W27) | **FIXED** — Config.pm native module works. | `use Config; print $Config{osname}` works correctly. Computed-glob import (`*{$pkg::.$f}=&{$f}`) in Config::import works. |

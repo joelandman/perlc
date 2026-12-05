@@ -238,6 +238,7 @@ inline NodePtr makeUnary(std::string op, NodePtr operand, int line = 0) {
     n->left = std::move(operand); n->line = line; return n;
 }
 inline NodePtr makeScalar(std::string name, int line = 0) {
+    if (name == "main::0" || name == "::0") name = "0";   /* D299h: $main::0 is $0 */
     auto n = std::make_unique<Node>(); n->kind = NK::ScalarVar; n->name = std::move(name); n->line = line; return n;
 }
 inline NodePtr makeBlock(NodeList stmts, int line = 0) {

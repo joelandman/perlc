@@ -5034,16 +5034,14 @@ static PerlValue *perl_inc_impl(PerlValue *v) {
     if (v->tag == PERL_FLOAT) { v->fval += 1.0; return v; }
     if (v->tag == PERL_INT)   { v->ival++; return v; }
     if (v->tag == PERL_STRING && v->sval) {
-        /* magical string increment: only for /^[a-zA-Z][a-zA-Z0-9]*$/ */
+        /* magical string increment: /^[a-zA-Z]*[0-9]*$/, non-empty
+           (D299h: "007"++ is "008", as in perl) */
         const char *s = v->sval;
         size_t len = strlen(s);
-        int magic = (len > 0);
-        for (size_t i = 0; i < len && magic; i++) {
-            char c = s[i];
-            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                  (i > 0 && c >= '0' && c <= '9')))
-                magic = 0;
-        }
+        size_t i0 = 0;
+        while (i0 < len && ((s[i0] >= 'a' && s[i0] <= 'z') || (s[i0] >= 'A' && s[i0] <= 'Z'))) i0++;
+        while (i0 < len && s[i0] >= '0' && s[i0] <= '9') i0++;
+        int magic = len > 0 && i0 == len && (long long)len == v->slen;
         if (magic) {
             char *buf = malloc(len + 2);
             memcpy(buf, s, len + 1);
@@ -7838,6 +7836,29 @@ void perl_array_promote_refs(PerlArray *a) {
         perl_promote_ref_array(a->elems[i]);
 }
 
+/* D299h: the array a cell refers to; an undefined cell gets a new one */
+PerlArray *perl_deref_array(PerlValue *ref);
+PerlArray *perl_cell_autoviv_array(PerlValue *cell) {
+    if (cell && cell->tag == PERL_UNDEF && !(cell->flags & PV_FLAG_IMMORTAL)) {
+        PerlArray *a = perl_anon_array_new();
+        PerlValue *r = perl_ref_array(a);
+        perl_assign(cell, r);
+        perl_free(r);
+    }
+    return perl_deref_array(cell);
+}
+/* D299h: the hash a cell refers to; an undefined cell gets a new one */
+PerlHash *perl_cell_autoviv_hash(PerlValue *cell) {
+    if (cell && cell->tag == PERL_REF_HASH) return (PerlHash *)cell->pval;
+    if (cell && cell->tag == PERL_UNDEF && !(cell->flags & PV_FLAG_IMMORTAL)) {
+        PerlHash *h = perl_hash_new();
+        PerlValue *r = perl_ref_hash(h);
+        perl_assign(cell, r);
+        perl_free(r);
+        return cell->tag == PERL_REF_HASH ? (PerlHash *)cell->pval : h;
+    }
+    return perl_deref_hash(cell);
+}
 PerlHash *perl_deref_hash(PerlValue *ref) {
     if (!ref || ref->tag != PERL_REF_HASH) return perl_hash_new();
     return (PerlHash *)ref->pval;
@@ -8526,6 +8547,8 @@ static PerlValue *make_thread_pv(PerlThread *thr) {
     return pv;
 }
 
+/* (a new thread's rand seeds itself, as perl's does: the rand state is
+   per thread, D299h) */
 typedef struct { PerlValue *code_pv; PerlArray *args; PerlThread *thread; PerlValue *thr_pv; } ThreadArgs;
 
 static void *thread_wrapper(void *arg) {
@@ -10662,7 +10685,102 @@ static FILE *perl_open_in_memory(PerlValue *target, const char *mode,
     return fp;
 }
 
+/* ── D299h: piped opens ────────────────────────────────────────────────────
+   "cmd |" / "| cmd" / open(FH, "-|", "cmd") / open(FH, "|-", "cmd") run the
+   command through the shell (popen); open(FH, "-|", @argv) runs it without
+   one (fork + exec). close() waits for the child and sets $?. */
+typedef struct { FILE *fp; pid_t pid; } PipeEnt;
+static PipeEnt s_pipes[64];
+static int s_npipes;
+static void pipe_register(FILE *fp, pid_t pid) {
+    for (int i = 0; i < s_npipes; i++) if (!s_pipes[i].fp) { s_pipes[i].fp = fp; s_pipes[i].pid = pid; return; }
+    if (s_npipes < 64) { s_pipes[s_npipes].fp = fp; s_pipes[s_npipes].pid = pid; s_npipes++; }
+}
+/* close a pipe handle: 1 if it was one (status in *st) */
+static int pipe_close(FILE *fp, int *st) {
+    for (int i = 0; i < s_npipes; i++) {
+        if (s_pipes[i].fp != fp) continue;
+        pid_t pid = s_pipes[i].pid;
+        s_pipes[i].fp = NULL;
+        if (pid > 0) {
+            fclose(fp);
+            int status = 0;
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) ;
+            *st = status;
+        } else {
+            *st = pclose(fp);
+        }
+        return 1;
+    }
+    return 0;
+}
+static void pipe_set_target(PerlValue *target, FILE *fp) {
+    if (target->tag == PERL_FILEHANDLE && target->pval) fclose((FILE *)target->pval);
+    target->matchpos = 0;
+    if (fp) {
+        target->tag = PERL_FILEHANDLE; target->pval = fp;
+        target->flags &= ~(PV_FLAG_UTF8 | PV_FLAG_FH_CLOSED);
+    } else {
+        target->tag = PERL_UNDEF; target->pval = NULL; target->flags = 0;
+    }
+}
+static PerlValue *pipe_open_shell(PerlValue *target, const char *cmd, int writing) {
+    fflush(NULL);
+    FILE *fp = popen(cmd, writing ? "w" : "r");
+    if (fp) pipe_register(fp, 0);
+    pipe_set_target(target, fp);
+    return fp ? perl_alloc_int(1) : perl_alloc_undef();
+}
+/* open(FH, "-|" / "|-", LIST): no shell */
+PerlValue *perl_open_pipe_list(PerlValue *target, PerlValue *mode_pv, PerlArray *argv_av) {
+    char *mode = perl_to_string_dup(mode_pv);
+    int writing = strchr(mode, '|') == mode;   /* "|-" writes to the child */
+    free(mode);
+    long long n = argv_av ? argv_av->len : 0;
+    if (n == 1) {
+        char *cmd = perl_to_string_dup(argv_av->elems[0]);
+        PerlValue *r = pipe_open_shell(target, cmd, writing);
+        free(cmd);
+        return r;
+    }
+    if (n < 1) { pipe_set_target(target, NULL); return perl_alloc_undef(); }
+    char **av = calloc((size_t)n + 1, sizeof(char *));
+    for (long long i = 0; i < n; i++) av[i] = perl_to_string_dup(argv_av->elems[i]);
+    int fds[2];
+    FILE *fp = NULL;
+    pid_t pid = -1;
+    fflush(NULL);
+    if (pipe(fds) == 0) {
+        pid = fork();
+        if (pid == 0) {
+            if (writing) { dup2(fds[0], 0); } else { dup2(fds[1], 1); }
+            close(fds[0]); close(fds[1]);
+            execvp(av[0], av);
+            _exit(127);
+        }
+        if (pid > 0) {
+            if (writing) { close(fds[0]); fp = fdopen(fds[1], "w"); }
+            else { close(fds[1]); fp = fdopen(fds[0], "r"); }
+        } else { close(fds[0]); close(fds[1]); }
+    }
+    for (long long i = 0; i < n; i++) free(av[i]);
+    free(av);
+    if (fp) pipe_register(fp, pid);
+    pipe_set_target(target, fp);
+    return fp ? perl_alloc_int(1) : perl_alloc_undef();
+}
+
 PerlValue *perl_open_fh(PerlValue *target, PerlValue *mode_pv, PerlValue *filename_pv) {
+    {   /* D299h: open(FH, "-|", CMD) / open(FH, "|-", CMD) */
+        const char *m = mode_pv && mode_pv->tag == PERL_STRING && mode_pv->sval ? mode_pv->sval : "";
+        while (*m == ' ') m++;
+        if ((m[0] == '-' && m[1] == '|') || (m[0] == '|' && m[1] == '-')) {
+            char *cmd = perl_to_string_dup(filename_pv);
+            PerlValue *r = pipe_open_shell(target, cmd, m[0] == '|');
+            free(cmd);
+            return r;
+        }
+    }
     /* In-memory filehandle: the filename argument is a scalar REFERENCE
        (open($fh, '<', \$str) — real Perl treats it as an in-memory file). */
     if (filename_pv && filename_pv->tag == PERL_REF_SCALAR) {
@@ -10757,6 +10875,23 @@ static FILE *nst_open_dash_mode(const char *spec) {
 
 PerlValue *perl_open2_fh(PerlValue *target, PerlValue *mode_file_pv) {
     char *s = perl_to_string_dup(mode_file_pv);
+    {   /* D299h: "cmd |" reads from the command, "| cmd" writes to it */
+        size_t e = strlen(s);
+        while (e > 0 && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\n')) e--;
+        const char *b = s;
+        while (*b == ' ' || *b == '\t') b++;
+        if (e > 0 && s[e - 1] == '|' && *b != '|') {
+            s[e - 1] = 0;
+            PerlValue *r = pipe_open_shell(target, b, 0);
+            free(s);
+            return r;
+        }
+        if (*b == '|' && b[1] != '-') {
+            PerlValue *r = pipe_open_shell(target, b + 1, 1);
+            free(s);
+            return r;
+        }
+    }
     /* Perl skips leading blanks (space/tab) before the mode indicator, so a
        mode such as " < -" or " >-" parses identically to "< -"/">-". */
     const char *p = s;
@@ -10794,6 +10929,7 @@ PerlValue *perl_open2_fh(PerlValue *target, PerlValue *mode_file_pv) {
     return target->tag == PERL_FILEHANDLE ? perl_alloc_bool(1) : perl_alloc_undef();
 }
 
+void perl_fmt_forget(FILE *fp);
 /* Returns 1 when an open handle was closed successfully; 0 for a handle
    that is not open (never opened, failed open, already closed) or a failed
    fclose — perl's close returns false ("") in all of those cases. */
@@ -10811,6 +10947,16 @@ int perl_close_fh(PerlValue *fh) {
         return ok;
     }
     if (fh && fh->tag == PERL_FILEHANDLE && fh->pval) {
+        perl_fmt_forget((FILE *)fh->pval);   /* D299h */
+        int pst;
+        if (pipe_close((FILE *)fh->pval, &pst)) {   /* D299h: wait for the command */
+            fh->pval = NULL;
+            fh->tag = PERL_UNDEF;
+            fh->flags |= PV_FLAG_FH_CLOSED;
+            perl_set_dollar_question(pst);
+            s_dollar_dot.ival = 0;
+            return pst == 0;
+        }
         int r = fclose((FILE*)fh->pval);
         fh->pval = NULL;
         fh->tag  = PERL_UNDEF;
@@ -14174,8 +14320,53 @@ PerlValue *perl_str_spaceship(PerlValue *a, PerlValue *b) {
     return perl_alloc_int(r < 0 ? -1 : r > 0 ? 1 : 0);
 }
 
+/* D299h: does a string look like a number (perl's looks_like_number,
+   decimal forms) */
+static int range_looks_num(const PerlValue *v) {
+    if (!v || v->tag != PERL_STRING || !v->sval) return 0;
+    const char *p = v->sval;
+    while (isspace((unsigned char)*p)) p++;
+    if (*p == '+' || *p == '-') p++;
+    int digits = 0;
+    while (isdigit((unsigned char)*p)) { p++; digits++; }
+    if (*p == '.') { p++; while (isdigit((unsigned char)*p)) { p++; digits++; } }
+    if (!digits) return !strncasecmp(p, "inf", 3) || !strncasecmp(p, "nan", 3);
+    if (*p == 'e' || *p == 'E') {
+        p++;
+        if (*p == '+' || *p == '-') p++;
+        if (!isdigit((unsigned char)*p)) return 0;
+        while (isdigit((unsigned char)*p)) p++;
+    }
+    while (isspace((unsigned char)*p)) p++;
+    return *p == 0;
+}
+
 PerlArray *perl_range(PerlValue *from, PerlValue *to) {
     PerlArray *a = perl_array_new();
+    /* D299h: a string range ("a".."e", "aa".."zz", "08".."11") counts with
+       the magic string increment. It is numeric when either end is a
+       number, or the left end is a numeric string not starting with "0"
+       (or undef) and the right end is numeric (or undef). */
+    int lok = from && from->tag != PERL_UNDEF, rok = to && to->tag != PERL_UNDEF;
+    int lstr = lok && from->tag == PERL_STRING, rstr = rok && to->tag == PERL_STRING;
+    int numeric = (lok && !lstr) || (rok && !rstr) ||
+                  (((!lok && rok) ||
+                    ((!lok || range_looks_num(from)) && lstr && from->sval && from->sval[0] != '0')) &&
+                   (!rok || range_looks_num(to)));
+    if (!numeric) {
+        const char *rs = rstr && to->sval ? to->sval : "";
+        size_t rlen = strlen(rs);
+        PerlValue *cur = lstr ? perl_clone(from) : perl_alloc_string("");
+        for (long long guard = 0; guard < 100000000LL; guard++) {
+            if (cur->tag != PERL_STRING || !cur->sval || strlen(cur->sval) > rlen) break;
+            perl_array_push(a, cur);
+            if (!strcmp(cur->sval, rs)) break;
+            if (!cur->sval[0]) break;   /* "" increments to a number */
+            perl_inc_impl(cur);
+        }
+        perl_free(cur);
+        return a;
+    }
     long long lo = perl_to_int(from);
     long long hi = perl_to_int(to);
     for (long long i = lo; i <= hi; i++) {
@@ -15380,6 +15571,27 @@ void perl_warn_numeric(PerlValue *v, const char *op, const char *file, int line)
     v->flags |= PV_FLAG_NUMWARNED;
 }
 
+/* D299h: ++ on a string that is not magic-incrementable (/^[a-zA-Z]*[0-9]*$/)
+   and not a number (perl does not warn on --). A fatal-next set by the
+   caller is dropped when nothing is warned. */
+void perl_warn_inc(PerlValue *v, const char *op, const char *file, int line) {
+    int fatal = s_warn_fatal_next;
+    s_warn_fatal_next = 0;
+    if (!v || v->tag != PERL_STRING || !v->sval || !v->slen) return;
+    if (!strstr(op ? op : "", "increment")) return;   /* perl does not warn on -- */
+    {
+        const char *s = v->sval;
+        size_t i = 0, n = (size_t)v->slen;
+        while (i < n && isalpha((unsigned char)s[i])) i++;
+        while (i < n && isdigit((unsigned char)s[i])) i++;
+        if (i == n) return;   /* magic increment */
+    }
+    if (v->flags & PV_FLAG_NUMWARNED) return;
+    if (warn_looks_like_number(v->sval, v->slen)) return;
+    s_warn_fatal_next = fatal;
+    perl_warn_numeric(v, op, file, line);
+}
+
 /* "Odd number of elements in hash assignment" / "... in anonymous hash";
    a single reference: "Reference found where even-sized list expected" */
 void perl_warn_odd_hash(PerlArray *list, int anon, const char *file, int line) {
@@ -16539,6 +16751,453 @@ PerlValue *perl_select4(PerlValue *r, PerlValue *w, PerlValue *e, PerlValue *tim
     return perl_alloc_int((long long)n);
 }
 
+/* ── D299h: format / write / formline ─────────────────────────────────────
+   A `format NAME =` compiles to the sub PERLC_FORMAT::NAME, whose body is
+   one formline(PICTURE, ARGS) call per picture line. formline appends to
+   the current target: $^A, or, inside write, a private buffer. write runs
+   the handle's format ($~) and, at the top of each page, its top format
+   ($^), keeping $% (page), $= (page length) and $- (lines left) per
+   handle, and printing $^L between pages. */
+static PerlValue s_fmt_accum, s_fmt_ff, s_fmt_chop;
+static int s_fmt_cells_inited;
+typedef struct { FILE *fp; PerlValue name, top, page, len, left; } FmtState;
+static FmtState s_fmt_states[64];
+static int s_fmt_nstates;
+typedef struct { char *buf; size_t len, cap; } FmtBuf;
+static __thread FmtBuf *s_fmt_target;   /* inside write: its buffer */
+static __thread int s_fmt_utf8;         /* ... holds character (UTF-8) text */
+static __thread int s_fmt_warnnum;      /* formline's numeric warnings */
+static __thread const char *s_fmt_wfile; static __thread int s_fmt_wline;
+void perl_warn_numeric(PerlValue *v, const char *op, const char *file, int line);
+
+static void fmtbuf_add(FmtBuf *b, const char *p, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap * 2 : 256;
+        while (nc < b->len + n + 1) nc *= 2;
+        b->buf = realloc(b->buf, nc);
+        b->cap = nc;
+    }
+    memcpy(b->buf + b->len, p, n);
+    b->len += n;
+    b->buf[b->len] = 0;
+}
+static void fmt_cells_init(void) {
+    if (s_fmt_cells_inited) return;
+    s_fmt_cells_inited = 1;
+    PerlValue *e = perl_alloc_string(""), *ff = perl_alloc_string("\f"), *ch = perl_alloc_string(" \n-");
+    s_fmt_accum.tag = PERL_UNDEF; s_fmt_ff.tag = PERL_UNDEF; s_fmt_chop.tag = PERL_UNDEF;
+    perl_assign(&s_fmt_accum, e); perl_assign(&s_fmt_ff, ff); perl_assign(&s_fmt_chop, ch);
+    perl_free(e); perl_free(ff); perl_free(ch);
+}
+/* the name of the glob holding this stream, for the default $~ */
+static const char *fmt_handle_name(FILE *fp) {
+    if (fp == stdout) return "STDOUT";
+    if (fp == stderr) return "STDERR";
+    if (fp == stdin) return "STDIN";
+    for (int i = 0; i < s_glob_count; i++) {
+        PerlValue *c = s_glob_table[i].scalar;
+        if (c && c->tag == PERL_FILEHANDLE && c->pval == fp && s_glob_table[i].name) {
+            const char *n = s_glob_table[i].name, *col;
+            while ((col = strstr(n, "::")) != NULL) n = col + 2;
+            return n;
+        }
+    }
+    return "STDOUT";
+}
+static FmtState *fmt_state(FILE *fp, const char *nameHint) {
+    for (int i = 0; i < s_fmt_nstates; i++)
+        if (s_fmt_states[i].fp == fp) return &s_fmt_states[i];
+    if (s_fmt_nstates >= 64) return &s_fmt_states[63];
+    FmtState *st = &s_fmt_states[s_fmt_nstates++];
+    memset(st, 0, sizeof *st);
+    st->fp = fp;
+    const char *nm = nameHint && *nameHint ? nameHint : fmt_handle_name(fp);
+    char top[300];
+    snprintf(top, sizeof top, "%s_TOP", nm);
+    PerlValue *a = perl_alloc_string(nm), *b = perl_alloc_string(top);
+    perl_assign(&st->name, a); perl_assign(&st->top, b);
+    perl_free(a); perl_free(b);
+    st->page.tag = PERL_INT; st->page.ival = 0;
+    st->len.tag = PERL_INT;  st->len.ival = 60;
+    st->left.tag = PERL_INT; st->left.ival = 0;
+    return st;
+}
+static FILE *perl_selected_fp(void);
+/* a closed stream's format state goes (its FILE* address can be reused) */
+void perl_fmt_forget(FILE *fp) {
+    for (int i = 0; i < s_fmt_nstates; i++)
+        if (s_fmt_states[i].fp == fp) {
+            s_fmt_states[i] = s_fmt_states[--s_fmt_nstates];
+            return;
+        }
+}
+/* $^A $^L $: and the selected handle's $~ $^ $% $= $- */
+PerlValue *perl_fmtvar_cell(int code) {
+    fmt_cells_init();
+    switch (code) {
+    case 'A': return &s_fmt_accum;
+    case 'L': return &s_fmt_ff;
+    case ':': return &s_fmt_chop;
+    }
+    FmtState *st = fmt_state(perl_selected_fp(), NULL);
+    switch (code) {
+    case '~': return &st->name;
+    case '^': return &st->top;
+    case '%': return &st->page;
+    case '=': return &st->len;
+    default:  return &st->left;
+    }
+}
+
+/* one character of UTF-8 (or one byte) */
+static size_t fmt_charlen(const char *p) {
+    unsigned char c = (unsigned char)*p;
+    if (c < 0xC0) return 1;
+    size_t n = c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+    for (size_t i = 1; i < n; i++) if ((p[i] & 0xC0) != 0x80) return i;
+    return n;
+}
+static void fmt_pad(FmtBuf *o, long long n) { while (n-- > 0) fmtbuf_add(o, " ", 1); }
+/* text field: item (already cut to fit) justified in width w */
+static void fmt_text(FmtBuf *o, const char *item, size_t ilen, long long ichars, long long w, char just) {
+    long long pad = w - ichars;
+    if (pad < 0) pad = 0;
+    long long lp = just == '>' ? pad : just == '|' ? pad / 2 : 0;
+    fmt_pad(o, lp);
+    for (size_t i = 0; i < ilen; i++) {
+        char c = item[i];
+        fmtbuf_add(o, ((unsigned char)c < 32) ? " " : &item[i], 1);
+    }
+    fmt_pad(o, pad - lp);
+}
+
+typedef struct { int kind; /* 0 lit, 1 text, 2 num, 3 star */ int caret; char just;
+                 long long w, dec; int zero, more; const char *lit; size_t litlen; } FmtField;
+
+static int fmt_parse_line(const char *ln, size_t n, FmtField *f, int maxf) {
+    int nf = 0;
+    size_t i = 0;
+    while (i < n && nf < maxf - 1) {
+        if (ln[i] != '@' && ln[i] != '^') {
+            size_t j = i;
+            while (j < n && ln[j] != '@' && ln[j] != '^') j++;
+            f[nf++] = (FmtField){ .kind = 0, .lit = ln + i, .litlen = j - i };
+            i = j;
+            continue;
+        }
+        FmtField x = { .caret = ln[i] == '^' };
+        size_t j = i + 1;
+        if (j < n && ln[j] == '*') { x.kind = 3; j++; }
+        else if (j < n && (ln[j] == '#' || ln[j] == '.' ||
+                           (ln[j] == '0' && j + 1 < n && (ln[j + 1] == '#' || ln[j + 1] == '.')))) {
+            x.kind = 2;
+            if (ln[j] == '0') { x.zero = 1; j++; }
+            while (j < n && ln[j] == '#') j++;
+            if (j < n && ln[j] == '.') {
+                j++;
+                while (j < n && ln[j] == '#') { j++; x.dec++; }
+            }
+            x.w = (long long)(j - i);
+        } else if (j < n && (ln[j] == '<' || ln[j] == '>' || ln[j] == '|')) {
+            x.kind = 1; x.just = ln[j];
+            char c = ln[j];
+            while (j < n && ln[j] == c) j++;
+            /* "..." right after a text field is part of it: shown at the
+               field's end when the value does not fit */
+            if (j + 2 < n + 0 && ln[j] == '.' && ln[j + 1] == '.' && ln[j + 2] == '.') { j += 3; x.more = 1; }
+            x.w = (long long)(j - i);
+        } else { x.kind = 1; x.just = '<'; x.w = 1; }
+        f[nf++] = x;
+        i = j;
+    }
+    return nf;
+}
+
+/* the part of `s` a ^ field of w characters shows, and where to chop */
+static void fmt_chop_point(const char *s, size_t len, long long w, const char *chopset,
+                           size_t *itemLen, long long *itemChars, size_t *chopAt) {
+    size_t i = 0, cand = (size_t)-1;
+    long long chars = 0, candChars = 0;
+    while (i < len && chars < w) {
+        char c = s[i];
+        if (c == '\n') { *itemLen = i; *itemChars = chars; *chopAt = i + 1; return; }
+        if (strchr(chopset, c) && c) {
+            if (isspace((unsigned char)c)) { cand = i; candChars = chars; }
+            else { cand = i + 1; candChars = chars + 1; }
+        }
+        i += fmt_charlen(s + i);
+        chars++;
+    }
+    if (i >= len) { *itemLen = len; *itemChars = chars; *chopAt = len; return; }
+    if (s[i] == '\n' || (strchr(chopset, s[i]) && isspace((unsigned char)s[i]))) {
+        *itemLen = i; *itemChars = chars; *chopAt = i; return;
+    }
+    if (cand != (size_t)-1) { *itemLen = cand; *itemChars = candChars; *chopAt = cand; return; }
+    *itemLen = i; *itemChars = chars; *chopAt = i;
+}
+
+/* render one picture line; returns 1 if any field had content */
+static int fmt_render(FmtBuf *o, FmtField *f, int nf, PerlArray *args, long long *ai) {
+    int gotsome = 0;
+    const char *chopset = s_fmt_chop.tag == PERL_STRING && s_fmt_chop.sval ? s_fmt_chop.sval : " \n-";
+    for (int k = 0; k < nf; k++) {
+        FmtField *x = &f[k];
+        if (x->kind == 0) { fmtbuf_add(o, x->lit, x->litlen); continue; }
+        PerlValue *v = (args && *ai < args->len) ? args->elems[*ai] : NULL;
+        (*ai)++;
+        int undef = !v || v->tag == PERL_UNDEF;
+        if (x->kind == 2) {
+            if (x->caret && undef) { fmt_pad(o, x->w); continue; }
+            if (!undef && s_fmt_warnnum)
+                perl_warn_numeric(v, "formline", s_fmt_wfile, s_fmt_wline);
+            double d = undef ? 0.0 : perl_to_float(v);
+            /* overflow: the integer digits the field has room for (width less
+               the sign, the point and the decimals) cannot hold the value
+               rounded at the last decimal; otherwise format and cut to width */
+            long long intsize = x->w - (d < 0 ? 1 : 0) - (x->dec > 0 ? 1 : 0) - x->dec;
+            double pwr = 1, eps = 0.5;
+            for (long long q = 0; q < intsize; q++) pwr *= 10.0;
+            for (long long q = 0; q < x->dec; q++) eps /= 10.0;
+            int over = d >= 0 ? (d + eps >= pwr) : (d - eps <= -pwr);
+            if (over) { for (long long q = 0; q < x->w; q++) fmtbuf_add(o, "#", 1); }
+            else {
+                char nb[512];
+                snprintf(nb, sizeof nb, x->zero ? "%0*.*f" : "%*.*f", (int)x->w, (int)x->dec, d);
+                size_t nl2 = strlen(nb);
+                fmtbuf_add(o, nb, nl2 > (size_t)x->w ? (size_t)x->w : nl2);
+            }
+            gotsome = 1;
+            continue;
+        }
+        if (undef) {
+            if (x->kind == 1) fmt_pad(o, x->w);
+            continue;
+        }
+        long long slen;
+        char *str = perl_to_string_dup_len(v, &slen);
+        size_t len = (size_t)slen;
+        if (x->kind == 3) {
+            size_t ilen = len, chop = len;
+            if (x->caret) {
+                const char *nl = memchr(str, '\n', len);
+                if (nl) { ilen = (size_t)(nl - str); chop = ilen + 1; }
+            } else if (ilen && str[ilen - 1] == '\n') ilen--;
+            if (ilen) gotsome = 1;
+            fmtbuf_add(o, str, ilen);
+            if (x->caret) {
+                PerlValue *rest = perl_alloc_string_len(str + chop, (long long)(len - chop));
+                perl_assign(v, rest);
+                perl_free(rest);
+            }
+            free(str);
+            continue;
+        }
+        size_t ilen, chop = 0;
+        long long ichars = 0;
+        if (x->caret) {
+            fmt_chop_point(str, len, x->w, chopset, &ilen, &ichars, &chop);
+        } else {
+            size_t i = 0;
+            while (i < len && str[i] != '\n' && ichars < x->w) { i += fmt_charlen(str + i); ichars++; }
+            ilen = i;
+        }
+        for (size_t q = 0; q < ilen; q++) if ((unsigned char)str[q] >= 32) { gotsome = 1; break; }
+        size_t fieldStart = o->len;
+        fmt_text(o, str, ilen, ichars, x->w, x->just);
+        if (x->more) {
+            /* is anything left over? (a ^ field: after the chop) */
+            size_t r = x->caret ? chop : ilen;
+            if (x->caret) while (r < len && isspace((unsigned char)str[r])) r++;
+            int moreLeft = x->caret ? r < len : (r < len && str[r] != '\n');
+            if (moreLeft && o->len - fieldStart >= 3) {
+                size_t s1 = o->len - 3;
+                if (!memcmp(o->buf + s1, "   ", 3))
+                    while (s1 > 0 && o->buf[s1 - 1] == ' ') s1--;
+                memcpy(o->buf + s1, "...", 3);
+            }
+        }
+        if (x->caret) {
+            size_t r = chop;
+            while (r < len && isspace((unsigned char)str[r])) r++;
+            PerlValue *rest = perl_alloc_string_len(str + r, (long long)(len - r));
+            perl_assign(v, rest);
+            perl_free(rest);
+        }
+        free(str);
+    }
+    return gotsome;
+}
+
+/* formline(PICTURE, LIST): args[0] is the picture */
+PerlValue *perl_formline(PerlArray *args, int warnNum, const char *file, int line) {
+    fmt_cells_init();
+    s_fmt_warnnum = warnNum; s_fmt_wfile = file; s_fmt_wline = line;
+    FmtBuf out = {0};
+    long long ai = 1;
+    long long plen = 0;
+    char *pic = (args && args->len) ? perl_to_string_dup_len(args->elems[0], &plen) : strdup("");
+    size_t pos = 0, n = (size_t)plen;
+    FmtField fields[256];
+    while (pos < n) {
+        const char *nl = memchr(pic + pos, '\n', n - pos);
+        size_t ll = nl ? (size_t)(nl - (pic + pos)) : n - pos;
+        char *line = malloc(ll + 1);
+        memcpy(line, pic + pos, ll);
+        line[ll] = 0;
+        int repeat = strstr(line, "~~") != NULL, suppress = strchr(line, '~') != NULL;
+        for (size_t q = 0; q < ll; q++) if (line[q] == '~') line[q] = ' ';
+        int nf = fmt_parse_line(line, ll, fields, 256);
+        int iter = 0;
+        long long lineStart = ai;
+        do {
+            FmtBuf lb = {0};
+            ai = lineStart;
+            int got = fmt_render(&lb, fields, nf, args, &ai);
+            if ((suppress || repeat) && !got) { free(lb.buf); break; }
+            if (nl) {
+                size_t e = lb.len;
+                while (e > 0 && lb.buf[e - 1] == ' ') e--;
+                fmtbuf_add(&out, lb.buf ? lb.buf : "", e);
+                fmtbuf_add(&out, "\n", 1);
+            } else if (lb.len) {
+                fmtbuf_add(&out, lb.buf, lb.len);
+            }
+            free(lb.buf);
+            if (++iter > 500) { free(line); free(pic); free(out.buf); perl_die_croak("Runaway format"); }
+        } while (repeat);
+        free(line);
+        pos += ll + (nl ? 1 : 0);
+    }
+    free(pic);
+    int utf8 = 0;
+    for (long long q = 0; args && q < args->len; q++)
+        if (args->elems[q] && (args->elems[q]->flags & PV_FLAG_UTF8)) utf8 = 1;
+    if (utf8 && s_fmt_target) s_fmt_utf8 = 1;
+    if (s_fmt_target) {
+        if (out.len) fmtbuf_add(s_fmt_target, out.buf, out.len);
+    } else if (out.len) {
+        long long al = 0;
+        char *acc = perl_to_string_dup_len(&s_fmt_accum, &al);
+        PerlValue *nv = perl_alloc_string_len(acc, al);
+        free(acc);
+        PerlValue *add = perl_alloc_string_len(out.buf, (long long)out.len);
+        if (utf8 || (s_fmt_accum.flags & PV_FLAG_UTF8)) { nv->flags |= PV_FLAG_UTF8; add->flags |= PV_FLAG_UTF8; }
+        PerlValue *cat = perl_concat(nv, add);
+        perl_assign(&s_fmt_accum, cat);
+        perl_free(nv); perl_free(add); perl_free(cat);
+    }
+    free(out.buf);
+    return perl_alloc_int(1);
+}
+
+/* zero-argument getters for codegen's special-variable tables */
+PerlValue *perl_get_fmt_name(void) { return perl_fmtvar_cell('~'); }
+PerlValue *perl_get_fmt_top(void)  { return perl_fmtvar_cell('^'); }
+PerlValue *perl_get_fmt_page(void) { return perl_fmtvar_cell('%'); }
+PerlValue *perl_get_fmt_len(void)  { return perl_fmtvar_cell('='); }
+PerlValue *perl_get_fmt_left(void) { return perl_fmtvar_cell('-'); }
+PerlValue *perl_get_fmt_chop(void) { return perl_fmtvar_cell(':'); }
+PerlValue *perl_get_fmt_accum(void) { return perl_fmtvar_cell('A'); }
+PerlValue *perl_get_fmt_ff(void)   { return perl_fmtvar_cell('L'); }
+
+static __thread const char *s_fmt_pkg;   /* the package of the write */
+/* the sub a format compiled to: PKG::__PERLC_FORMAT__NAME */
+static int fmt_sub_name(const char *name, char *sub, size_t cap) {
+    const char *col = strstr(name, "::") ? name + strlen(name) : NULL;
+    if (col) {
+        const char *last = NULL, *p = name;
+        while ((p = strstr(p, "::")) != NULL) { last = p; p += 2; }
+        snprintf(sub, cap, "%.*s::__PERLC_FORMAT__%s", (int)(last - name), name, last + 2);
+        return perl_sub_defined(sub);
+    }
+    /* the writing package's format, then main's (STDOUT and friends are
+       main's in every package) */
+    if (s_fmt_pkg && *s_fmt_pkg && strcmp(s_fmt_pkg, "main") != 0) {
+        snprintf(sub, cap, "%s::__PERLC_FORMAT__%s", s_fmt_pkg, name);
+        if (perl_sub_defined(sub)) return 1;
+    }
+    snprintf(sub, cap, "main::__PERLC_FORMAT__%s", name);
+    return perl_sub_defined(sub);
+}
+static int fmt_exists(const char *name) {
+    char sub[400];
+    return fmt_sub_name(name, sub, sizeof sub);
+}
+/* run the format NAME into a string (NULL when there is no such format) */
+static char *fmt_run(const char *name, long long *lines) {
+    char sub[400];
+    if (!fmt_sub_name(name, sub, sizeof sub)) return NULL;
+    FmtBuf b = {0};
+    FmtBuf *saved = s_fmt_target;
+    s_fmt_target = &b;
+    s_fmt_utf8 = 0;
+    PerlArray *noargs = perl_array_new();
+    PerlValue *r = perl_call_named_sub(sub, noargs, 0);
+    perl_array_free(noargs);
+    if (r) perl_free(r);
+    s_fmt_target = saved;
+    if (!b.buf) b.buf = strdup("");
+    long long c = 0;
+    for (size_t i = 0; i < b.len; i++) if (b.buf[i] == '\n') c++;
+    *lines = c;
+    return b.buf;
+}
+
+PerlValue *perl_get_stdout(void);
+void perl_print_fh(PerlValue *fh, PerlValue *v);
+/* write [FILEHANDLE]: `fh` NULL is the selected handle; `name` the
+   bareword handle name when known */
+PerlValue *perl_write(PerlValue *fh, const char *name, const char *pkg, const char *file, int line) {
+    fmt_cells_init();
+    s_fmt_pkg = pkg;
+    PerlValue *h = fh ? fh : selected_handle_pv();
+    FILE *fp = (h && h->tag == PERL_FILEHANDLE && h->pval) ? (FILE *)h->pval : stdout;
+    FmtState *st = fmt_state(fp, name);
+    char *fname = perl_to_string_dup(&st->name);
+    long long lines = 0;
+    char *body = fmt_run(fname, &lines);
+    if (!body) {
+        char msg[400];
+        snprintf(msg, sizeof msg, "Undefined format \"%s\" called", fname);
+        free(fname);
+        PerlValue *m = perl_alloc_string(msg);
+        perl_die(m, file, line);
+        return perl_alloc_int(0);
+    }
+    int bodyUtf8 = s_fmt_utf8;
+    if (perl_to_int(&st->left) < lines) {
+        char *tname = perl_to_string_dup(&st->top);
+        long long tl = 0;
+        if (!fmt_exists(tname) && fmt_exists("top")) { free(tname); tname = strdup("top"); }
+        if (!fmt_exists(tname)) {
+            st->left.tag = PERL_INT; st->left.ival = perl_to_int(&st->len);   /* no top: a new page count only */
+        } else {
+            char *top;
+            if (perl_to_int(&st->left) >= 0 && perl_to_int(&st->page) > 0)
+                perl_print_fh(h, &s_fmt_ff);
+            st->left.tag = PERL_INT; st->left.ival = perl_to_int(&st->len);
+            long long pg = perl_to_int(&st->page) + 1;
+            st->page.tag = PERL_INT; st->page.ival = pg;
+            top = fmt_run(tname, &tl);   /* after $% moved to the new page */
+            PerlValue *tv = perl_alloc_string(top ? top : "");
+            if (s_fmt_utf8) tv->flags |= PV_FLAG_UTF8;
+            perl_print_fh(h, tv);
+            perl_free(tv);
+            free(top);
+            st->left.ival -= tl;
+        }
+        free(tname);
+    }
+    PerlValue *bv = perl_alloc_string_len(body, (long long)strlen(body));
+    if (bodyUtf8) bv->flags |= PV_FLAG_UTF8;
+    perl_print_fh(h, bv);
+    perl_free(bv);
+    st->left.tag = PERL_INT; st->left.ival = perl_to_int(&st->left) - lines;
+    free(body);
+    free(fname);
+    return perl_alloc_int(1);
+}
+
 PerlValue *perl_select_fh(PerlValue *newfh) {
     if (!s_selected_inited) {
         s_selected_fh.tag = PERL_FILEHANDLE;
@@ -16783,7 +17442,9 @@ static void perl_stdio_match_perl(void) {
     setvbuf(stderr, NULL, _IONBF, 0);
 }
 
+static void glp_register(void);
 PerlArray *perl_init_argv(int argc, char **argv) {
+    glp_register();   /* D299h */
     perl_stdio_match_perl();
     /* Prevent glibc from returning heap pages to OS between frees (reduces page
        faults from re-allocation in tight loops with many short-lived objects). */
@@ -17145,14 +17806,41 @@ PerlValue *perl_filetest(int op, PerlValue *path_pv) {
 
 /* ── time / randomness / process ────────────────────────────────────────── */
 #include <time.h>
-PerlValue *perl_rand_val(PerlValue *max) {
-    double m = max ? perl_to_float(max) : 1.0;
-    return perl_alloc_float(m * ((double)rand() / ((double)RAND_MAX + 1.0)));
+/* D299h: perl's own generator: the 48-bit drand48 linear congruential
+   generator (x = x * 0x5DEECE66D + 0xB mod 2^48, value x / 2^48), seeded
+   as seed << 16 | 0x330E, so srand(N) gives perl's sequence. rand seeds
+   itself on first use as perl does. Per thread. */
+static __thread uint64_t s_rand_x;
+static __thread int s_rand_seeded;
+static void perl_rand_seed(uint32_t seed) {
+    s_rand_x = ((uint64_t)seed << 16) | 0x330E;
+    s_rand_seeded = 1;
+}
+static uint32_t perl_rand_auto_seed(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint32_t)(ts.tv_sec * 1000003u + ts.tv_nsec + (uint32_t)getpid() * 2654435761u);
+}
+double perl_drand01(void) {
+    if (!s_rand_seeded) perl_rand_seed(perl_rand_auto_seed());
+    s_rand_x = (s_rand_x * 0x5DEECE66DULL + 0xBULL) & ((1ULL << 48) - 1);
+    return ldexp((double)s_rand_x, -48);
 }
 
-void perl_srand_val(PerlValue *seed) {
-    unsigned s = seed ? (unsigned)perl_to_int(seed) : (unsigned)time(NULL);
-    srand(s);
+PerlValue *perl_rand_val(PerlValue *max) {
+    /* an omitted or zero argument means 1 */
+    double m = max ? perl_to_float(max) : 1.0;
+    if (m == 0) m = 1.0;
+    return perl_alloc_float(perl_drand01() * m);
+}
+
+/* srand [SEED]: returns the seed ("0 but true" for 0) */
+PerlValue *perl_srand_val(PerlValue *seed) {
+    uint32_t s = (seed && seed->tag != PERL_UNDEF) ? (uint32_t)(uint64_t)perl_to_int(seed)
+                                                  : perl_rand_auto_seed();
+    perl_rand_seed(s);
+    if (s == 0) return perl_alloc_string("0 but true");
+    return perl_alloc_int((long long)s);
 }
 
 PerlValue *perl_time_val(void) {
@@ -17894,6 +18582,26 @@ static GetoptSpec *getopt_find_spec(GetoptSpec *specs, int nspecs, const char *n
    else nowhere (still consumes the flag/value and returns success —
    matches "no destination" not being fatal in practice here). */
 static void getopt_store(GetoptSpec *sp, PerlHash *optHash, PerlValue *val) {
+    if (sp->target && sp->target->tag == PERL_CODE_REF) {
+        PerlArray *a = perl_array_new();
+        PerlValue *nm = perl_alloc_string(sp->names[0]);
+        perl_array_push(a, nm);
+        perl_free(nm);
+        const char *s = perl_to_string(val);
+        const char *eq = sp->collect == '%' ? strchr(s, '=') : NULL;
+        if (eq) {   /* name, key, value */
+            PerlValue *k = perl_alloc_string_len(s, (long long)(eq - s));
+            PerlValue *v = perl_alloc_string(eq + 1);
+            perl_array_push(a, k); perl_array_push(a, v);
+            perl_free(k); perl_free(v);
+        } else {
+            perl_array_push(a, val);
+        }
+        PerlValue *r = perl_call_code_ref(sp->target, a);
+        if (r) perl_free(r);
+        perl_array_free(a);
+        return;
+    }
     if (sp->target) {
         /* D299c: an array / hash ref destination collects, as perl's,
            with or without the @ / % in the spec */
@@ -17930,6 +18638,69 @@ static void getopt_store(GetoptSpec *sp, PerlHash *optHash, PerlValue *val) {
     }
 }
 
+/* D299h: Getopt::Long::Parser — new([config => [...]]), configure(OPTS),
+   getoptions(SPEC): GetOptions on @ARGV under the parser's own settings
+   (the global Configure state is put back afterwards). */
+PerlValue *perl_getopt_long(PerlArray *args, PerlArray *argv_arr);
+static PerlArray *glp_config(PerlValue *self) {
+    if (!self || self->tag != PERL_REF_HASH) return NULL;
+    PerlValue *c = perl_hash_get_str_ref((PerlHash *)self->pval, "config");
+    return c && c->tag == PERL_REF_ARRAY ? (PerlArray *)c->pval : NULL;
+}
+static PerlValue *glp_new(PerlArray *args, int ctx) {
+    (void)ctx;
+    PerlHash *h = perl_hash_new();
+    PerlArray *cfg = perl_anon_array_new();
+    for (long long i = 1; args && i + 1 < args->len; i += 2) {
+        PerlValue *k = args->elems[i], *v = args->elems[i + 1];
+        char *ks = perl_to_string_dup(k);
+        if (!strcmp(ks, "config") && v && v->tag == PERL_REF_ARRAY) {
+            PerlArray *src = (PerlArray *)v->pval;
+            for (long long j = 0; j < src->len; j++) perl_array_push(cfg, src->elems[j]);
+        }
+        free(ks);
+    }
+    PerlValue *cref = perl_ref_array(cfg);
+    perl_hash_set_str(h, "config", cref);
+    perl_free(cref);
+    PerlValue *ref = perl_ref_hash(h);
+    PerlValue *cls = (args && args->len) ? args->elems[0] : NULL;
+    PerlValue *b = perl_bless(ref, cls ? cls : perl_ro_undef());
+    if (b != ref) { perl_free(ref); return b; }
+    return ref;
+}
+static PerlValue *glp_configure(PerlArray *args, int ctx) {
+    (void)ctx;
+    PerlArray *cfg = glp_config(args && args->len ? args->elems[0] : NULL);
+    for (long long i = 1; cfg && i < args->len; i++) perl_array_push(cfg, args->elems[i]);
+    return perl_alloc_int(1);
+}
+static PerlValue *glp_getoptions(PerlArray *args, int ctx) {
+    (void)ctx;
+    int sb = s_go_bundling, si = s_go_ignore_case, sp = s_go_pass_through,
+        spm = s_go_permute, sa = s_go_auto_abbrev;
+    PerlArray *cfg = glp_config(args && args->len ? args->elems[0] : NULL);
+    PerlArray *c = perl_array_new();
+    PerlValue *def = perl_alloc_string("default");
+    perl_array_push(c, def);
+    perl_free(def);
+    for (long long i = 0; cfg && i < cfg->len; i++) perl_array_push(c, cfg->elems[i]);
+    perl_free(perl_getopt_configure(c));
+    perl_array_free(c);
+    PerlArray *spec = perl_array_new();
+    for (long long i = 1; args && i < args->len; i++) perl_array_push(spec, args->elems[i]);
+    PerlValue *r = perl_getopt_long(spec, perl_argv_arr);
+    perl_array_free(spec);
+    s_go_bundling = sb; s_go_ignore_case = si; s_go_pass_through = sp;
+    s_go_permute = spm; s_go_auto_abbrev = sa;
+    return r;
+}
+static void glp_register(void) {
+    perl_register_method("Getopt::Long::Parser::new", glp_new);
+    perl_register_method("Getopt::Long::Parser::configure", glp_configure);
+    perl_register_method("Getopt::Long::Parser::getoptions", glp_getoptions);
+}
+
 PerlValue *perl_getopt_long(PerlArray *args, PerlArray *argv_arr) {
     GetoptSpec specs[64];
     int nspecs = 0;
@@ -17946,7 +18717,8 @@ PerlValue *perl_getopt_long(PerlArray *args, PerlArray *argv_arr) {
         getopt_parse_spec(perl_to_string(specPV), &specs[nspecs]);
         if (i < args->len) {
             PerlTag t = args->elems[i]->tag;
-            if (t == PERL_REF_SCALAR || t == PERL_REF_ARRAY || t == PERL_REF_HASH) {
+            if (t == PERL_REF_SCALAR || t == PERL_REF_ARRAY || t == PERL_REF_HASH ||
+                t == PERL_CODE_REF) {   /* D299h: a sub is called with (name, value) */
                 specs[nspecs].target = args->elems[i++];
             }
         }
@@ -18046,7 +18818,7 @@ PerlValue *perl_getopt_long(PerlArray *args, PerlArray *argv_arr) {
                 else                      val = perl_alloc_string(raw);
                 idx += consumedNext ? 2 : 1;
             } else {
-                val = perl_alloc_bool(negate ? 0 : 1);
+                val = perl_alloc_int(negate ? 0 : 1);   /* D299h: 0 or 1, as Getopt::Long passes */
                 idx++;
             }
             getopt_store(sp, optHash, val);
@@ -21488,12 +22260,29 @@ PerlValue *perl_list_util(const char *name, PerlArray *args, int warnMisc,
         long long m = n - start;
         PerlValue **tmp = malloc(sizeof(PerlValue *) * (size_t)(m > 0 ? m : 1));
         for (long long i = 0; i < m; i++) tmp[i] = el[start + i];
-        for (long long i = m - 1; i > 0; i--) {
-            long long j = (long long)((double)rand() / ((double)RAND_MAX + 1.0) * (double)(i + 1));
-            PerlValue *t = tmp[i]; tmp[i] = tmp[j]; tmp[j] = t;
+        /* sample works on the list with its last item moved to the front
+           (where the count was), as perl's does */
+        if (start == 1 && m > 1) {
+            PerlValue *last = tmp[m - 1];
+            for (long long i = m - 1; i > 0; i--) tmp[i] = tmp[i - 1];
+            tmp[0] = last;
+            /* keep the remaining order: items 1..m-1 are the original 0..m-2 */
         }
         if (want > m) want = m;
         if (want < 0) want = 0;
+        if (bare[1] == 'h') {
+            /* from the end: swap each slot with a random earlier-or-same one */
+            for (long long i = m - 1; i > 0; i--) {
+                long long j = (long long)(perl_drand01() * (double)(i + 1));
+                PerlValue *t = tmp[i]; tmp[i] = tmp[j]; tmp[j] = t;
+            }
+        } else {
+            /* sample: pick each result from the pending tail in turn */
+            for (long long r = 0; r < want; r++) {
+                long long j = r + (long long)(perl_drand01() * (double)(m - r));
+                PerlValue *t = tmp[j]; tmp[j] = tmp[r]; tmp[r] = t;
+            }
+        }
         for (long long i = 0; i < want; i++) perl_array_push(out, tmp[i]);
         free(tmp);
         if (wa) return perl_array_to_list_return(out);

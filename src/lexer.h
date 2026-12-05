@@ -12,6 +12,7 @@ const char *lexer_register_source_file(const std::string &name);
 enum class TK {
     /* literals */
     INT, FLOAT, STRING, REGEX,
+    FORMAT_BODY,   /* D299h: the raw lines of a `format NAME =` body */
     /* identifiers / keywords */
     IDENT,
     KW_MY, KW_OUR, KW_LOCAL,
