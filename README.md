@@ -76,8 +76,8 @@ A passing run ends with:
 
 ```text
 === Summary ===
-Total compared: 935
-PASS: 935
+Total compared: 949
+PASS: 949
 FAIL: 0
 All compared tests match perl output (within tolerance where applicable).
 ```
@@ -91,6 +91,11 @@ test needs a local database or a built fixture:
 - `tests/xs_ffi.pl`
 - `tests/cpanel_json_xs_smoke.pl`
 - `tests/cpanel_json_xs_deep.pl`
+
+A test whose module is not installed for the host `perl` (`Can't locate
+... in @INC`, e.g. `List::MoreUtils`) is reported as SKIP and not compared.
+Any other failure of `perl` to start a test (a syntax error in the test
+source) is a FAIL.
 
 Run one of those on purpose:
 

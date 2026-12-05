@@ -291,15 +291,15 @@ run_one() {
         return 1
     fi
 
-    # If perl itself could not START the program (a missing module, a parse
-    # error, or any other fatal compile-time failure) then there is no
-    # reference behavior to compare against — the compiled binary is
-    # uncomparable. That is an environment limitation, not a perlc
-    # correctness bug, so report SKIP rather than FAIL. perlc's own compile
-    # failure is still caught by the check above (it returns before here).
-    if [[ $perl_rc -ne 0 ]] \
-        && grep -qE 'Can.t locate .* in @INC|BEGIN failed--compilation aborted|Unrecognized character|[Ss]yntax error|String where operator expected|Unterminated' "$p_out"; then
-        printf 'SKIP %s (perl could not start the program — environment: install the missing module or make the test source portable)\n' "$base"
+    # If perl could not START the program because a module is not installed
+    # on this host, there is no reference behavior to compare against. That
+    # is an environment limitation, not a perlc bug, so report SKIP. A test
+    # source perl rejects (a syntax error, a stray character) is the test's
+    # own bug and falls through to the comparison, which fails: a SKIP hid
+    # tests/deref_last_index_*.pl that way. perlc's own compile failure is
+    # caught by the check above (it returns before here).
+    if [[ $perl_rc -ne 0 ]] && grep -qE 'Can.t locate .* in @INC' "$p_out"; then
+        printf 'SKIP %s (perl could not start the program — a module it needs is not installed for this perl)\n' "$base"
         rm -f "$p_out" "$c_out" "$c_bin" "$compile_log"
         return 0
     fi

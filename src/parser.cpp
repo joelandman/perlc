@@ -206,6 +206,52 @@ Token Parser::consume(TK k, const char *msg) {
 
 /* ── program ─────────────────────────────────────────────────────────────── */
 
+/* perl gives `(LIST) = split ...` with no LIMIT an implicit LIMIT of one
+   more than the number of scalars in LIST, when LIST holds only scalars:
+   `my ($a, $b, $c) = split /,/, "x,,"` keeps the empty fields ($b and $c
+   are "", not undef) and `() = split` yields one field. */
+static bool scalarTargets(const Node &n, long long &count) {
+    switch (n.kind) {
+    case NK::ScalarVar: case NK::ArrayElem: case NK::HashElem:
+    case NK::ArrowDeref: case NK::UndefLit:
+        count++;
+        return true;
+    case NK::ArrayLit:
+        for (auto &a : n.args)
+            if (!a || !scalarTargets(*a, count)) return false;
+        return true;
+    case NK::My:
+        if (n.left) return scalarTargets(*n.left, count);
+        if (!n.args.empty()) {
+            for (auto &a : n.args)
+                if (!a || !scalarTargets(*a, count)) return false;
+            return true;
+        }
+        if (!n.name.empty() && n.sval.empty()) { count++; return true; }
+        return false;
+    default:
+        return false;
+    }
+}
+
+static void splitImplicitLimit(Node &n) {
+    if (n.kind == NK::Assign && n.left && n.right &&
+        n.right->kind == NK::SplitFunc && n.right->args.empty() &&
+        n.left->kind == NK::ArrayLit) {
+        long long count = 0;
+        if (scalarTargets(*n.left, count))
+            n.right->args.push_back(makeInt(count + 1, n.line));
+    }
+    for (Node *c : {n.left.get(), n.right.get(), n.cond.get(), n.body.get(),
+                    n.init.get(), n.step.get(), n.contBlock.get()})
+        if (c) splitImplicitLimit(*c);
+    for (auto &a : n.args) if (a) splitImplicitLimit(*a);
+    for (auto &b : n.branches) {
+        if (b.cond) splitImplicitLimit(*b.cond);
+        if (b.body) splitImplicitLimit(*b.body);
+    }
+}
+
 NodePtr Parser::parseProgram() {
     NodeList stmts;
     std::string lastFile;            /* "" = the main script */
@@ -241,6 +287,7 @@ NodePtr Parser::parseProgram() {
         }
         stmts.push_back(parseStmt());
     }
+    for (auto &st : stmts) if (st) splitImplicitLimit(*st);
     return makeBlock(std::move(stmts), 1);
 }
 
@@ -1770,6 +1817,8 @@ NodePtr Parser::parseMy() {
                 if (saved == "$") { allVars.push_back({"$", cur().text}); advance(); }
                 else allVars.push_back({"$", saved});
             }
+            /* `my ($a, undef, $b) = LIST` — undef keeps its position */
+            else if (check(TK::KW_UNDEF)) { advance(); allVars.push_back({"undef", ""}); }
             else { advance(); continue; }
             if (getenv("PERLC_DBG")) fprintf(stderr, "DBG mylist tok='%s'\n", cur().text.c_str());
             if (!match(TK::COMMA)) break;
@@ -1794,6 +1843,7 @@ NodePtr Parser::parseMy() {
         /* emit as FlatBlock with multiple decls */
         NodeList stmts;
         for (auto &vd : allVars) {
+            if (vd.sigil == "undef") continue;
             auto decl = std::make_unique<Node>(); decl->kind = NK::My;
             decl->name = vd.sigil + vd.name; decl->line = line;
             if (listShared) decl->ival |= 1;  /* shared flag */
@@ -1808,7 +1858,11 @@ NodePtr Parser::parseMy() {
                    ScalarVar) so perl_assign's per-index loop can recognize
                    it and slurp the remaining RHS elements instead of trying
                    to bind a same-named scalar that was never declared. */
-                if (vd.sigil == "@") {
+                if (vd.sigil == "undef") {
+                    auto u = std::make_unique<Node>(); u->kind = NK::UndefLit;
+                    u->line = line;
+                    lhsList.push_back(std::move(u));
+                } else if (vd.sigil == "@") {
                     auto av = std::make_unique<Node>(); av->kind = NK::ArrayVar;
                     av->name = vd.name; av->line = line;
                     lhsList.push_back(std::move(av));
@@ -3641,6 +3695,81 @@ NodePtr Parser::parseTie(int line) {
     return n;
 }
 
+/* D228/D300: `defined &NAME` / `exists &NAME` and the runtime-name forms
+   `&{EXPR}` / `&$name` test a sub without calling it. Returns nullptr when
+   the operand is not one of these. `exists` also counts a forward
+   declaration (`sub NAME;`); the node's ival bit 2 marks it. */
+NodePtr Parser::parseAmpSubTest(int line, bool hasParen, bool isExists) {
+    /* D300: `defined &{EXPR}` / `defined &$name` / `defined &$code`
+       test a sub by runtime name or code ref; they do not call it. */
+    if (check(TK::AND) && pos_ + 1 < toks_.size() &&
+        (toks_[pos_ + 1].kind == TK::LBRACE || toks_[pos_ + 1].kind == TK::SCALAR) &&
+        !(pos_ + 2 < toks_.size() && toks_[pos_ + 1].kind == TK::SCALAR &&
+          pos_ + 3 < toks_.size() && toks_[pos_ + 3].kind == TK::LPAREN)) {
+        advance(); /* & */
+        NodePtr inner;
+        if (match(TK::LBRACE)) {
+            inner = parseExpr();
+            consume(TK::RBRACE, "}");
+        } else {
+            inner = parsePrimary();
+        }
+        if (!check(TK::LPAREN)) {
+            auto ref = std::make_unique<Node>(); ref->kind = NK::RefSub;
+            ref->left = std::move(inner); ref->line = line;
+            auto n = std::make_unique<Node>(); n->kind = NK::DefinedFunc;
+            n->sval = "sub"; n->left = std::move(ref); n->line = line;
+            n->ival = isExists ? 2 : 0;
+            if (hasParen) consume(TK::RPAREN, ")");
+            return n;
+        }
+        /* `defined &{EXPR}(...)` calls: tests the call's result */
+        auto call = std::make_unique<Node>(); call->kind = NK::CallCodeRef;
+        call->sval = "amp"; call->left = std::move(inner); call->line = line;
+        advance(); /* ( */
+        while (!check(TK::RPAREN) && !check(TK::EOF_TOK)) {
+            call->args.push_back(parseAssign());
+            if (!match(TK::COMMA)) break;
+        }
+        consume(TK::RPAREN, ")");
+        auto n = std::make_unique<Node>(); n->kind = NK::DefinedFunc;
+        n->left = std::move(call); n->line = line;
+        if (hasParen) consume(TK::RPAREN, ")");
+        return n;
+    }
+    if (check(TK::AND) && pos_ + 1 < toks_.size()) {
+        const Token &id = toks_[pos_ + 1];
+        bool identish = id.kind == TK::IDENT ||
+            (!id.text.empty() &&
+             (std::isalnum((unsigned char)id.text[0]) || id.text[0] == '_'));
+        bool callParen = identish && pos_ + 2 < toks_.size() &&
+                         toks_[pos_ + 2].kind == TK::LPAREN;
+        if (identish && !callParen) {
+            advance(); /* & */
+            std::string nm = cur().text; advance();
+            /* D300: an imported name exists (the import list was
+               checked against the module's exports); ival marks it,
+               which also covers natives that have no sub body. */
+            bool imported = false;
+            if (const std::string *q = resolveImport(nm)) { nm = *q; imported = true; }
+            else if (nm.find("::") == std::string::npos) {
+                if (currentPackage_.empty() || currentPackage_ == "main")
+                    nm = "main::" + nm;
+                else
+                    nm = currentPackage_ + "::" + nm;
+            }
+            if (!imported && nativeDefined_ && nativeDefined_->count(nm))
+                imported = true;   /* a native module's sub, or imported from one */
+            auto n = std::make_unique<Node>(); n->kind = NK::DefinedFunc;
+            n->sval = "sub"; n->name = nm; n->line = line;
+            n->ival = (imported ? 1 : 0) | (isExists ? 2 : 0);
+            if (hasParen) consume(TK::RPAREN, ")");
+            return n;
+        }
+    }
+    return nullptr;
+}
+
 NodePtr Parser::parsePrimary() {
     int line = cur().line;
 
@@ -4189,6 +4318,19 @@ NodePtr Parser::parsePrimary() {
                 return n;
             }
             std::string nm = cur().text; advance();
+            /* D300: \&Pkg::name / \&name of an imported sub */
+            if (const std::string *q = resolveImport(nm)) nm = *q;
+            /* D302: `\&name->(...)` is `\(&name->(...))` in perl: call
+               name with the current @_, apply the arrow chain to the
+               result, and take a reference to that */
+            if (check(TK::ARROW)) {
+                auto call = std::make_unique<Node>(); call->kind = NK::Call;
+                call->name = nm; call->line = line; call->ival = 2;
+                call->args.push_back(currentArgsNode(line));
+                auto r = std::make_unique<Node>(); r->kind = NK::RefScalar;
+                r->left = parseSubscript(std::move(call), line); r->line = line;
+                return r;
+            }
             auto n = std::make_unique<Node>(); n->kind = NK::RefSub;
             n->name = nm; n->line = line;
             return n;
@@ -4842,29 +4984,7 @@ NodePtr Parser::parsePrimary() {
            exists. It must not call it — `defined &DEBUG` in a BEGIN is
            how Pod::Simple::Transcode installs a missing constant.
            `defined &NAME()` (parens on the sub) still calls. */
-        if (check(TK::AND) && pos_ + 1 < toks_.size()) {
-            const Token &id = toks_[pos_ + 1];
-            bool identish = id.kind == TK::IDENT ||
-                (!id.text.empty() &&
-                 (std::isalnum((unsigned char)id.text[0]) || id.text[0] == '_'));
-            bool callParen = identish && pos_ + 2 < toks_.size() &&
-                             toks_[pos_ + 2].kind == TK::LPAREN;
-            if (identish && !callParen) {
-                advance(); /* & */
-                std::string nm = cur().text; advance();
-                if (const std::string *q = resolveImport(nm)) nm = *q;
-                else if (nm.find("::") == std::string::npos) {
-                    if (currentPackage_.empty() || currentPackage_ == "main")
-                        nm = "main::" + nm;
-                    else
-                        nm = currentPackage_ + "::" + nm;
-                }
-                auto n = std::make_unique<Node>(); n->kind = NK::DefinedFunc;
-                n->sval = "sub"; n->name = nm; n->line = line;
-                if (hasParen) consume(TK::RPAREN, ")");
-                return n;
-            }
-        }
+        if (NodePtr t = parseAmpSubTest(line, hasParen, false)) return t;
         NodePtr inner = hasParen ? parseExpr() : parseShift();
         
         if (hasParen) consume(TK::RPAREN, ")");
@@ -4877,6 +4997,7 @@ NodePtr Parser::parsePrimary() {
     if (check(TK::KW_EXISTS)) {
         advance();
         bool hasParen = match(TK::LPAREN);
+        if (NodePtr t = parseAmpSubTest(line, hasParen, true)) return t;
         consume(TK::SCALAR, "$");
         std::string nm = cur().text; advance();
         auto n = std::make_unique<Node>(); n->kind = NK::ExistsFunc;
@@ -5553,6 +5674,10 @@ NodePtr Parser::parsePrimary() {
                 auto vnode = std::make_unique<Node>(); vnode->kind = NK::My;
                 vnode->name = "$" + vn; vnode->line = line;
                 vars.push_back(std::move(vnode));
+            } else if (check(TK::KW_UNDEF)) {   /* undef keeps its position */
+                advance();
+                auto u = std::make_unique<Node>(); u->kind = NK::UndefLit; u->line = line;
+                vars.push_back(std::move(u));
             }
             if (!match(TK::COMMA)) break;
         }
@@ -5664,7 +5789,15 @@ NodePtr Parser::parsePrimary() {
         if (hasParen) consume(TK::RPAREN, ")");
         auto n = std::make_unique<Node>(); n->kind = NK::SplitFunc;
         n->left = std::move(sep); n->right = std::move(str); n->line = line;
-        if (regexSplit) { n->ival = 1; n->sval = splitPat; n->name = splitFlags; }
+        if (regexSplit) {
+            n->ival = 1; n->sval = splitPat; n->name = splitFlags;
+            /* `split /$pat/` interpolates like `=~ /$pat/`: n->left is
+               the pattern built at runtime, ival 2 */
+            if (NodePtr interp = interpRegexPattern(splitPat, line)) {
+                n->left = std::move(interp);
+                n->ival = 2;
+            }
+        }
         if (limitExpr) n->args.push_back(std::move(limitExpr));
         return n;
     }

@@ -123,7 +123,7 @@ $(SRCDIR)/%.o: $(SRCDIR)/%.cpp
 $(SRCDIR)/%_tsan.o: $(SRCDIR)/%.cpp
 	$(CXX) $(TSAN_CXXFLAGS) $(DEPFLAGS) -c -o $@ $<
 
-$(SRCDIR)/main.o: $(SRCDIR)/main.cpp $(SRCDIR)/config_data.h $(SRCDIR)/lexer.h $(SRCDIR)/ast.h $(SRCDIR)/parser.h $(SRCDIR)/codegen.h $(SRCDIR)/llvm_early_init.h src/force_complete_std.h $(TRACE_FLAG)
+$(SRCDIR)/main.o: $(SRCDIR)/main.cpp $(SRCDIR)/config_data.h $(SRCDIR)/native_subs.h $(SRCDIR)/lexer.h $(SRCDIR)/ast.h $(SRCDIR)/parser.h $(SRCDIR)/codegen.h $(SRCDIR)/llvm_early_init.h src/force_complete_std.h $(TRACE_FLAG)
 $(SRCDIR)/lexer.o: $(SRCDIR)/lexer.cpp $(SRCDIR)/lexer.h
 $(SRCDIR)/parser.o: $(SRCDIR)/parser.cpp $(SRCDIR)/parser.h $(SRCDIR)/ast.h $(SRCDIR)/lexer.h
 $(SRCDIR)/codegen.o: $(SRCDIR)/codegen.cpp $(SRCDIR)/codegen.h $(SRCDIR)/ast.h $(SRCDIR)/runtime.h

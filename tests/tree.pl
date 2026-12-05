@@ -43,12 +43,22 @@ sub num_cpus {
 
 sub depth_iteration {
     until ($phase) { sleep 1; }
-    while ( scalar(@tasks) > 0 ) {
-        my ( $depth, $iterations, $check ) = ( shift @tasks, shift @tasks, 0 );
+    # The locks keep perl's reference output deterministic: unlocked, two
+    # threads can lose a `+=` on @checks or split a (depth, iterations) pair.
+    while (1) {
+        my ( $depth, $iterations, $check ) = ( undef, undef, 0 );
+        {
+            lock(@tasks);
+            ( $depth, $iterations ) = ( shift @tasks, shift @tasks ) if @tasks;
+        }
+        last unless defined $depth;
         foreach ( 1 .. $iterations ) {
             $check += check_tree( bottomup_tree($depth) );
         }
-        $checks[$depth] += $check;
+        {
+            lock(@checks);
+            $checks[$depth] += $check;
+        }
     }
 }
 

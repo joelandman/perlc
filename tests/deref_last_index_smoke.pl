@@ -1,4 +1,4 @@
-D196: indirect array last-index — #$ref and $#{$ref} (last index of an
+# D196: indirect array last-index - $#$ref and $#{$ref} (last index of an
 # array reference). The lexer used to eat the '#' after '$#' as a comment,
 # leaving a bare '$' that crashed the parser; a bare expression now returns
 # scalar(@$ref) - 1 and interpolation interpolates it the same way.

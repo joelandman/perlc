@@ -57,6 +57,7 @@
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
 #include "config_data.h"   /* $Config{KEY} in a `use if` condition */
+#include "native_subs.h"   /* D300: defined &M::f for native modules */
 
 static std::string readFile(const std::string &path) {
     std::ifstream f(path);
@@ -503,6 +504,81 @@ scanExports(const std::vector<Token> &toks)
    comparisons, `=~`/`!~` against a literal pattern, arithmetic, `.`,
    `x`, and `do { }` (leading pragma statements are skipped). */
 static std::map<std::string, std::vector<Token>> g_constTokens;
+
+/* D300: names `defined &NAME` finds for native modules: "M::f" for every
+   sub of a native module the program uses (perl's own list, from
+   native_subs.h), and "Pkg::f" for every native function imported into
+   Pkg. Filled by inlineModules; the parser and the runtime read it. */
+static std::set<std::string> g_nativeDefined;
+
+static const PerlcNativeSubs *nativeSubsFor(const std::string &mod) {
+    for (const auto &r : perlc_native_subs)
+        if (mod == r.mod) return &r;
+    return nullptr;
+}
+
+static std::set<std::string> splitWords(const char *s) {
+    std::set<std::string> out;
+    std::istringstream in(s ? s : "");
+    std::string w;
+    while (in >> w) out.insert(w);
+    return out;
+}
+
+/* perl's %EXPORT_TAGS{tag} for a native module, from native_subs.h */
+static bool nativeTagNames(const std::string &mod, const std::string &tag,
+                           std::vector<std::string> &out) {
+    const PerlcNativeSubs *r = nativeSubsFor(mod);
+    if (!r) return false;
+    std::string t = r->tags, key = tag + "=";
+    size_t a = 0;
+    while (a < t.size()) {
+        size_t b = t.find(';', a);
+        if (b == std::string::npos) b = t.size();
+        if (t.compare(a, key.size(), key) == 0) {
+            std::istringstream in(t.substr(a + key.size(), b - a - key.size()));
+            std::string w;
+            while (in >> w) out.push_back(w);
+            return true;
+        }
+        a = b + 1;
+    }
+    return false;
+}
+
+/* `use MOD LIST` of a native module in package pkg. */
+static void recordNativeUse(const std::string &pkg, const std::string &mod,
+                            const std::vector<std::string> &explicitImports,
+                            bool emptyImportList) {
+    const PerlcNativeSubs *r = nativeSubsFor(mod);
+    if (!r) return;
+    std::set<std::string> subs = splitWords(r->subs);
+    for (auto &f : subs) g_nativeDefined.insert(mod + "::" + f);
+    if (emptyImportList) return;
+    std::vector<std::string> names;
+    auto addWords = [&](const std::string &ws) {
+        for (auto &w : splitWords(ws.c_str())) names.push_back(w);
+    };
+    if (explicitImports.empty()) addWords(r->exports);
+    for (std::string n : explicitImports) {
+        if (!n.empty() && n[0] == '\x01') n = n.substr(1);
+        if (!n.empty() && n[0] == '&') n = n.substr(1);
+        if (n.empty()) continue;
+        if (n[0] == ':') {
+            std::string tag = n.substr(1);
+            std::vector<std::string> tagNames;
+            if (nativeTagNames(mod, tag, tagNames))
+                names.insert(names.end(), tagNames.begin(), tagNames.end());
+            else if (tag == "DEFAULT") addWords(r->exports);
+            continue;
+        }
+        names.push_back(n);
+    }
+    for (auto n : names) {
+        if (!n.empty() && n[0] == '&') n = n.substr(1);
+        if (subs.count(n)) g_nativeDefined.insert(pkg + "::" + n);
+    }
+}
 
 struct CondVal {
     enum Kind { Undef, Num, Str, Ver } kind = Undef;
@@ -1283,6 +1359,15 @@ static std::vector<Token> inlineModules(
                 f.subDefined = [&](const std::string &name) {
                     if (name == "DynaLoader::boot_DynaLoader") return true;
                     if (g_constTokens.count(name)) return true;
+                    /* D300: a sub imported earlier (perl ran that import
+                       at BEGIN time), or a native module's sub */
+                    std::string q = name.find("::") == std::string::npos
+                                        ? currentPackage + "::" + name : name;
+                    if (g_nativeDefined.count(q)) return true;
+                    size_t sc = q.rfind("::");
+                    auto bucket = importMap.find(q.substr(0, sc));
+                    if (bucket != importMap.end() && bucket->second.count(q.substr(sc + 2)))
+                        return true;
                     std::string bare = name.rfind("main::", 0) == 0 ? name.substr(6) : name;
                     for (size_t k = 0; k + 1 < i; k++)
                         if (tokens[k].kind == TK::KW_SUB &&
@@ -1692,6 +1777,8 @@ static std::vector<Token> inlineModules(
                               tokens[afterMod].kind == TK::LPAREN &&
                               tokens[afterMod + 1].kind == TK::RPAREN;
         }
+        if (PRAGMAS.count(modName))
+            recordNativeUse(currentPackage, modName, explicitImports, emptyImportList);
 
         /* D30: Time::HiRes — built-in (no .pm file), like POSIX/
            Scalar::Util/Carp. Unlike those, `time`/`sleep` are lexer
@@ -1928,12 +2015,16 @@ static std::vector<Token> inlineModules(
                         } else {
                             auto &tagmap = nativeTags.at(modName);
                             auto it = tagmap.find(tag);
-                            if (it == tagmap.end()) {
+                            std::vector<std::string> perlTag;
+                            if (it == tagmap.end() &&
+                                !nativeTagNames(modName, tag, perlTag)) {
                                 throw std::runtime_error("\"" + name +
                                     "\" is not defined in %EXPORT_TAGS of the " +
                                     modName + " module");
                             }
-                            for (auto &n2 : it->second)
+                            /* D300: a tag perlc's table lacks takes perl's
+                               own list (native_subs.h) */
+                            for (auto &n2 : it != tagmap.end() ? it->second : perlTag)
                                 expanded.push_back(n2);
                         }
                     } else {
@@ -2766,6 +2857,7 @@ int main(int argc, char **argv) {
             parser.setProtoMap(std::move(protoMap));
         }
         parser.setImportMap(std::move(importMap));
+        parser.setNativeDefined(&g_nativeDefined);
         parser.setConstMap(std::move(constMap));
         /* D128: parse errors keep the legacy main-script format only when
            the erroring token belongs to the main file; tokens tagged with
@@ -2797,6 +2889,8 @@ int main(int argc, char **argv) {
         cg.setAutodieEnabled(parser.getAutodieEnabled());
         cg.setOpenStdUtf8(parser.getOpenStdUtf8());
         cg.setIncDirs(g_extraLibDirs);
+        cg.setImportAliases(parser.importAliases());
+        cg.setNativeDefined(g_nativeDefined);
         cg.setRequiredModules(std::vector<std::string>(loaded.begin(), loaded.end()));
         cg.compile(*ast, inputFile, doLib, evalLib);
 

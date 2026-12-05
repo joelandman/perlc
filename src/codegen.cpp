@@ -1439,6 +1439,7 @@ void CodeGen::declareRuntime() {
     RT("perl_regex_subst_e",   i64, pv, i8p, i8p, i8p, av);
     RT("perl_capture",         pv,  i64);
     RT("perl_split_regex",     av,  i8p, i8p, pv, i64);
+    RT("perl_split_regex_pv",  av,  pv, i8p, pv, i64);   /* split /$pat/ */
     /* OOP */
     RT("perl_bless",                   pv,     pv, pv);
     RT("perl_register_method",         voidTy, i8p, i8p);
@@ -1490,6 +1491,10 @@ void CodeGen::declareRuntime() {
     RT("perl_call_named_sub",   pv, i8p, av, Type::getInt32Ty(ctx_));
     RT("perl_call_named_sub_checked", pv, i8p, av, Type::getInt32Ty(ctx_), i8p, i8p, Type::getInt32Ty(ctx_));
     RT("perl_sub_defined",      Type::getInt32Ty(ctx_), i8p); /* D228 */
+    RT("perl_sub_defined_sv",   Type::getInt32Ty(ctx_), perlPtrTy_);   /* D300 */
+    RT("perl_register_native_defined", voidTy, i8p);                    /* D300 */
+    RT("perl_sub_exists_sv",    Type::getInt32Ty(ctx_), perlPtrTy_);   /* D300 */
+    RT("perl_register_declared_subs", voidTy, i8p);                     /* D300 */
     RT("perl_bareword_or_call", pv, i8p, i8p, Type::getInt32Ty(ctx_), i8p, Type::getInt32Ty(ctx_)); /* D228 */
     RT("perl_xs_load_library",  pv, pv);
     RT("perl_xs_call_dynamic",  pv, pv, pv, pv, av);
@@ -3281,6 +3286,11 @@ Value *CodeGen::lookupArray(const std::string &nm) {
         Value *key = builder_.CreateGlobalStringPtr(globBareName(nm));
         return callRT("perl_glob_get_array", {key});
     }
+    /* D302: @_ outside a sub is the package array @main::_ (empty unless
+       the program fills it). Null made list uses fall back to its scalar
+       count, so `f(@_)` / `&f;` at file scope passed (0). */
+    if (nm == "_" && builder_.GetInsertBlock())
+        return callRT("perl_glob_get_array", {builder_.CreateGlobalStringPtr("_")});
     return undeclaredPackageContainer(nm, false);
 }
 
@@ -3692,6 +3702,14 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         if (limitPv) freeIfOwned(limitPv);
         /* D299: the string and separator temporaries are freed (an
            interpolated subject leaked on every split) */
+        if (n.ival == 2) {   /* split /$pat/: the pattern is built at runtime */
+            Value *patPv = emitExpr(*n.left);
+            Value *flg = builder_.CreateGlobalStringPtr(n.name, "sp_flg");
+            Value *res = callRT("perl_split_regex_pv", {patPv, flg, str, limit});
+            freeIfOwned(patPv);
+            freeIfOwned(str);
+            return res;
+        }
         if (n.ival) {
             Value *pat = builder_.CreateGlobalStringPtr(n.sval, "sp_pat");
             Value *flg = builder_.CreateGlobalStringPtr(n.name, "sp_flg");
@@ -9489,6 +9507,7 @@ void CodeGen::compile(const Node &program, const std::string &modName,
            get the extra bare-name entries — other programs stay first-match
            identical to before. */
         for (auto *s : subs_) {
+            if (!s->body) continue;   /* D300: `sub NAME;` declares, defines nothing */
             bool qual = s->name.find("::") != std::string::npos;
             if (!qual && !dynamicGlobAssign_ && !dynamicCodeRef_) continue;
             Value *keyStr = builder_.CreateGlobalStringPtr(s->name);
@@ -9499,6 +9518,41 @@ void CodeGen::compile(const Node &program, const std::string &modName,
                 Value *mainKey = builder_.CreateGlobalStringPtr("main::" + s->name);
                 callRT("perl_register_method", {mainKey, fn});
             }
+        }
+
+        /* D300: an imported sub is also Pkg::name (Exporter aliases the
+           glob). Only subs compiled into this program have a body here;
+           native functions are not code values. */
+        for (auto &al : importAliases_) {
+            bool compiled = false;
+            for (auto *s : subs_)
+                if (s && s->body && s->name == al.second) { compiled = true; break; }
+            if (!compiled) continue;
+            auto *fn = mod_->getFunction(subLLVMName(al.second));
+            if (!fn) continue;
+            Value *key = builder_.CreateGlobalStringPtr(al.first);
+            callRT("perl_register_method", {key, fn});
+        }
+        /* D300: native module subs for a runtime-name `defined &{...}` */
+        if (dynamicCodeRef_ && !nativeDefined_.empty()) {
+            std::string blob;
+            for (auto &nm : nativeDefined_) { blob += nm; blob += '\n'; }
+            callRT("perl_register_native_defined",
+                   {builder_.CreateGlobalStringPtr(blob)});
+        }
+        if (dynamicCodeRef_) {
+            std::set<std::string> bodied, declared;
+            for (auto *s : subs_)
+                if (s) (s->body ? bodied : declared).insert(s->name);
+            std::string blob;
+            for (auto &nm : declared) {
+                if (bodied.count(nm)) continue;
+                blob += nm.find("::") == std::string::npos ? "main::" + nm : nm;
+                blob += '\n';
+            }
+            if (!blob.empty())
+                callRT("perl_register_declared_subs",
+                       {builder_.CreateGlobalStringPtr(blob)});
         }
 
         /* D97: Register built-in Math::BigInt operator overloads.
@@ -17149,7 +17203,7 @@ bool CodeGen::isFreshArrayValue(Value *v) const {
         "perl_hash_keys", "perl_hash_values", "perl_splice",
         "perl_hash_pairs_array", "perl_each_hash", "perl_repeat_list",
         /* D299: split / list-context match results leaked inside a list */
-        "perl_split", "perl_split_regex", "perl_regex_match_captures_list",
+        "perl_split", "perl_split_regex", "perl_split_regex_pv", "perl_regex_match_captures_list",
         "perl_regex_match_all",
     };
     if (!fresh.count(nm.str()) && !nm.starts_with("perl_sort_")) return false;
@@ -19854,10 +19908,24 @@ Value *CodeGen::emitExpr(const Node &n) {
         /* D228: defined &NAME — existence, not a call. A body anywhere
            in this file counts (perl hoists sub declarations). A glob
            install (`*NAME = sub`) is visible only after it runs. */
+        if (n.sval == "sub" && n.left && n.left->kind == NK::RefSub && n.left->left) {
+            /* D300: defined &{EXPR} / &$name / &$code — no call */
+            Value *v   = emitExpr(*n.left->left);
+            Value *i32 = callRT((n.ival & 2) ? "perl_sub_exists_sv"
+                                             : "perl_sub_defined_sv", {v});
+            freeIfOwned(v);
+            Value *bit = builder_.CreateICmpNE(
+                i32, ConstantInt::get(Type::getInt32Ty(ctx_), 0));
+            return callRT("perl_alloc_bool",
+                          {builder_.CreateZExt(bit, Type::getInt64Ty(ctx_))});
+        }
         if (n.sval == "sub") {
-            bool hasBody = false;
+            /* D300: ival bit 1 = resolved through an import; bit 2 =
+               `exists &NAME`, which a forward declaration satisfies */
+            bool hasBody = (n.ival & 1) != 0;
+            bool isExists = (n.ival & 2) != 0;
             for (auto *s : subs_) {
-                if (!s || !s->body) continue;
+                if (!s || (!s->body && !isExists)) continue;
                 if (s->name == n.name) { hasBody = true; break; }
                 if (n.name.rfind("main::", 0) == 0 &&
                     s->name == n.name.substr(6)) {
@@ -20184,7 +20252,12 @@ Value *CodeGen::emitExpr(const Node &n) {
            conversion `keys`/`values`'s scalar-context cases already do
            via perl_array_len + perl_array_free just above. */
         Value *arr;
-        if (n.ival) {  /* regex split */
+        if (n.ival == 2) {   /* split /$pat/ */
+            Value *patPv = emitExpr(*n.left);
+            Value *flg = builder_.CreateGlobalStringPtr(n.name, "sp_flg");
+            arr = callRT("perl_split_regex_pv", {patPv, flg, str, limit});
+            freeIfOwned(patPv);
+        } else if (n.ival) {  /* regex split */
             Value *pat = builder_.CreateGlobalStringPtr(n.sval, "sp_pat");
             Value *flg = builder_.CreateGlobalStringPtr(n.name, "sp_flg");
             arr = callRT("perl_split_regex", {pat, flg, str, limit});

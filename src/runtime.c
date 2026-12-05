@@ -9454,9 +9454,50 @@ static int try_named_sub(const char *name, PerlArray *args, int ctx,
 }
 
 /* D228: exact key, plus the main:: / bare alias the glob assign writes. */
+/* D300: sorted name sets registered at startup by a program that looks
+   subs up by runtime name: native module subs ("M::f", and "Pkg::f" for
+   one imported into Pkg), and subs declared without a body (`sub f;`),
+   which `exists &{...}` counts and `defined &{...}` does not. */
+typedef struct { char **v; size_t n; } NameSet;
+static NameSet s_native_defined, s_declared_subs;
+
+static int name_cmp(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static void name_set_load(NameSet *set, const char *blob) {
+    size_t cap = 0;
+    const char *p = blob;
+    while (p && *p) {
+        const char *e = strchr(p, '\n');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (set->n == cap) {
+            cap = cap ? cap * 2 : 64;
+            set->v = (char **)realloc(set->v, cap * sizeof *set->v);
+        }
+        set->v[set->n] = (char *)malloc(len + 1);
+        memcpy(set->v[set->n], p, len);
+        set->v[set->n][len] = 0;
+        set->n++;
+        p = e ? e + 1 : p + len;
+    }
+    qsort(set->v, set->n, sizeof *set->v, name_cmp);
+}
+
+static int name_set_has(const NameSet *set, const char *name) {
+    if (!set->n) return 0;
+    return bsearch(&name, set->v, set->n, sizeof *set->v, name_cmp) != NULL;
+}
+
+void perl_register_native_defined(const char *blob) { name_set_load(&s_native_defined, blob); }
+void perl_register_declared_subs(const char *blob)  { name_set_load(&s_declared_subs, blob); }
+
+static int native_defined(const char *name) { return name_set_has(&s_native_defined, name); }
+
 int perl_sub_defined(const char *name) {
     char buf[512];
     if (!name || !name[0]) return 0;
+    if (native_defined(name)) return 1;
     if (dyn_sub_lookup(name)) return 1;
     for (int i = 0; i < s_method_count; i++) {
         if (s_method_table[i].key && s_method_table[i].fn &&
@@ -9477,6 +9518,48 @@ int perl_sub_defined(const char *name) {
         }
     }
     return 0;
+}
+
+/* D300: defined &{EXPR} / &$name / &$code. A code ref is defined when it
+   has a body; a string names the sub (a leading '*' or '&' is allowed). */
+int perl_sub_defined_sv(PerlValue *v) {
+    char *raw;
+    const char *nm;
+    int r;
+    if (!v) return 0;
+    if (v->tag == PERL_CODE_REF) {
+        PerlClosure *c = (PerlClosure *)v->pval;
+        return c && c->fn;
+    }
+    if (v->tag == PERL_UNDEF) return 0;
+    raw = perl_to_string_dup(v);
+    if (!raw) return 0;
+    nm = raw;
+    if (*nm == '*' || *nm == '&') nm++;
+    r = perl_sub_defined(nm);
+    free(raw);
+    return r;
+}
+
+/* D300: exists &{EXPR} / &$name: defined, or declared (`sub f;`) */
+int perl_sub_exists_sv(PerlValue *v) {
+    char *raw;
+    const char *nm;
+    char buf[512];
+    int r;
+    if (perl_sub_defined_sv(v)) return 1;
+    if (!v || v->tag == PERL_UNDEF || v->tag == PERL_CODE_REF) return 0;
+    raw = perl_to_string_dup(v);
+    if (!raw) return 0;
+    nm = raw;
+    if (*nm == '*' || *nm == '&') nm++;
+    r = name_set_has(&s_declared_subs, nm);
+    if (!r && !strstr(nm, "::")) {
+        snprintf(buf, sizeof buf, "main::%s", nm);
+        r = name_set_has(&s_declared_subs, buf);
+    }
+    free(raw);
+    return r;
 }
 
 /* D228: bareword with no arguments. A sub installed under the qualified
@@ -14457,70 +14540,79 @@ static void populate_named_captures(pcre2_match_data *md, const char *s, pcre2_c
 #define REGEX_CACHE_CAP 256
 
 typedef struct RegexCacheEntry {
-    char key[128];          /* pattern ‖ flags (NUL-terminated) */
+    char *key;              /* pattern ‖ 0x1f ‖ flags, heap (any length) */
     pcre2_code *compiled;   /* read-only after pcre2_compile */
 } RegexCacheEntry;
 
 static __thread RegexCacheEntry regex_cache_[REGEX_CACHE_CAP];
 static __thread int regex_cache_len_ = 0;
 
-static pcre2_code *regex_cache_lookup(const char *pattern, const char *flags) {
-    char key[128];
-    int ki = 0;
-    if (!pattern) pattern = "";
-    if (!flags) flags = "";
-    for (const char *p = pattern; *p && ki < 127; ki++, p++) key[ki] = *p;
-    key[ki++] = '\x1f';   /* unit separator */
-    for (const char *f = flags; *f && ki < 127; ki++, f++) key[ki] = *f;
-    key[ki] = '\0';
+/* The whole pattern is the key: a fixed 128-byte key wrote past its end
+   for a 127-byte pattern, and gave two long patterns with a common
+   prefix the same entry (the second one matched with the first). The
+   key goes in buf when it fits, else on the heap (the caller frees a
+   result that is not buf). */
+static char *regex_cache_key(const char *pattern, const char *flags,
+                             char *buf, size_t cap) {
+    size_t pl = strlen(pattern), fl = strlen(flags);
+    char *k = pl + fl + 2 <= cap ? buf : (char *)malloc(pl + fl + 2);
+    memcpy(k, pattern, pl);
+    k[pl] = '\x1f';   /* unit separator */
+    memcpy(k + pl + 1, flags, fl + 1);
+    return k;
+}
 
+static pcre2_code *regex_cache_lookup(const char *pattern, const char *flags) {
+    char buf[256];
+    pcre2_code *found = NULL;
+    char *key = regex_cache_key(pattern, flags, buf, sizeof buf);
     for (int i = 0; i < regex_cache_len_; i++) {
         if (regex_cache_[i].compiled && strcmp(regex_cache_[i].key, key) == 0) {
-            if (i == 0) return regex_cache_[0].compiled;
-            /* promote to front (LRU) */
-            RegexCacheEntry tmp = regex_cache_[i];
-            for (int j = i; j > 0; j--) regex_cache_[j] = regex_cache_[j-1];
-            regex_cache_[0] = tmp;
-            return tmp.compiled;
+            if (i > 0) {   /* promote to front (LRU) */
+                RegexCacheEntry tmp = regex_cache_[i];
+                for (int j = i; j > 0; j--) regex_cache_[j] = regex_cache_[j-1];
+                regex_cache_[0] = tmp;
+            }
+            found = regex_cache_[0].compiled;
+            break;
         }
     }
-    return NULL;
+    if (key != buf) free(key);
+    return found;
 }
 
 static void regex_cache_insert(const char *pattern, const char *flags, pcre2_code *compiled) {
     if (!compiled) return;
-    char key[128];
-    int ki = 0;
-    for (const char *p = pattern; *p && ki < 127; ki++, p++) key[ki] = *p;
-    key[ki++] = '\x1f';
-    for (const char *f = flags; *f && ki < 127; ki++, f++) key[ki] = *f;
-    key[ki] = '\0';
+    char buf[256];
+    char *key = regex_cache_key(pattern, flags, buf, sizeof buf);
 
     /* check if already in cache (shouldn't be, but handle it) */
     for (int i = 0; i < regex_cache_len_; i++) {
-        if (strcmp(regex_cache_[i].key, key) == 0) {
+        if (regex_cache_[i].key && strcmp(regex_cache_[i].key, key) == 0) {
             regex_cache_[i].compiled = compiled;
             RegexCacheEntry tmp = regex_cache_[i];
             for (int j = i; j > 0; j--) regex_cache_[j] = regex_cache_[j-1];
             regex_cache_[0] = tmp;
+            if (key != buf) free(key);
             return;
         }
     }
 
     /* evict LRU (last entry) if full */
     if (regex_cache_len_ >= REGEX_CACHE_CAP) {
-        pcre2_code_free(regex_cache_[regex_cache_len_ - 1].compiled);
-        regex_cache_[regex_cache_len_ - 1].compiled = NULL;
-        regex_cache_[regex_cache_len_ - 1].key[0] = '\0';
+        RegexCacheEntry *last = &regex_cache_[regex_cache_len_ - 1];
+        pcre2_code_free(last->compiled);
+        free(last->key);
+        last->compiled = NULL;
+        last->key = NULL;
     } else {
         regex_cache_len_++;
     }
 
     /* insert at front */
-    RegexCacheEntry *dst = &regex_cache_[0];
     for (int j = regex_cache_len_ - 1; j > 0; j--) regex_cache_[j] = regex_cache_[j-1];
-    memcpy(dst->key, key, ki + 1);
-    dst->compiled = compiled;
+    regex_cache_[0].key = key == buf ? strdup(buf) : key;
+    regex_cache_[0].compiled = compiled;
 }
 
 static void pcre2_jit_stack_setup(void); /* E5d: persistent TLS jit match stack */
@@ -15018,6 +15110,14 @@ static PerlValue *split_piece(const char *p, size_t n, int u8) {
     PerlValue *v = perl_alloc_string_len(p, (long long)n);
     if (u8) v->flags |= PV_FLAG_UTF8;
     return v;
+}
+
+/* split /$pat/: the interpolated pattern as a value */
+PerlArray *perl_split_regex_pv(PerlValue *pat, const char *flags, PerlValue *str, long long limit) {
+    char *p = perl_to_string_dup(pat);
+    PerlArray *r = perl_split_regex(p ? p : "", flags, str, limit);
+    free(p);
+    return r;
 }
 
 PerlArray *perl_split_regex(const char *pattern, const char *flags, PerlValue *str, long long limit) {
@@ -24840,8 +24940,9 @@ void perl_cleanup(void) {
         if (regex_cache_[i].compiled) {
             pcre2_code_free(regex_cache_[i].compiled);
             regex_cache_[i].compiled = NULL;
-            regex_cache_[i].key[0] = '\0';
         }
+        free(regex_cache_[i].key);
+        regex_cache_[i].key = NULL;
     }
     regex_cache_len_ = 0;
     if (re_md_) {

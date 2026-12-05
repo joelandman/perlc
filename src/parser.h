@@ -18,6 +18,15 @@ public:
        resolveImport() checks the current package first, then "" for the
        builtin fallback. */
     const std::string *resolveImport(const std::string &name) const {
+        /* D300: `Pkg::name` for a name imported into Pkg is the same sub
+           (Exporter aliases the glob), from any package. */
+        size_t sep = name.rfind("::");
+        if (sep != std::string::npos && sep > 0) {
+            auto qp = importMap_.find(name.substr(0, sep));
+            if (qp == importMap_.end()) return nullptr;
+            auto it = qp->second.find(name.substr(sep + 2));
+            return it != qp->second.end() ? &it->second : nullptr;
+        }
         auto byPkg = importMap_.find(currentPackage_);
         if (byPkg != importMap_.end()) {
             auto it = byPkg->second.find(name);
@@ -46,6 +55,18 @@ public:
         auto it = byPkg->second.find(name);
         if (it != byPkg->second.end()) byPkg->second.erase(it);
     }
+    /* D300: every package's imported names, as (Pkg::name, target). */
+    std::vector<std::pair<std::string,std::string>> importAliases() const {
+        std::vector<std::pair<std::string,std::string>> out;
+        for (auto &pkg : importMap_) {
+            if (pkg.first.empty()) continue;   /* builtin overrides */
+            for (auto &kv : pkg.second)
+                out.emplace_back(pkg.first + "::" + kv.first, kv.second);
+        }
+        return out;
+    }
+    /* D300: "M::f" / "Pkg::f" names of native module subs (main.cpp) */
+    void setNativeDefined(const std::set<std::string> *s) { nativeDefined_ = s; }
     void setImportMap(std::map<std::string, std::map<std::string,std::string>> m) { importMap_ = std::move(m); }
     void setConstMap(std::map<std::string, NodePtr> m)      { constMap_  = std::move(m); }
     /* Native modules with `&` prototypes (Try::Tiny, List::MoreUtils)
@@ -101,6 +122,7 @@ private:
     int                             subDepth_        = 0;
     int                             anonCount_       = 0; /* D10: per-parse anon sub ids */
     std::map<std::string,std::map<std::string,std::string>> importMap_;  /* pkg → (short → qualified call names) */
+    const std::set<std::string> *nativeDefined_ = nullptr;  /* D300: see main.cpp g_nativeDefined */
     std::map<std::string,NodePtr>     constMap_;   /* constant name → parsed AST */
     std::map<std::string,std::string> protoMap_;   /* sub name → prototype string */
     bool noSemi_ = false;        /* D299f: the last statement ended without `;` mid-block */
@@ -227,6 +249,7 @@ private:
     void        checkProtoArity(const std::string &name, const std::string &proto,
                                 int nargs, int line);
     NodePtr     parseAmpBlockCall(std::string name, const std::string &proto, int line);
+    NodePtr     parseAmpSubTest(int line, bool hasParen, bool isExists);
     NodePtr     parseAnonSubBody(int line, const std::string &proto,
                                  NodePtr sigPrefix = nullptr);
     NodePtr parseStringInterp(const std::string &raw, int line);

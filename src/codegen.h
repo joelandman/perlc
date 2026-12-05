@@ -60,6 +60,12 @@ public:
     void setAutodieEnabled(bool v) { autodieEnabled_ = v; }
     void setOpenStdUtf8(bool v) { openStdUtf8_ = v; }
     void setIncDirs(std::vector<std::string> dirs) { incDirs_ = std::move(dirs); }
+    /* D300: (Pkg::name, Module::name) for every imported sub, registered
+       at startup so can / \&{"Pkg::name"} / Pkg->name find it. */
+    void setNativeDefined(std::set<std::string> s) { nativeDefined_ = std::move(s); }
+    void setImportAliases(std::vector<std::pair<std::string,std::string>> a) {
+        importAliases_ = std::move(a);
+    }
     /* Modules inlined at compile time. Runtime require of one of these
        returns true without compiling the file again. */
     void setRequiredModules(std::vector<std::string> names) {
@@ -424,6 +430,8 @@ private:
     bool autodieEnabled_ = false;
     bool openStdUtf8_ = false;
     std::vector<std::string> incDirs_;
+    std::vector<std::pair<std::string,std::string>> importAliases_;
+    std::set<std::string> nativeDefined_;
     std::vector<std::string> requiredModules_;
     bool asEvalPad_ = false;    /* --eval-lib: bind outer `my` cells from the eval pad */
     bool hasDataSection_ = false;

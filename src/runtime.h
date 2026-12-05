@@ -878,6 +878,7 @@ long long  perl_regex_subst_e(PerlValue *str, const char *pattern, const char *f
                               PerlSubstEvalFn eval_fn, PerlArray *captures);
 PerlValue *perl_capture(long long n);
 PerlArray *perl_split_regex(const char *pattern, const char *flags, PerlValue *str, long long limit); /* D118 */
+PerlArray *perl_split_regex_pv(PerlValue *pat, const char *flags, PerlValue *str, long long limit); /* split /$pat/ */
 
 /* ── references ──────────────────────────────────────────────────────────── */
 PerlValue *perl_ref_scalar(PerlValue *v);
@@ -947,6 +948,10 @@ PerlValue *perl_call_named_sub_checked(const char *name, PerlArray *args, int ct
 /* D228: defined &NAME — true when a sub body is installed under that
    qualified name. Does not call it. */
 int        perl_sub_defined(const char *name);
+int        perl_sub_defined_sv(PerlValue *v);        /* D300 */
+void       perl_register_native_defined(const char *blob);   /* D300 */
+int        perl_sub_exists_sv(PerlValue *v);         /* D300 */
+void       perl_register_declared_subs(const char *blob);    /* D300 */
 /* D228: argument-less bareword. Calls the sub when one is installed
    under qual (BEGIN *NAME = sub), otherwise the bare word as a string. */
 PerlValue *perl_bareword_or_call(const char *name, const char *qual,

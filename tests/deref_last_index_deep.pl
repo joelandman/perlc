@@ -1,4 +1,4 @@
-D196: indirect array last-index — #$ref / $#{$ref}, deep coverage.
+# D196: indirect array last-index - $#$ref / $#{$ref}, deep coverage.
 my @flat = (1, 2, 3, 4, 5);
 my $flatref = \@flat;
 my @empty = ();
