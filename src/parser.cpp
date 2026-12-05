@@ -288,7 +288,68 @@ NodePtr Parser::parseProgram() {
         stmts.push_back(parseStmt());
     }
     for (auto &st : stmts) if (st) splitImplicitLimit(*st);
+    appendNativeWrappers(stmts);
     return makeBlock(std::move(stmts), 1);
+}
+
+/* D301: `\&NAME` of a native module function (POSIX::floor, an imported
+   List::Util max) needs a sub to point at. Remember the module function;
+   appendNativeWrappers defines the sub. */
+void Parser::noteNativeRef(const std::string &name) {
+    if (!nativeTarget_) return;
+    std::string q = name;
+    if (q.rfind("::", 0) == 0) q = "main" + q;
+    else if (q.find("::") == std::string::npos) q = currentPackage_ + "::" + q;
+    auto it = nativeTarget_->find(q);
+    if (it != nativeTarget_->end()) nativeWraps_.insert(it->second);
+}
+
+/* D301: one sub per native function taken as a code value, named
+   __PERLC_NATIVE__::M::f (codegen points \&M::f / \&Pkg::f and the
+   method table at it). A native call takes its arguments as written, so
+   the wrapper spells out $_[0].. for the usual counts and passes @_
+   beyond that. */
+static void collectUniversalCan(const Node &n, std::set<std::string> &out) {
+    if (n.kind == NK::Call && n.name == "UNIVERSAL::can" && n.args.size() > 1 &&
+        n.args[1] && n.args[1]->kind == NK::StringLit)
+        out.insert(n.args[1]->sval);
+    for (const Node *c : {n.left.get(), n.right.get(), n.cond.get(), n.body.get(),
+                          n.init.get(), n.step.get(), n.contBlock.get()})
+        if (c) collectUniversalCan(*c, out);
+    for (auto &a : n.args) if (a) collectUniversalCan(*a, out);
+    for (auto &b : n.branches) {
+        if (b.cond) collectUniversalCan(*b.cond, out);
+        if (b.body) collectUniversalCan(*b.body, out);
+    }
+}
+
+void Parser::appendNativeWrappers(NodeList &stmts) {
+    if (!nativeTarget_) return;
+    for (auto &st : stmts) if (st) collectUniversalCan(*st, canNames_);
+    for (auto &nm : canNames_)
+        for (auto &kv : *nativeTarget_) {
+            const std::string &k = kv.first;
+            if (k.size() > nm.size() + 2 && k.compare(k.size() - nm.size(), nm.size(), nm) == 0 &&
+                k.compare(k.size() - nm.size() - 2, 2, "::") == 0)
+                nativeWraps_.insert(kv.second);
+        }
+    if (nativeWraps_.empty()) return;
+    std::string src;
+    for (auto &f : nativeWraps_) {
+        src += "sub __PERLC_NATIVE__::" + f + " {\n";
+        for (int k = 0; k <= 3; k++) {
+            src += "    return " + f + "(";
+            for (int i = 0; i < k; i++) src += (i ? ", $_[" : "$_[") + std::to_string(i) + "]";
+            src += ") if @_ == " + std::to_string(k) + ";\n";
+        }
+        src += "    return " + f + "(@_);\n}\n";
+    }
+    Lexer lex(src);
+    Parser p(lex.tokenize());
+    p.setProtoMap(protoMap_);
+    auto prog = p.parseProgram();
+    for (auto &st : prog->args)
+        if (st && st->kind == NK::SubDef) stmts.push_back(std::move(st));
 }
 
 /* D125: `use MODULE ...` / `use PRAGMA ...` / `no PRAGMA ...` — the whole
@@ -3431,6 +3492,9 @@ NodePtr Parser::parseSubscript(NodePtr base, int line) {
                 std::string method = cur().text; advance();
                 auto n = std::make_unique<Node>(); n->kind = NK::MethodCall;
                 n->sval = method; n->left = std::move(base); n->line = line;
+                /* D301: `->can('NAME')` may return a native function */
+                if (method == "can" && check(TK::LPAREN) && peek(1).kind == TK::STRING)
+                    canNames_.insert(peek(1).text);
                 /* store caller package for SUPER dispatch */
                 if (method.substr(0, 7) == "SUPER::")
                     n->name = currentPackage_;
@@ -4320,6 +4384,7 @@ NodePtr Parser::parsePrimary() {
             std::string nm = cur().text; advance();
             /* D300: \&Pkg::name / \&name of an imported sub */
             if (const std::string *q = resolveImport(nm)) nm = *q;
+            noteNativeRef(nm);   /* D301 */
             /* D302: `\&name->(...)` is `\(&name->(...))` in perl: call
                name with the current @_, apply the arrow chain to the
                result, and take a reference to that */

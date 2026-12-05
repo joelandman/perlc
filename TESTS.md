@@ -287,9 +287,43 @@ host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
   counts a forward declaration (`sub NAME;`), for literal and runtime
   names (`perl_sub_exists_sv`, `perl_register_declared_subs`). A forward
   declaration no longer counts as defined in the runtime sub table.
-- Not covered: native functions are not code values, so `\&POSIX::floor`
-  and `P->can('max')` stay undef / false (D301).
+- Native functions as code values (`\&POSIX::floor`, `P->can('max')`)
+  were left to D301, below.
 Tests: `tests/d300_defined_sub_{smoke,deep}.pl`.
+
+**D301 (2026-12-05): native module functions as code values.**
+- **`\&POSIX::floor`, `\&max` after `use List::Util qw(max)`,
+  `P->can('max')`, `List::Util->can('sum')`** gave undef / false; perl
+  gives a code ref. A native function has no sub body, so the parser now
+  defines one for each native taken as a code value: a literal `\&NAME`,
+  or a name in a literal `->can('NAME')` / `UNIVERSAL::can(X, 'NAME')`.
+  The sub is `__PERLC_NATIVE__::M::f`. A native call takes its arguments
+  as written (`floor(@_)` would pass the count), so its body spells out
+  `$_[0]`.. for zero to three arguments and passes `@_` beyond that.
+  Codegen points `\&M::f` and `\&Pkg::f` at it when no compiled sub has
+  the name, and registers it in the method table as `M::f` and every
+  `Pkg::f` it was imported as (`g_nativeTarget`, main.cpp), so `can` and
+  `Pkg->f(...)` find it. `\&POSIX::floor == \&floor` holds.
+- **`return NATIVE(...)` in list context** (also as a sub's last
+  expression) evaluated the native in scalar context:
+  `sub f { return List::Util::uniq(@_) }` returned the count and
+  `fileparse` its first field. It now branches on the caller's context
+  (`emitNativeReturn`).
+- **`strftime($fmt, gmtime($t))`** passed `gmtime`'s scalar string, so the
+  result used the current date. `localtime` / `gmtime` arguments of a
+  native list function now spread.
+- **`UNIVERSAL::can(X, 'name')`** as a function was an undefined-sub
+  error.
+- Not covered: a native named only at run time (`\&{"POSIX::floor"}`,
+  `->can($name)`) gets no wrapper and stays undef. The `Pkg->max(1, 2)`
+  form does not print perl's "isn't numeric in subroutine entry" warning
+  for the invocant.
+Tests: `tests/d301_native_coderef_{smoke,deep}.pl`.
+
+**D305 (open, found 2026-12-05 by D301): File::Basename suffixes.**
+`fileparse` / `basename` match suffixes as literal strings and skip
+`qr//` suffixes. perl treats every suffix as a pattern
+(`fileparse($p, qr/\.[^.]*/)` gives `.txt`; perlc gives `""`).
 
 **D302-D304 (2026-12-05), found while testing D300.**
 - **D302: `\&name->(...)`** parsed as `(\&name)->(...)`. perl reads it as
@@ -1617,7 +1651,8 @@ eval STRING and eval-defined subs see outer `my`).
 
 | ID | Status | Notes |
 |----|--------|-------|
-| D301 | **open** (found 2026-12-05 by D300) | Native module functions are not code values: `\&POSIX::floor`, `\&max` after `use List::Util qw(max)`, and `P->can('max')` give undef / false in perlc; perl gives a code ref. `defined &` / `exists &` on them are right (D300). Needs a callable wrapper per native function. |
+| D305 | **open** (found 2026-12-05 by D301) | File::Basename `fileparse` / `basename` suffixes are literal strings; perl matches them as patterns, and `qr//` suffixes are skipped. See "D305" above. |
+| D301 | **FIXED 2026-12-05** | Native module functions as code values (`\&POSIX::floor`, `P->can('max')`), `return NATIVE(...)` in list context, `strftime($f, gmtime($t))`, `UNIVERSAL::can`. See "D301" above. |
 | D302 | **FIXED 2026-12-05** | `\&name->(...)` precedence, and file-scope `@_` passing `(0)`. See "D302-D304" above. |
 | D303 | **FIXED 2026-12-05** | Regex cache key overflow and long-pattern collisions. See "D302-D304" above. |
 | D304 | **FIXED 2026-12-05** | `split /$pat/` not interpolating; split's implicit LIMIT in list assignment; `undef` in `my (...)`. See "D302-D304" above. |

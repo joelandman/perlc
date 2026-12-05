@@ -777,6 +777,32 @@ static bool userShadowsNative(const std::string &nm) {
     return names.count(nm) != 0;
 }
 
+static std::string definedSubName(llvm::Module &mod, const std::string &name);
+
+/* D301: a call to a native module function (no compiled sub of that
+   name): POSIX::floor, an imported List::Util uniq */
+bool CodeGen::isNativeCall(const Node &n) {
+    if (n.kind != NK::Call || n.name.empty() || n.ival == 2) return false;
+    if (mod_->getFunction(subLLVMName(definedSubName(*mod_, n.name)))) return false;
+    std::string q = n.name;
+    if (q.rfind("::", 0) == 0) q = "main" + q;
+    else if (q.find("::") == std::string::npos)
+        q = (currentPackage_.empty() ? std::string("main") : currentPackage_) + "::" + q;
+    return nativeDefined_.count(q) != 0;
+}
+
+/* D301: the wrapper sub the parser defined for a native function named
+   `name` (qualified or in the current package), or null */
+llvm::Function *CodeGen::nativeWrapperFn(const std::string &name) {
+    std::string q = name;
+    if (q.rfind("::", 0) == 0) q = "main" + q;
+    else if (q.find("::") == std::string::npos)
+        q = (currentPackage_.empty() ? std::string("main") : currentPackage_) + "::" + q;
+    auto it = nativeTarget_.find(q);
+    if (it == nativeTarget_.end()) return nullptr;
+    return mod_->getFunction(subLLVMName("__PERLC_NATIVE__::" + it->second));
+}
+
 static std::string definedSubName(llvm::Module &mod, const std::string &name) {
     if (mod.getFunction(subLLVMName(name))) return name;
     if (name.rfind("main::", 0) == 0) {
@@ -9533,6 +9559,13 @@ void CodeGen::compile(const Node &program, const std::string &modName,
             Value *key = builder_.CreateGlobalStringPtr(al.first);
             callRT("perl_register_method", {key, fn});
         }
+        /* D301: a native function's wrapper is M::f and every Pkg::f it
+           was imported as (`can`, method calls, \&{"name"}) */
+        for (auto &kv : nativeTarget_) {
+            auto *fn = mod_->getFunction(subLLVMName("__PERLC_NATIVE__::" + kv.second));
+            if (!fn) continue;
+            callRT("perl_register_method", {builder_.CreateGlobalStringPtr(kv.first), fn});
+        }
         /* D300: native module subs for a runtime-name `defined &{...}` */
         if (dynamicCodeRef_ && !nativeDefined_.empty()) {
             std::string blob;
@@ -14206,6 +14239,8 @@ Value *CodeGen::emitBlockLast(const Node &n) {
                 } else {
                     result = callRT("perl_array_to_list_return", {av});
                 }
+            } else if (currentSubNeedsWantarray_ && isNativeCall(le)) {
+                result = emitNativeReturn(le);   /* D301 */
             } else {
                 /* D87: last expr inherits caller's wantarray (return f()) */
                 int savedCtx = callCtx_;
@@ -14290,6 +14325,8 @@ Value *CodeGen::emitBlockLast(const Node &n) {
                 Value *ctx = callRT("perl_current_wantarray_ctx", {});
                 Value *isList = builder_.CreateICmpEQ(ctx, ConstantInt::get(i32Ty, 1));
                 result = pickByCtx(isList, listResult, perlUndef());
+            } else if (isNativeCall(*work->left)) {
+                result = emitNativeReturn(*work->left);   /* D301 */
             } else {
                 int savedCtx = callCtx_;
                 callCtx_ = -1; /* D87: return EXPR inherits caller context */
@@ -14488,6 +14525,47 @@ Value *CodeGen::emitSliceCells(const Node &n) {
                                     ConstantInt::get(Type::getInt32Ty(ctx_), n.line)});
     callRT("perl_array_free", {keys});
     return cells;
+}
+
+/* D301: `return NATIVE(...)` — the native's list result in list context
+   (uniq, fileparse), its scalar form otherwise. Only one branch runs;
+   each hands over an owned value. */
+Value *CodeGen::emitNativeReturn(const Node &call) {
+    auto *i32Ty = Type::getInt32Ty(ctx_);
+    Value *ctx = callRT("perl_current_wantarray_ctx", {});
+    Value *isList = builder_.CreateICmpEQ(ctx, ConstantInt::get(i32Ty, 1));
+    Function *fn = builder_.GetInsertBlock()->getParent();
+    auto *listBB = BasicBlock::Create(ctx_, "natret.list", fn);
+    auto *scalBB = BasicBlock::Create(ctx_, "natret.scalar", fn);
+    auto *joinBB = BasicBlock::Create(ctx_, "natret.join", fn);
+    builder_.CreateCondBr(isList, listBB, scalBB);
+    builder_.SetInsertPoint(listBB);
+    int savedCtx = callCtx_;
+    callCtx_ = 1;
+    Value *av = emitArrayPtr(call);
+    if (!av) {
+        av = callRT("perl_array_new", {});
+        Value *one = emitExpr(call);
+        callRT("perl_array_push", {av, one});
+        freeIfOwned(one);
+    }
+    av = ownListArray(av);
+    Value *lv = callRT("perl_array_to_list_return", {av});
+    auto *listEnd = builder_.GetInsertBlock();
+    builder_.CreateBr(joinBB);
+    builder_.SetInsertPoint(scalBB);
+    callCtx_ = -1;
+    Value *sv = emitExpr(call);
+    if (!isOwnedTemp(sv)) sv = callRT("perl_clone", {sv});
+    callCtx_ = savedCtx;
+    auto *scalEnd = builder_.GetInsertBlock();
+    builder_.CreateBr(joinBB);
+    builder_.SetInsertPoint(joinBB);
+    auto *phi = builder_.CreatePHI(perlPtrTy_, 2);
+    phi->addIncoming(lv, listEnd);
+    phi->addIncoming(sv, scalEnd);
+    /* the same owned value either way; the call marks it owned */
+    return pickByCtx(ConstantInt::getTrue(ctx_), phi, phi);
 }
 
 Value *CodeGen::pickByCtx(Value *isList, Value *listResult, Value *scalarResult) {
@@ -16678,6 +16756,8 @@ void CodeGen::emitStmtInner(const Node &n) {
             Value *ctx = callRT("perl_current_wantarray_ctx", {});
             Value *isList = builder_.CreateICmpEQ(ctx, ConstantInt::get(i32Ty, 1));
             v = pickByCtx(isList, listResult, perlUndef());
+            } else if (isNativeCall(*n.left)) {
+                v = emitNativeReturn(*n.left);
             } else {
                 int savedCtx = callCtx_;
                 callCtx_ = -1; /* D87: return EXPR inherits caller context */
@@ -22310,7 +22390,13 @@ Value *CodeGen::emitExpr(const Node &n) {
         }
         std::string subName = definedSubName(*mod_, n.name);
         auto *subFn = mod_->getFunction(subLLVMName(subName));
-        if (!subFn) return perlUndef();
+        if (!subFn) {
+            /* D301: a native module function's wrapper sub */
+            if (auto *w = nativeWrapperFn(n.name))
+                return callRT("perl_make_code_ref",
+                              {ConstantExpr::getPointerCast(w, PointerType::getUnqual(ctx_))});
+            return perlUndef();
+        }
         Value *fnPtr = ConstantExpr::getPointerCast(subFn, PointerType::getUnqual(ctx_));
 
         /* Sub-task 2: scan the sub body for shared scalars in scope.
@@ -24349,7 +24435,10 @@ Value *CodeGen::emitCall(const Node &n) {
             NK k = arg->kind;
             bool listy = k == NK::ArrayVar || k == NK::DerefArray || k == NK::HashVar ||
                          k == NK::ArraySlice || k == NK::HashSlice ||
-                         (k == NK::PostfixDeref && arg->sval == "all_array");
+                         (k == NK::PostfixDeref && arg->sval == "all_array") ||
+                         /* strftime($fmt, gmtime($t)) */
+                         ((k == NK::LocaltimeFunc || k == NK::GmtimeFunc) &&
+                          arg->sval != "scalar_ctx");
             if (listy)
                 if (Value *sub = emitArrayPtr(*arg)) { extendFromList(av, sub); continue; }
             pushExprValue(av, *arg);
@@ -25914,6 +26003,14 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *a = n.args.size() > 0 ? emitExpr(*n.args[0]) : perlUndef();
         Value *b = n.args.size() > 1 ? emitExpr(*n.args[1]) : perlUndef();
         return callRT("perl_isa_check", {a, b});
+    }
+    if (n.name == "UNIVERSAL::can") {
+        Value *a = n.args.size() > 0 ? emitExpr(*n.args[0]) : perlUndef();
+        Value *b = n.args.size() > 1 ? emitExpr(*n.args[1]) : perlUndef();
+        Value *r = callRT("perl_can_check", {a, b});
+        freeIfOwned(a);
+        freeIfOwned(b);
+        return r;
     }
     if (n.name == "DBI::connect") {
         Value *dsn  = n.args.size() > 0 ? emitExpr(*n.args[0]) : perlUndef();

@@ -67,6 +67,8 @@ public:
     }
     /* D300: "M::f" / "Pkg::f" names of native module subs (main.cpp) */
     void setNativeDefined(const std::set<std::string> *s) { nativeDefined_ = s; }
+    /* D301: g_nativeDefined name -> module function (main.cpp) */
+    void setNativeTarget(const std::map<std::string, std::string> *m) { nativeTarget_ = m; }
     void setImportMap(std::map<std::string, std::map<std::string,std::string>> m) { importMap_ = std::move(m); }
     void setConstMap(std::map<std::string, NodePtr> m)      { constMap_  = std::move(m); }
     /* Native modules with `&` prototypes (Try::Tiny, List::MoreUtils)
@@ -123,6 +125,11 @@ private:
     int                             anonCount_       = 0; /* D10: per-parse anon sub ids */
     std::map<std::string,std::map<std::string,std::string>> importMap_;  /* pkg → (short → qualified call names) */
     const std::set<std::string> *nativeDefined_ = nullptr;  /* D300: see main.cpp g_nativeDefined */
+    const std::map<std::string, std::string> *nativeTarget_ = nullptr;  /* D301 */
+    std::set<std::string> nativeWraps_;   /* D301: module functions taken as code values */
+    std::set<std::string> canNames_;      /* D301: literal `->can('NAME')` names */
+    void noteNativeRef(const std::string &name);
+    void appendNativeWrappers(NodeList &stmts);
     std::map<std::string,NodePtr>     constMap_;   /* constant name → parsed AST */
     std::map<std::string,std::string> protoMap_;   /* sub name → prototype string */
     bool noSemi_ = false;        /* D299f: the last statement ended without `;` mid-block */

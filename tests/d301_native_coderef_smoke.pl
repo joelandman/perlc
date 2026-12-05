@@ -1,0 +1,27 @@
+# D301: native module functions as code values - \&POSIX::floor, \&max, ->can
+use strict; use warnings;
+use POSIX ();
+use List::Util qw(max sum first);
+use Scalar::Util qw(blessed);
+my $f = \&POSIX::floor;
+print ref($f), " ", $f->(2.7), " ", &$f(-1.5), "\n";
+print "same\n" if \&POSIX::floor == \&POSIX::floor;
+my $m = \&max;
+print $m->(3, 9, 4), " ", $m->(1..10), " ", $m->(5), "\n";
+my @fs = (\&sum, \&max, \&List::Util::min);
+print join(",", map { $_->(4, 2, 8) } @fs), "\n";
+print defined(&$f) ? "def\n" : "undef\n";
+my $c = main->can('max');
+print $c ? $c->(1, 7, 2) : "nocan", "\n";
+my $c2 = List::Util->can('sum');
+print $c2->(1, 2, 3), "\n";
+print main->can('nosuch') ? "yes\n" : "no\n";
+my $b = \&blessed;
+print $b->(bless {}, 'Foo'), "\n";
+print defined($b->([])) ? "d\n" : "u\n";
+package P;
+use List::Util qw(min);
+print P->can('min')->(5, 3, 4), "\n";
+my $r = \&min;
+print $r->(9, 8), "\n";
+print UNIVERSAL::can('P', 'min') ? "ucan\n" : "nouc\n";

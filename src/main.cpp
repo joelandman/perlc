@@ -510,6 +510,9 @@ static std::map<std::string, std::vector<Token>> g_constTokens;
    native_subs.h), and "Pkg::f" for every native function imported into
    Pkg. Filled by inlineModules; the parser and the runtime read it. */
 static std::set<std::string> g_nativeDefined;
+/* D301: each g_nativeDefined name -> the module function it is ("P::max"
+   -> "List::Util::max"), for the code-value wrappers */
+static std::map<std::string, std::string> g_nativeTarget;
 
 static const PerlcNativeSubs *nativeSubsFor(const std::string &mod) {
     for (const auto &r : perlc_native_subs)
@@ -553,7 +556,10 @@ static void recordNativeUse(const std::string &pkg, const std::string &mod,
     const PerlcNativeSubs *r = nativeSubsFor(mod);
     if (!r) return;
     std::set<std::string> subs = splitWords(r->subs);
-    for (auto &f : subs) g_nativeDefined.insert(mod + "::" + f);
+    for (auto &f : subs) {
+        g_nativeDefined.insert(mod + "::" + f);
+        g_nativeTarget[mod + "::" + f] = mod + "::" + f;
+    }
     if (emptyImportList) return;
     std::vector<std::string> names;
     auto addWords = [&](const std::string &ws) {
@@ -576,7 +582,10 @@ static void recordNativeUse(const std::string &pkg, const std::string &mod,
     }
     for (auto n : names) {
         if (!n.empty() && n[0] == '&') n = n.substr(1);
-        if (subs.count(n)) g_nativeDefined.insert(pkg + "::" + n);
+        if (subs.count(n)) {
+            g_nativeDefined.insert(pkg + "::" + n);
+            g_nativeTarget[pkg + "::" + n] = mod + "::" + n;
+        }
     }
 }
 
@@ -2858,6 +2867,7 @@ int main(int argc, char **argv) {
         }
         parser.setImportMap(std::move(importMap));
         parser.setNativeDefined(&g_nativeDefined);
+        parser.setNativeTarget(&g_nativeTarget);
         parser.setConstMap(std::move(constMap));
         /* D128: parse errors keep the legacy main-script format only when
            the erroring token belongs to the main file; tokens tagged with
@@ -2891,6 +2901,7 @@ int main(int argc, char **argv) {
         cg.setIncDirs(g_extraLibDirs);
         cg.setImportAliases(parser.importAliases());
         cg.setNativeDefined(g_nativeDefined);
+        cg.setNativeTarget(g_nativeTarget);
         cg.setRequiredModules(std::vector<std::string>(loaded.begin(), loaded.end()));
         cg.compile(*ast, inputFile, doLib, evalLib);
 
