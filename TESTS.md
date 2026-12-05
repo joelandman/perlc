@@ -320,10 +320,25 @@ Tests: `tests/d300_defined_sub_{smoke,deep}.pl`.
   for the invocant.
 Tests: `tests/d301_native_coderef_{smoke,deep}.pl`.
 
-**D305 (open, found 2026-12-05 by D301): File::Basename suffixes.**
-`fileparse` / `basename` match suffixes as literal strings and skip
-`qr//` suffixes. perl treats every suffix as a pattern
-(`fileparse($p, qr/\.[^.]*/)` gives `.txt`; perlc gives `""`).
+**D305 (2026-12-05, found by D301): File::Basename suffixes.**
+- **`fileparse` suffixes are patterns.** perl matches each suffix as
+  `(SUFFIX)$` under `/s`. perlc compared literal strings and skipped
+  `qr//` suffixes, so `fileparse($p, qr/\.[^.]*/)` gave an empty suffix
+  and `'\.c'` never matched. `fb_strip_suffixes` now compiles each one
+  (a `qr//` as its `(?^...)` string).
+- **Every suffix is tried**, in order, each against what the earlier ones
+  left, and each match is prepended to the suffix: `fileparse($f, ".gz",
+  ".tar")` gives `.tar.gz`. perlc stopped at the first match.
+- **Suffixes given as an array** (`fileparse($f, @exts)`, `@$r`, slices)
+  passed the element count. They now spread, for `fileparse` in both
+  contexts and for `basename`.
+- **`basename`** (literal suffixes, as perl's `\Q...\E`): a name that is
+  only the suffix keeps it (`basename("/a/.pl", ".pl")` is `.pl`), and
+  `basename("/")` is `/`.
+- The suffix array is now freed.
+- Not covered: a suffix that is not a valid pattern dies in perl; perlc
+  skips it.
+Tests: `tests/d305_basename_suffix_{smoke,deep}.pl`.
 
 **D302-D304 (2026-12-05), found while testing D300.**
 - **D302: `\&name->(...)`** parsed as `(\&name)->(...)`. perl reads it as
@@ -1651,7 +1666,7 @@ eval STRING and eval-defined subs see outer `my`).
 
 | ID | Status | Notes |
 |----|--------|-------|
-| D305 | **open** (found 2026-12-05 by D301) | File::Basename `fileparse` / `basename` suffixes are literal strings; perl matches them as patterns, and `qr//` suffixes are skipped. See "D305" above. |
+| D305 | **FIXED 2026-12-05** | File::Basename suffixes: `fileparse` matches them as patterns (and `qr//`), every suffix is tried, array arguments spread, `basename` edge cases. See "D305" above. |
 | D301 | **FIXED 2026-12-05** | Native module functions as code values (`\&POSIX::floor`, `P->can('max')`), `return NATIVE(...)` in list context, `strftime($f, gmtime($t))`, `UNIVERSAL::can`. See "D301" above. |
 | D302 | **FIXED 2026-12-05** | `\&name->(...)` precedence, and file-scope `@_` passing `(0)`. See "D302-D304" above. |
 | D303 | **FIXED 2026-12-05** | Regex cache key overflow and long-pattern collisions. See "D302-D304" above. |

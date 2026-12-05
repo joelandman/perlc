@@ -437,6 +437,7 @@ private:
     llvm::Function *nativeWrapperFn(const std::string &name);
     bool isNativeCall(const Node &n);
     llvm::Value *emitNativeReturn(const Node &call);
+    void pushSuffixArgs(llvm::Value *av, const Node &n);
     std::vector<std::string> requiredModules_;
     bool asEvalPad_ = false;    /* --eval-lib: bind outer `my` cells from the eval pad */
     bool hasDataSection_ = false;

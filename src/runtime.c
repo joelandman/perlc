@@ -19276,31 +19276,79 @@ static char *fb_strip_trailing_slashes(const char *path) {
     return out;
 }
 
-/* Strips the first matching suffix (if any) from `name` in place. */
-static void fb_strip_suffix(char *name, PerlArray *suffixes, char **outSuffix) {
-    if (outSuffix) *outSuffix = strdup("");
-    if (!suffixes) return;
-    size_t nlen = strlen(name);
+/* D305: File::Basename's suffix loop. Every suffix is tried in order
+   against what is left of `name`: fileparse matches each as the pattern
+   `(SUFFIX)$` under /s (a qr// suffix as its (?^...) string), basename
+   as a literal (it passes \Q...\E). Each match is removed and its text
+   prepended to the tail. Returns the tail (malloc'd). */
+static char *fb_strip_suffixes(char *name, PerlArray *suffixes, int asPattern) {
+    char *tail = strdup("");
+    if (!suffixes) return tail;
     for (long long i = 0; i < suffixes->len; i++) {
-        if (suffixes->elems[i]->tag != PERL_STRING) continue; /* qr// unsupported */
-        const char *suf = perl_to_string(suffixes->elems[i]);
-        size_t slen = strlen(suf);
-        if (slen > 0 && slen <= nlen && strcmp(name + nlen - slen, suf) == 0) {
-            if (outSuffix) { free(*outSuffix); *outSuffix = strdup(suf); }
-            name[nlen - slen] = '\0';
-            return;
+        char *suf = perl_to_string_dup(suffixes->elems[i]);
+        if (!suf) continue;
+        size_t nlen = strlen(name), slen = strlen(suf);
+        size_t cut = 0, cutEnd = 0, gs = 0, ge = 0;
+        int hit = 0;
+        if (!asPattern) {
+            if (slen > 0 && slen <= nlen && memcmp(name + nlen - slen, suf, slen) == 0) {
+                cut = gs = nlen - slen; cutEnd = ge = nlen; hit = 1;
+            }
+        } else {
+            char *pat = malloc(slen + 4);
+            memcpy(pat, "(", 1); memcpy(pat + 1, suf, slen); memcpy(pat + 1 + slen, ")$", 3);
+            pcre2_code *re = regex_compile_cached(pat, "s");
+            free(pat);
+            if (re) {
+                pcre2_match_data *md = pcre2_match_data_create_from_pattern(re, NULL);
+                int rc = pcre2_match(re, (PCRE2_SPTR)name, nlen, 0, 0, md, NULL);
+                if (rc > 1) {
+                    PCRE2_SIZE *ov = pcre2_get_ovector_pointer(md);
+                    cut = ov[0]; cutEnd = ov[1]; gs = ov[2]; ge = ov[3]; hit = 1;
+                }
+                pcre2_match_data_free(md);
+            }
         }
+        if (hit) {
+            size_t glen = ge - gs, tlen = strlen(tail);
+            char *nt = malloc(glen + tlen + 1);
+            memcpy(nt, name + gs, glen); memcpy(nt + glen, tail, tlen + 1);
+            free(tail); tail = nt;
+            memmove(name + cut, name + cutEnd, nlen - cutEnd + 1);
+        }
+        free(suf);
+    }
+    return tail;
+}
+
+/* fileparse's Unix split: directory part (with its slash, "./" if none)
+   and the rest */
+static void fb_split(const char *path, char **dir, char **name) {
+    const char *slash = strrchr(path, '/');
+    if (slash) {
+        size_t dlen = (size_t)(slash - path) + 1;
+        *dir = malloc(dlen + 1);
+        memcpy(*dir, path, dlen); (*dir)[dlen] = '\0';
+        *name = strdup(slash + 1);
+    } else {
+        *dir = strdup("./");
+        *name = strdup(path);
     }
 }
 
+/* Consumes `suffixes`. */
 PerlValue *perl_basename(PerlValue *pathPV, PerlArray *suffixes) {
     char *path = perl_to_string_dup(pathPV);
     char *stripped = fb_strip_trailing_slashes(path);
-    char *slash = strrchr(stripped, '/');
-    char *base = strdup(slash ? slash + 1 : stripped);
-    fb_strip_suffix(base, suffixes, NULL);
-    PerlValue *r = perl_alloc_string(base);
-    free(path); free(stripped); free(base);
+    char *dir, *base;
+    fb_split(stripped, &dir, &base);
+    char *tail = fb_strip_suffixes(base, suffixes, 0);
+    const char *out = base;
+    if (*tail && !*base) out = tail;     /* only the suffix was left */
+    if (!*out) out = dir;                /* "/" */
+    PerlValue *r = perl_alloc_string(out);
+    free(path); free(stripped); free(dir); free(base); free(tail);
+    if (suffixes) perl_array_free(suffixes);
     return r;
 }
 
@@ -19321,21 +19369,13 @@ PerlValue *perl_dirname(PerlValue *pathPV) {
     return r;
 }
 
+/* Consumes `suffixes`. */
 PerlArray *perl_fileparse(PerlValue *pathPV, PerlArray *suffixes) {
     char *path = perl_to_string_dup(pathPV);
-    char *slash = strrchr(path, '/');
     char *dirpart, *namepart;
-    if (slash) {
-        size_t dlen = (size_t)(slash - path) + 1; /* keep the slash */
-        dirpart = malloc(dlen + 1);
-        memcpy(dirpart, path, dlen); dirpart[dlen] = '\0';
-        namepart = strdup(slash + 1);
-    } else {
-        dirpart = strdup("./");
-        namepart = strdup(path);
-    }
-    char *suffix = NULL;
-    fb_strip_suffix(namepart, suffixes, &suffix);
+    fb_split(path, &dirpart, &namepart);
+    char *suffix = fb_strip_suffixes(namepart, suffixes, 1);
+    if (suffixes) perl_array_free(suffixes);
 
     PerlArray *result = perl_array_new();
     PerlValue *n = perl_alloc_string(namepart); perl_array_push(result, n); perl_free(n);

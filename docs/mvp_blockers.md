@@ -32,7 +32,7 @@ and the option analysis below are kept as the history of that decision.
 
 ## Gate (2026-11-30)
 
-`make test-all` = **951 PASS / 0 FAIL** (2026-12-05), then `D271_OK`,
+`make test-all` = **953 PASS / 0 FAIL** (2026-12-05), then `D271_OK`,
 `D276_OK`, `D259_OK`, `USE_IF_WARN_OK`. #1/#6 closed by design (see the
 decision at the top). #2 and #5 closed (D299h). #4 closed (D299i: `use if`
 conditions, see `docs/use_if.md`). #8 landed. #7, #9, #10 are documented

@@ -4906,8 +4906,7 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         (n.name == "File::Basename::fileparse" || n.name == "fileparse")) {
         Value *path = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
         Value *suf = callRT("perl_array_new", {});
-        for (size_t k = 1; k < n.args.size(); k++)
-            pushExprValue(suf, *n.args[k]);
+        pushSuffixArgs(suf, n);   /* D305 */
         return callRT("perl_fileparse", {path, suf});
     }
     /* File::Spec::splitpath in list context: (volume, directories, file).
@@ -14566,6 +14565,20 @@ Value *CodeGen::emitNativeReturn(const Node &call) {
     phi->addIncoming(sv, scalEnd);
     /* the same owned value either way; the call marks it owned */
     return pickByCtx(ConstantInt::getTrue(ctx_), phi, phi);
+}
+
+/* D305: File::Basename's suffix arguments (n.args[1..]) — an array or
+   slice spreads into its elements */
+void CodeGen::pushSuffixArgs(Value *av, const Node &n) {
+    for (size_t k = 1; k < n.args.size(); k++) {
+        const Node &a = *n.args[k];
+        bool listy = a.kind == NK::ArrayVar || a.kind == NK::DerefArray ||
+                     a.kind == NK::ArraySlice ||
+                     (a.kind == NK::PostfixDeref && a.sval == "all_array");
+        if (listy)
+            if (Value *sub = emitArrayPtr(a)) { extendFromList(av, sub); continue; }
+        pushExprValue(av, a);
+    }
 }
 
 Value *CodeGen::pickByCtx(Value *isList, Value *listResult, Value *scalarResult) {
@@ -24781,8 +24794,7 @@ Value *CodeGen::emitCall(const Node &n) {
     if (n.name == "File::Basename::basename" || n.name == "basename") {
         Value *path = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
         Value *suf = callRT("perl_array_new", {});
-        for (size_t k = 1; k < n.args.size(); k++)
-            pushExprValue(suf, *n.args[k]);
+        pushSuffixArgs(suf, n);   /* D305 */
         return callRT("perl_basename", {path, suf});
     }
     if (n.name == "File::Basename::dirname" || n.name == "dirname") {
@@ -24795,8 +24807,7 @@ Value *CodeGen::emitCall(const Node &n) {
            above and never reaches here. */
         Value *path = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
         Value *suf = callRT("perl_array_new", {});
-        for (size_t k = 1; k < n.args.size(); k++)
-            pushExprValue(suf, *n.args[k]);
+        pushSuffixArgs(suf, n);   /* D305 */
         Value *arr = callRT("perl_fileparse", {path, suf});
         Value *elem = callRT("perl_array_get_ref", {arr, ConstantInt::get(Type::getInt64Ty(ctx_), 0)});
         Value *cloned = callRT("perl_clone", {elem});
