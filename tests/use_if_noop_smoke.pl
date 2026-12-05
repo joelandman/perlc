@@ -8,7 +8,7 @@ use warnings;
 # (importing when the condition is false) that the positive-path test above
 # would not catch on its own.
 use if 0,  "E::IfFlag";
-use unless 1, "E::UnlessFlag";
+use if !1, "E::UnlessFlag";   # perl has no unless.pm; see TESTS.md
 
 print "if_enabled=",  (defined(&enabled)  ? enabled()  : "absent"), "\n";
 print "unless_val=",  (defined(&val)      ? val()      : "absent"), "\n";

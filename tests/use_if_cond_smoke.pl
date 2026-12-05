@@ -11,7 +11,7 @@ use warnings;
 # `use if` imports when the condition is TRUE; `use unless` imports when the
 # condition is FALSE. Both must import here.
 use if 1,  "E::IfFlag";
-use unless 0, "E::UnlessFlag";
+use if !0, "E::UnlessFlag";   # perl has no unless.pm; see TESTS.md
 
 print "if_enabled=",  enabled(),  "\n";
 print "unless_val=",  val(),      "\n";

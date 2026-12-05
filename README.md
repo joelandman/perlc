@@ -76,8 +76,8 @@ A passing run ends with:
 
 ```text
 === Summary ===
-Total compared: 931
-PASS: 931
+Total compared: 935
+PASS: 935
 FAIL: 0
 All compared tests match perl output (within tolerance where applicable).
 ```
@@ -434,7 +434,7 @@ explicit level, e.g. `./perlc bench/nb.pl -O3 -o nb_opt3`.
 
 **File::Basename** (2026-09-09): `basename`, `dirname`, `fileparse` (both list- and scalar-context forms), including `qr//` suffix patterns.
 
-**Note**: Many pure-Perl CPAN modules work (Exporter `@EXPORT`/`@EXPORT_OK`/`%EXPORT_TAGS`, `use if`, `no Module` are implemented); complex modules can still hit parser gaps. POD (`=pod`/`=head1`…`=cut`) is skipped by the lexer.
+**Note**: Many pure-Perl CPAN modules work (Exporter `@EXPORT`/`@EXPORT_OK`/`%EXPORT_TAGS`, `use if` (see `docs/use_if.md`), `no Module` are implemented); complex modules can still hit parser gaps. POD (`=pod`/`=head1`…`=cut`) is skipped by the lexer.
 
 **eval/exceptions**: `eval { BLOCK }` — catches `die`, sets `$@`; uses `jmp_buf` alloca + `setjmp` in calling frame; `$@` is stable PerlValue* from runtime. String `eval EXPR`: constant strings without new subs are inlined (outer `my` visible); dynamic strings and strings that define subs compile via `--eval-lib`/`dlopen` with an eval pad so the caller's `my` cells are aliased.
 
@@ -478,7 +478,7 @@ explicit level, e.g. `./perlc bench/nb.pl -O3 -o nb_opt3`.
 
 ## Known Limitations
 
-Current as of 2026-12-01. The open-item ledger is TESTS.md ("Open"); the
+Current as of 2026-12-05. The open-item ledger is TESTS.md ("Open"); the
 fixed-defect write-ups live there too.
 
 - `tie` works for scalars, arrays, hashes, and filehandles.
@@ -497,6 +497,12 @@ fixed-defect write-ups live there too.
   is the design, not a gap to close: a binary that reaches one needs
   perlc, clang-22, `/bin/sh`, and a writable `/tmp` on the target.
   Constant-string evals compile into the binary.
+- `use if COND, MODULE` decides COND when perlc compiles, as perl does at
+  BEGIN time. Platform and version tests (`$^O`, `$]`, `$^V`, `%Config`),
+  constants, `defined &sub`, and `eval { require M }` give perl's answer.
+  `$ENV{...}` and file tests (`-e` ...) are read on the build machine and
+  frozen into the binary. Anything else (`$Pkg::VERSION`, `-t`, a call)
+  makes perlc warn and treat COND as false. Details: `docs/use_if.md`.
 - `format`/`write` is supported only for formats declared in the source.
   A format declared inside an `eval` string is not.
 - XS: the DynaLoader-compatible FFI loads perlc-compiled modules and

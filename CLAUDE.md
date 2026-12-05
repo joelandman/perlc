@@ -11,9 +11,9 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
                                        runtime.c
 ```
 
-## Open (2026-12-03)
+## Open (2026-12-05)
 
-`make test-all` is 931/931 (and `make test-opt2` 931/931), then `D271_OK`, `D276_OK`, and `D259_OK`
+`make test-all` is 935/935 (and `make test-opt2` 935/935), then `D271_OK`, `D276_OK`, `D259_OK`, and `USE_IF_WARN_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
@@ -54,7 +54,9 @@ package scalars, Encode aliases), and D299d (run-time warnings under `use
 warnings`), and D299e/D299f (more categories, FATAL, compile-time
 `void`/`redefine`), and D299g (`$_` through called subs, user subs over
 native names, the rest of List::Util), and D299h (format/write, rand,
-string ranges, piped opens, Getopt::Long::Parser). Still open:
+string ranges, piped opens, Getopt::Long::Parser), and D299i (2026-12-05:
+`use if` conditions evaluated at compile time, closing MVP blocker #4;
+no MVP blocker is open). Still open:
 
 - Warnings not covered, a decision (2026-12-04): compile-time categories
   other than `void` and `redefine` (`once`, `syntax`, `parenthesis`, `qw`,
@@ -63,6 +65,15 @@ string ranges, piped opens, Getopt::Long::Parser). Still open:
   recursion, FATAL (D299e), void, redefine (D299f). Do not start the
   others unless asked; `once` would misfire on names perlc's native
   modules define.
+- Not open, a design note (D299i): `use if COND, M => ARGS` / `no if` is
+  decided in `inlineModules` (`src/main.cpp`) by `UseIfFolder`, which
+  evaluates COND at compile time (perl's BEGIN timing) and rewrites the
+  statement to `use M ARGS;` or removes it, before the parser sees it.
+  Exact: `$^O $] $^V`, `$Config{K}`, `use constant` values
+  (`g_constTokens`), `defined &sub` (earlier in the file), `eval { require
+  M }`. Frozen from the build machine: `$ENV{..}`, file tests. Anything else
+  warns and counts as false. The user-facing contract is `docs/use_if.md`;
+  keep it in step with the code. Open: D300 (`defined &Pkg::imported`).
 - Not open, a design note (D299h): `format NAME =` compiles to the sub
   `PKG::__PERLC_FORMAT__NAME` (one `formline` call per picture line; the
   lexer passes the raw body as `FORMAT_BODY`). `perl_formline` and
@@ -1727,6 +1738,7 @@ plus `__WARN__`/`__DIE__`); `$?`; Math::BigInt; threads + threads::shared.
 | `THREADS_SHARED_ATOMIC.md` | Shared-scalar atomic memory model (landed) |
 | `SHARED_ARRAY_HASH_ATOMIC_DESIGN.md` | Lock-free shared array/hash ops — design draft; correctness landed with mutexes (D297), lock-free is an optimization |
 | `docs/mvp_blockers.md` | **Authoritative MVP blockers list (#1–#10)** — the work to complete before MVP. Re-verified against the live tree. |
+| `docs/use_if.md` | `use if` / `no if`: what perlc evaluates at compile time, what is frozen from the build machine, and the differences from perl |
 | `docs/optimization_findings_2026-11-04.md` | Perf round 1: methodology, O-matrix, profiles, item 1/3/4 landings |
 | `docs/optimization_findings_2026-11-04_round2.md` | Perf round 2: root causes E1–E6, measured experiments, landing queue |
 | `docs/optimization_findings_2026-11-05_landing.md` | The landing record: stages 38–42, E3/-flto, current headline numbers, open follow-ups |

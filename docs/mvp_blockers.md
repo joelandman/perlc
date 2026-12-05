@@ -22,7 +22,7 @@ and the option analysis below are kept as the history of that decision.
 | 1 | Generated binary is not self-contained (**closed: by design, 2026-11-30**) | Portability | A perlc binary re-invokes the compiler at runtime for `do FILE`, string `eval EXPR`, and dynamic XS: it bakes `PERLC_SELF_PATH` into the linked binary (`main.cpp:1769`) and calls `system("$PERLC --do-lib …")` then `dlopen`s (`runtime.c:909`). Requires perlc + clang-22 + `/bin/sh` + writable `/tmp` on the target. | Critical | Central to "stand alone MVP" — the output is not a standalone native binary. | Decide scope. **Recommended (a): restrict runtime do/eval to compile-time-only** (error if not statically resolvable) — the only low-risk way to ship a self-contained binary (see #1/#6 decision note). (b) bundle a static eval path (embeds a compiler; biggest lift). (c) document "needs toolchain at runtime" + content-addressed `.so` cache — stopgap. Until decided, any do/eval script is not deployable. |
 | 2 | Correctness-gate failures (**closed 2026-12-04**) | Defect | `make test-all` is 931/931 (and `test-opt2`), the mandatory pre-commit gate. | — | TESTS.md scoreboard. | Keep green. |
 | 3 | Module availability for offline/standalone use | Ecosystem | **Resolved (2026-11-16).** 0/31 real scripts fail on missing modules now — the high-frequency core modules are natively implemented and functional at runtime (see writeup below). Standalone MVP no longer needs host Pod::/Archive::/Encode:: modules present. | High | `tests/realworld/` live survey (compile-only) + dedicated runtime tests (`d227`/`d247`/`d257`/`d258`/`d260`/`d251`). | Native path adds opt-in override via `PERLC_NATIVE_OVERRIDE=0` — a user `.pm` in @INC then beats the built-in stub for `require` (see `docs/do-eval-options.md`). Remaining realworld failures are *parser-exporter fidelity* in a few complex host modules, not module availability. |
-| 4 | Exporter / `import()` full semantics | Missing feature | `%EXPORT_TAGS` / `:tag` / `:all` / `:OK` are implemented, but full `import()` lifecycle, default `@EXPORT`, and conditional imports are only partially there — the documented ceiling on "arbitrary pure-Perl modules just work." | High | README/CLAUDE.md "Known Limitations"; `MVP_ROADMAP.md` historically flagged as the real ceiling. | Audit `import()` in `main.cpp`; cover `@EXPORT` + caller-namespace injection end-to-end before claiming general-CPAN support. |
+| 4 | Exporter / `import()` full semantics (**closed 2026-12-05, D299i**) | Verified | `%EXPORT_TAGS` / `:tag` / `:all` / `:OK`, default `@EXPORT`, `no Module`, caller-namespace imports (also a second package's `use` of a loaded module), unparenthesised import lists, and `use if` / `no if` with conditions evaluated at compile time (perl's BEGIN timing; `docs/use_if.md`). | — | `tests/use_if_{smoke,deep}.pl`, `tests/use_if_warn.sh`, the Exporter fixtures in `tests/lib/E/`. | Done. Remaining divergences are documented in `docs/use_if.md` (build-machine `$ENV`/file tests; empty-list conditions). |
 | 5 | `format`/`write` runtime fidelity (**closed 2026-12-04, D299h**) | Verified | Rewritten and checked byte-for-byte against perl: 28 programs from perlform and web tutorials (fields, numeric rules, `~`/`~~`, `...`, pages, `$~ $^ $% $= $- $^L $^A`, handles, packages) plus `/usr/bin/ucfq`'s report. | — | `tests/format_write_{smoke,deep}.pl`. | Done. |
 | 6 | Runtime do/eval compiler-spawn cost (**closed: by design, 2026-11-30**) | Perf/Portability | Even once #1 is scoped, every runtime `do`/`eval` currently launches a full perlc+clang compile (seconds each) into `/tmp`. | Med | `runtime.c` `perl_do_file`/`perl_eval_string` use `system()`. | Compile-time resolution / static lib (option (a) above). A content-addressed `.so` cache reduces cold start but still needs the toolchain — keep as a documented stopgap, not the MVP answer. |
 | 7 | Full XS/XSUB (SV\* ABI) loading | Non-goal/limitation | DynaLoader-compatible FFI works for perlc's own `.so` and hand-built C libs; genuine perlguts XSUB `.so`s cannot load. Explicit non-goal. | Low | `docs/xs_ffi_design.md`. | Leave as documented non-goal for MVP (sysadmin/CLI scope). |
@@ -32,10 +32,11 @@ and the option analysis below are kept as the history of that decision.
 
 ## Gate (2026-11-30)
 
-`make test-all` = **931 PASS / 0 FAIL** (2026-12-04), then `D271_OK`,
-`D276_OK`, `D259_OK`. #1/#6 closed by design (see the decision at the
-top). #2 and #5 closed (D299h). #8 landed. Remaining MVP-relevant item:
-#4's run-time `use if` condition.
+`make test-all` = **935 PASS / 0 FAIL** (2026-12-05), then `D271_OK`,
+`D276_OK`, `D259_OK`, `USE_IF_WARN_OK`. #1/#6 closed by design (see the
+decision at the top). #2 and #5 closed (D299h). #4 closed (D299i: `use if`
+conditions, see `docs/use_if.md`). #8 landed. #7, #9, #10 are documented
+scope limits. No MVP blocker is open.
 
 ## Resolution and next set (2026-11-16, HEAD `45c3dca`)
 
@@ -161,7 +162,9 @@ Fix (`src/main.cpp` `inlineModules`):
   root cause), and in `extractQw` so a quoted name used as an explicit
   import-list item is also de-quoted.
 
-Condition is still constant-folded from literal INT/FLOAT/STRING tokens; a
+(Superseded 2026-12-05 by D299i: conditions are evaluated at compile time
+by `UseIfFolder`; see `docs/use_if.md`.) Condition was then constant-folded
+from literal INT/FLOAT/STRING tokens; a
 runtime expression condition (`$^O eq 'linux'`, `do {...}`) is left for the
 general `use` handler as before. Fixtures: `tests/lib/E/IfFlag.pm`,
 `tests/lib/E/UnlessFlag.pm`, `tests/use_if_cond_smoke.pl` (imports),
@@ -216,9 +219,9 @@ warning form (which perlc can't reproduce in the binary). Fixtures:
 ### Prioritized next set for #4
 - Conditional `use if COND, Module qw(...)` / `use unless`: **import-list
   resolution behind a literal INT/FLOAT/STRING condition is done** — quoted
-  and unquoted module names resolve and honor the condition; runtime
-  expression conditions (`$^O eq 'linux'`, `do {...}`) are still folded by
-  the general `use` handler, not the conditional path.
+  and unquoted module names resolve and honor the condition. Expression
+  conditions (`$^O eq 'linux'`, `do {...}`): closed 2026-12-05 (D299i,
+  `docs/use_if.md`).
 - Caller-namespace injection: done. Imported names land in the *caller's*
   package (package-scoped `importMap_`); `no MODULE` un-imports from that same
   package bucket. Verified by `tests/caller_ns_unimport_nested.pl`.

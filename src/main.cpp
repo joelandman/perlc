@@ -54,6 +54,9 @@
 #include "codegen.h"   /* real CodeGen - now safe because we build with g++ + force_complete_std.h */
 #include "runtime.h"
 #include "llvm_early_init.h"
+#define PCRE2_CODE_UNIT_WIDTH 8
+#include <pcre2.h>
+#include "config_data.h"   /* $Config{KEY} in a `use if` condition */
 
 static std::string readFile(const std::string &path) {
     std::ifstream f(path);
@@ -209,7 +212,22 @@ static std::vector<std::string> extractQw(
                  (w.front() == '"' && w.back() == '"')))
                 w = w.substr(1, w.size() - 2);
             words.push_back(w);
-            return words;  /* single unparenthesised name */
+            /* an unparenthesised list: `use M 'a', 'b'` (and what
+               `use if COND, M => 'a', 'b'` becomes) imports every name */
+            for (pos++; pos < end; pos++) {
+                TK k = toks[pos].kind;
+                if (k == TK::COMMA || k == TK::FATARROW) continue;
+                if (k == TK::QWORDS) {
+                    std::istringstream ss(toks[pos].text);
+                    std::string q; while (ss >> q) words.push_back(stripExportSigil(q));
+                    continue;
+                }
+                if (k != TK::IDENT && k != TK::STRING) break;
+                std::string x = stripExportSigil(toks[pos].text);
+                if (!x.empty() && x[0] == '\x01') x = x.substr(1);
+                words.push_back(x);
+            }
+            return words;
         }
         pos++;
     }
@@ -468,289 +486,631 @@ scanExports(const std::vector<Token> &toks)
     return result;
 }
 
-/* ── use if / use unless condition folding ───────────────────────────
-   perlc constant-folds a `use if`/`use unless` condition so the whole
-   statement can be dropped at compile time when the module is not
-   needed. Only a pragmatic subset of Perl's expression language is
-   folded — numeric / float / string literals, the special scalars
-   `$]` (perl version) and `$^O` (platform name, → "linux"), numeric
-   arithmetic (+ - * /), string/number comparisons, boolean && / || /
-   !, `do { ... }` blocks (whose trailing expression is the value), and
-   `defined &Sub`. Anything else is left unfolded.
+/* ── use if: the condition, evaluated at compile time ──────────────────
+   `use if COND, MODULE => ARGS` runs COND at BEGIN time in perl too, so
+   evaluating it while perlc compiles is perl's own timing. Values that
+   are fixed for a perlc build are exact: `$]` (5.044000), `$^V`
+   (v5.44.0, compared as a version object), `$^O` ("linux"),
+   `$Config{KEY}` after `use Config` (the host perl's table,
+   config_data.h), `use constant` values, `defined &NAME` for a sub
+   defined earlier in the file, and `eval { require MODULE; 1 }` (true
+   when perlc has the module natively or finds it on the search path).
+   Values of the machine running the build are read then and frozen into
+   the binary: `$ENV{NAME}` and the file tests -e -f -d -r -w -x -s -z
+   -l. `-t`, other variables, and calls are not evaluated: perlc warns
+   and treats the condition as false. The operators are perl's: `!`
+   `not` `&&` `||` `//` `and` `or` `xor` `?:`, numeric and string
+   comparisons, `=~`/`!~` against a literal pattern, arithmetic, `.`,
+   `x`, and `do { }` (leading pragma statements are skipped). */
+static std::map<std::string, std::vector<Token>> g_constTokens;
 
-   This intentionally lives here (not in codegen) because the `use`
-   import decision must be made during the token pass, before the
-   module body is inlined.  The version ("5.044000") mirrors the value
-   runtime.c hardcodes for perl_get_perl_version(), so a folded `"$]"`
-   comparison agrees with the runtime value perlc would otherwise emit. */
-struct FoldScalar {
-    bool ok = false;        // could fold to a concrete value
-    bool isUndef = false;   // folded to undef (e.g. unknown scalar)
-    bool numeric = false;   // value is numeric
-    double num = 0.0;       // numeric value (valid when numeric)
-    std::string str;        // string value
-    bool isTruthy() const {
-        if (isUndef) return false;
-        if (numeric) return num != 0.0;
+struct CondVal {
+    enum Kind { Undef, Num, Str, Ver } kind = Undef;
+    double num = 0.0;
+    std::string str;          /* Str: the string; Num: its perl string if fixed ($]) */
+    std::vector<long> ver;    /* Ver: $^V */
+    bool vstr = false;        /* Str holding a v-string literal (ver = its parts) */
+
+    static CondVal undef() { return CondVal(); }
+    static CondVal n(double d) { CondVal v; v.kind = Num; v.num = d; return v; }
+    static CondVal s(std::string x) { CondVal v; v.kind = Str; v.str = std::move(x); return v; }
+    static CondVal b(bool t) { return t ? n(1) : s(""); }
+
+    std::string toStr() const {
+        switch (kind) {
+        case Undef: return "";
+        case Str: return str;
+        case Ver: {
+            std::string r = "v";
+            for (size_t i = 0; i < ver.size(); i++) r += (i ? "." : "") + std::to_string(ver[i]);
+            return r;
+        }
+        case Num:
+            if (!str.empty()) return str;
+            if (std::isinf(num)) return num > 0 ? "Inf" : "-Inf";
+            if (std::isnan(num)) return "NaN";
+            char buf[64]; snprintf(buf, sizeof buf, "%.15g", num); return buf;
+        }
+        return "";
+    }
+    double toNum() const {
+        switch (kind) {
+        case Undef: return 0;
+        case Num: return num;
+        case Ver: { double d = 0, m = 1; for (long p : ver) { d += p * m; m /= 1000; } return d; }
+        case Str: {
+            const char *c = str.c_str();
+            while (*c == ' ' || *c == '\t' || *c == '\n') c++;
+            const char *q = c;
+            if (*q == '+' || *q == '-') q++;
+            if (!(isdigit((unsigned char)*q) || (*q == '.' && isdigit((unsigned char)q[1]))))
+                return 0;  /* no hex, inf or nan: perl's numeric prefix */
+            return strtod(c, nullptr);
+        }
+        }
+        return 0;
+    }
+    bool truthy() const {
+        if (kind == Undef) return false;
+        if (kind == Num) return num != 0;
+        if (kind == Ver) return true;
         return !str.empty() && str != "0";
     }
 };
 
-struct CondFolder {
+/* A version object's comparison (version.pm overloads <=> and cmp alike):
+   the other side as a dotted version (v-string, "v5.10", "5.10.1") or a
+   decimal one ("5.010" → 5.10.0). */
+static std::vector<long> condVersionParts(const CondVal &v) {
+    if (v.kind == CondVal::Ver || v.vstr) return v.ver;
+    std::string s = v.toStr();
+    std::vector<long> parts;
+    bool dotted = !s.empty() && s[0] == 'v';
+    if (dotted) s = s.substr(1);
+    if (!dotted && std::count(s.begin(), s.end(), '.') >= 2) dotted = true;
+    if (dotted) {
+        std::stringstream ss(s); std::string part;
+        while (std::getline(ss, part, '.')) parts.push_back(strtol(part.c_str(), nullptr, 10));
+    } else {
+        size_t dot = s.find('.');
+        parts.push_back(strtol(s.substr(0, dot).c_str(), nullptr, 10));
+        if (dot != std::string::npos) {
+            std::string frac = s.substr(dot + 1);
+            while (frac.size() % 3) frac += '0';
+            for (size_t k = 0; k < frac.size(); k += 3)
+                parts.push_back(strtol(frac.substr(k, 3).c_str(), nullptr, 10));
+        }
+    }
+    while (parts.size() < 3) parts.push_back(0);
+    return parts;
+}
+
+static int condVersionCmp(const CondVal &a, const CondVal &b) {
+    std::vector<long> x = condVersionParts(a), y = condVersionParts(b);
+    size_t n = std::max(x.size(), y.size());
+    x.resize(n, 0); y.resize(n, 0);
+    for (size_t i = 0; i < n; i++)
+        if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    return 0;
+}
+
+struct UseIfFolder {
     const std::vector<Token> *T = nullptr;
-    size_t p = 0;
-    size_t end = 0;
-    std::function<bool(const std::string &)> isDefined = nullptr;
+    size_t p = 0, end = 0;
+    bool bad = false;          /* something perlc does not evaluate */
+    int skipping = 0;          /* inside a short-circuited operand */
+    std::string why;           /* what it was, for the warning */
+    bool haveConfig = false;   /* `use Config` came earlier */
+    std::string pkg = "main";  /* the package the statement is in */
+    std::function<bool(const std::string &)> subDefined;
+    std::function<bool(const std::string &)> moduleAvailable;
+    int depth = 0;             /* constant expansion depth */
 
-    FoldScalar eval() { return evalOr(); }
+    const Token &tok() const { return (*T)[p]; }
+    bool at(TK k) const { return p < end && (*T)[p].kind == k; }
+    bool atWord(const char *w) const {
+        return p < end && (*T)[p].kind == TK::IDENT && (*T)[p].text == w;
+    }
+    /* A syntax perlc does not follow: stop. */
+    CondVal fail(const std::string &what) {
+        if (!bad) { bad = true; why = what; }
+        p = end;
+        return CondVal::undef();
+    }
+    /* A value perlc cannot know at compile time. Parsing continues (the
+       caller has stepped past it); it only matters if it is used, so a
+       short-circuited operand (`$^O eq 'MSWin32' && $Win32::VERSION`)
+       does not make the condition unevaluable — perl never runs it. */
+    CondVal unknown(const std::string &what) {
+        if (!skipping && !bad) { bad = true; why = what; }
+        return CondVal::undef();
+    }
+    /* Step over `$name`, `$name{..}`, `$name[..]`, `$x->{..}` ... */
+    void skipGroup() {
+        int d = 0;
+        do {
+            if (at(TK::LBRACE) || at(TK::LBRACKET) || at(TK::LPAREN)) d++;
+            else if (at(TK::RBRACE) || at(TK::RBRACKET) || at(TK::RPAREN)) d--;
+            p++;
+        } while (p < end && d > 0);
+    }
+    void skipVariable() {
+        if (at(TK::SCALAR) && tok().text == "$" && p + 1 < end) p += 2; else p++;
+        for (;;) {
+            if (at(TK::ARROW)) { p++; if (at(TK::IDENT)) p++; continue; }
+            if (at(TK::LBRACE) || at(TK::LBRACKET) || at(TK::LPAREN)) { skipGroup(); continue; }
+            break;
+        }
+    }
 
-    void skipWs() {
-        while (p < end && (*T)[p].kind == TK::NEWLINE) p++;
-    }
-    bool accept(TK k) { skipWs(); if (p < end && (*T)[p].kind == k) { p++; return true; } return false; }
-
-    FoldScalar num(double v) { FoldScalar f; f.ok = true; f.numeric = true; f.num = v; return f; }
-    FoldScalar sstr(const std::string &s) { FoldScalar f; f.ok = true; f.str = s; return f; }
-
-    static double toDouble(const std::string &s) {
-        return s.empty() ? 0.0 : strtod(s.c_str(), nullptr);
+    /* The whole condition: every token must be used. */
+    CondVal evalAll() {
+        CondVal v = lowOr();
+        if (!bad && p < end) fail("'" + tok().text + "'");
+        return v;
     }
 
-    /* || */ FoldScalar evalOr() {
-        FoldScalar l = evalAnd(); skipWs();
-        while (p < end && (*T)[p].kind == TK::OR2) {
-            p++; FoldScalar r = evalAnd(); skipWs();
-            if (!l.ok || !r.ok) return {};
-            l.num = (l.isTruthy() || r.isTruthy()) ? 1.0 : 0.0;
-            l.numeric = true; l.str.clear();
+    CondVal lowOr() {
+        CondVal l = lowAnd();
+        while (!bad && (at(TK::KW_OR) || atWord("xor"))) {
+            bool isXor = at(TK::IDENT); p++;
+            if (isXor) { CondVal r = lowAnd(); l = CondVal::b(l.truthy() != r.truthy()); continue; }
+            if (l.truthy()) { skipOperand([&] { lowAnd(); }); continue; }
+            l = lowAnd();
         }
         return l;
     }
-    /* && */ FoldScalar evalAnd() {
-        FoldScalar l = evalBitOr(); skipWs();
-        while (p < end && (*T)[p].kind == TK::AND2) {
-            p++; FoldScalar r = evalBitOr(); skipWs();
-            if (!l.ok || !r.ok) return {};
-            l.num = (l.isTruthy() && r.isTruthy()) ? 1.0 : 0.0;
-            l.numeric = true; l.str.clear();
+    CondVal lowAnd() {
+        CondVal l = lowNot();
+        while (!bad && at(TK::KW_AND)) {
+            p++;
+            if (!l.truthy()) { skipOperand([&] { lowNot(); }); continue; }
+            l = lowNot();
         }
         return l;
     }
-    /* | */ FoldScalar evalBitOr() {
-        FoldScalar l = evalBitXor(); skipWs();
-        while (p < end && (*T)[p].kind == TK::OR) {
-            p++; FoldScalar r = evalBitXor(); skipWs();
-            if (!l.ok || !r.ok) return {};
-            long long a = (long long)l.num, b = (long long)r.num;
-            return num((double)(a | b));
+    CondVal lowNot() {
+        if (at(TK::KW_NOT)) { p++; return CondVal::b(!lowNot().truthy()); }
+        return ternary();
+    }
+    /* A short-circuited operand is still parsed (to find where it ends),
+       but whatever it reads is not evaluated, so it cannot make the
+       condition unevaluable — perl never runs it either. */
+    template <class F> void skipOperand(F f) { skipping++; f(); skipping--; }
+    CondVal ternary() {
+        CondVal c = orOr();
+        if (bad || !at(TK::QUESTION)) return c;
+        p++;
+        CondVal a, b;
+        if (c.truthy()) { a = ternary(); }
+        else skipOperand([&] { ternary(); });
+        if (!at(TK::COLON)) return fail("'?' without ':'");
+        p++;
+        if (!c.truthy()) b = ternary();
+        else skipOperand([&] { ternary(); });
+        return c.truthy() ? a : b;
+    }
+    CondVal orOr() {
+        CondVal l = andAnd();
+        while (!bad && (at(TK::OR2) || at(TK::DEFINED_OR))) {
+            bool dor = at(TK::DEFINED_OR); p++;
+            bool keep = dor ? l.kind != CondVal::Undef : l.truthy();
+            if (keep) { skipOperand([&] { andAnd(); }); continue; }
+            l = andAnd();
         }
         return l;
     }
-    /* ^ */ FoldScalar evalBitXor() {
-        FoldScalar l = evalBitAnd(); skipWs();
-        while (p < end && (*T)[p].kind == TK::CARET) {
-            p++; FoldScalar r = evalBitAnd(); skipWs();
-            if (!l.ok || !r.ok) return {};
-            long long a = (long long)l.num, b = (long long)r.num;
-            return num((double)(a ^ b));
+    CondVal andAnd() {
+        CondVal l = bitOr();
+        while (!bad && at(TK::AND2)) {
+            p++;
+            if (!l.truthy()) { skipOperand([&] { bitOr(); }); continue; }
+            l = bitOr();
         }
         return l;
     }
-    /* & (bitwise) */ FoldScalar evalBitAnd() {
-        FoldScalar l = evalEquality(); skipWs();
-        while (p < end && (*T)[p].kind == TK::AND) {
-            p++; FoldScalar r = evalEquality(); skipWs();
-            if (!l.ok || !r.ok) return {};
-            long long a = (long long)l.num, b = (long long)r.num;
-            return num((double)(a & b));
+    CondVal bitOr() {
+        CondVal l = bitAnd();
+        while (!bad && (at(TK::OR) || at(TK::CARET))) {
+            bool x = at(TK::CARET); p++;
+            CondVal r = bitAnd();
+            uint64_t a = (uint64_t)(int64_t)l.toNum(), b = (uint64_t)(int64_t)r.toNum();
+            l = CondVal::n((double)(x ? (a ^ b) : (a | b)));
         }
         return l;
     }
-    /* == != */ FoldScalar evalEquality() {
-        FoldScalar l = evalRelational(); skipWs();
-        while (p < end && ((*T)[p].kind == TK::EQ || (*T)[p].kind == TK::NE)) {
-            p++; FoldScalar r = evalRelational(); skipWs();
-            if (!l.ok || !r.ok) return {};
-            bool t = l.num == r.num;
-            if ((*T)[p - 1].kind == TK::NE) t = !t;
-            return num(t ? 1.0 : 0.0);
+    CondVal bitAnd() {
+        CondVal l = equality();
+        while (!bad && at(TK::AND)) {
+            p++;
+            CondVal r = equality();
+            l = CondVal::n((double)((uint64_t)(int64_t)l.toNum() & (uint64_t)(int64_t)r.toNum()));
         }
         return l;
     }
-    /* < > <= >= <=> eq ne lt gt le ge */ FoldScalar evalRelational() {
-        FoldScalar l = evalShift(); skipWs();
-        while (p < end) {
-            TK k = (*T)[p].kind;
-            if (k < TK::LT || k > TK::STR_GE) break; /* not a relational op */
-            p++; FoldScalar r = evalShift(); skipWs();
-            if (!l.ok || !r.ok) return {};
-            bool less = false, eq = false;
-            bool numericCmp = false;
-            switch (k) {
-                case TK::EQ:  case TK::NE:
-                    numericCmp = true; eq = (l.num == r.num); break;
-                case TK::SPACESHIP:
-                    return num(l.num < r.num ? -1.0 : (l.num == r.num ? 0.0 : 1.0));
-                case TK::LT: case TK::GT: case TK::LE: case TK::GE:
-                    numericCmp = l.numeric && r.numeric;
-                    if (numericCmp) { less = l.num < r.num; eq = (l.num == r.num); }
-                    else { std::string a = l.numeric ? std::to_string(l.num) : l.str;
-                           std::string b = r.numeric ? std::to_string(r.num) : r.str;
-                           less = a < b; eq = (a == b); }
-                    break;
-                case TK::STR_EQ: case TK::STR_NE:
-                    { std::string a = l.numeric ? std::to_string(l.num) : l.str;
-                      std::string b = r.numeric ? std::to_string(r.num) : r.str;
-                      less = a < b; eq = (a == b); break; }
-                case TK::STR_LT: case TK::STR_GT: case TK::STR_LE: case TK::STR_GE:
-                    { std::string a = l.numeric ? std::to_string(l.num) : l.str;
-                      std::string b = r.numeric ? std::to_string(r.num) : r.str;
-                      less = a < b; eq = (a == b); break; }
-                default: return {};
+    static int sgn(double a, double b) { return a < b ? -1 : (a > b ? 1 : 0); }
+    int cmpNum(const CondVal &a, const CondVal &b) {
+        if (a.kind == CondVal::Ver || b.kind == CondVal::Ver) return condVersionCmp(a, b);
+        return sgn(a.toNum(), b.toNum());
+    }
+    int cmpStr(const CondVal &a, const CondVal &b) {
+        if (a.kind == CondVal::Ver || b.kind == CondVal::Ver) return condVersionCmp(a, b);
+        int c = a.toStr().compare(b.toStr());
+        return c < 0 ? -1 : (c > 0 ? 1 : 0);
+    }
+    CondVal equality() {
+        CondVal l = relational();
+        while (!bad) {
+            if (at(TK::EQ) || at(TK::NE) || at(TK::SPACESHIP)) {
+                TK k = tok().kind; p++;
+                CondVal r = relational();
+                if (bad) break;
+                bool nan = std::isnan(l.toNum()) || std::isnan(r.toNum());
+                int c = cmpNum(l, r);
+                if (k == TK::SPACESHIP) l = nan ? CondVal::undef() : CondVal::n(c);
+                else l = CondVal::b(k == TK::EQ ? (!nan && c == 0) : (nan || c != 0));
+            } else if (atWord("eq") || atWord("ne") || atWord("cmp")) {
+                std::string w = tok().text; p++;
+                CondVal r = relational();
+                if (bad) break;
+                int c = cmpStr(l, r);
+                if (w == "cmp") l = CondVal::n(c);
+                else l = CondVal::b(w == "eq" ? c == 0 : c != 0);
+            } else break;
+        }
+        return l;
+    }
+    CondVal relational() {
+        CondVal l = shift();
+        while (!bad) {
+            if (at(TK::LT) || at(TK::GT) || at(TK::LE) || at(TK::GE)) {
+                TK k = tok().kind; p++;
+                CondVal r = shift();
+                if (bad) break;
+                if (std::isnan(l.toNum()) || std::isnan(r.toNum())) { l = CondVal::b(false); continue; }
+                int c = cmpNum(l, r);
+                l = CondVal::b(k == TK::LT ? c < 0 : k == TK::GT ? c > 0 : k == TK::LE ? c <= 0 : c >= 0);
+            } else if (atWord("lt") || atWord("gt") || atWord("le") || atWord("ge")) {
+                std::string w = tok().text; p++;
+                CondVal r = shift();
+                if (bad) break;
+                int c = cmpStr(l, r);
+                l = CondVal::b(w == "lt" ? c < 0 : w == "gt" ? c > 0 : w == "le" ? c <= 0 : c >= 0);
+            } else break;
+        }
+        return l;
+    }
+    CondVal shift() {
+        CondVal l = additive();
+        while (!bad && (at(TK::LSHIFT) || at(TK::RSHIFT))) {
+            TK k = tok().kind; p++;
+            CondVal r = additive();
+            uint64_t a = (uint64_t)(int64_t)l.toNum(); int64_t b = (int64_t)r.toNum();
+            l = CondVal::n((double)(b >= 64 || b <= -64 ? 0 : k == TK::LSHIFT ? a << b : a >> b));
+        }
+        return l;
+    }
+    CondVal additive() {
+        CondVal l = multiplicative();
+        while (!bad && (at(TK::PLUS) || at(TK::MINUS) || at(TK::DOT))) {
+            TK k = tok().kind; p++;
+            CondVal r = multiplicative();
+            if (k == TK::DOT) l = CondVal::s(l.toStr() + r.toStr());
+            else l = CondVal::n(k == TK::PLUS ? l.toNum() + r.toNum() : l.toNum() - r.toNum());
+        }
+        return l;
+    }
+    CondVal multiplicative() {
+        CondVal l = bind();
+        while (!bad && (at(TK::STAR) || at(TK::SLASH) || at(TK::PERCENT) || atWord("x"))) {
+            TK k = tok().kind; p++;
+            CondVal r = bind();
+            if (bad) break;
+            if (k == TK::IDENT) {
+                std::string out, s = l.toStr();
+                for (long c = (long)r.toNum(); c > 0; c--) out += s;
+                l = CondVal::s(out);
+            } else if (k == TK::STAR) l = CondVal::n(l.toNum() * r.toNum());
+            else if (r.toNum() == 0) return fail(k == TK::SLASH ? "division by zero" : "modulus zero");
+            else if (k == TK::SLASH) l = CondVal::n(l.toNum() / r.toNum());
+            else {
+                int64_t a = (int64_t)l.toNum(), b = (int64_t)r.toNum();
+                int64_t m = a % b; if (m != 0 && ((m < 0) != (b < 0))) m += b;
+                l = CondVal::n((double)m);
             }
-            if (k == TK::LT || k == TK::LE || k == TK::STR_LT || k == TK::STR_LE)
-                return num(less ? 1.0 : 0.0);
-            if (k == TK::GT || k == TK::GE || k == TK::STR_GT || k == TK::STR_GE)
-                return num((!less && !eq) ? 1.0 : 0.0);
-            bool t = numericCmp ? (l.num == r.num) : eq;
-            if (k == TK::NE || k == TK::STR_NE) t = !t;
-            return num(t ? 1.0 : 0.0);
         }
         return l;
     }
-    /* << >> */ FoldScalar evalShift() {
-        FoldScalar l = evalAdditive(); skipWs();
-        while (p < end) {
-            TK k = (*T)[p].kind;
-            if (k != TK::LSHIFT && k != TK::RSHIFT) break;
-            p++; FoldScalar r = evalAdditive(); skipWs();
-            if (!l.ok || !r.ok || !l.numeric || !r.numeric) return {};
-            long long a = (long long)l.num, b = (long long)r.num;
-            l.num = k == TK::LSHIFT ? (double)(a << b) : (double)(a >> b);
-            l.numeric = true; l.str.clear();
-        }
-        return l;
-    }
-    /* + - . */ FoldScalar evalAdditive() {
-        FoldScalar l = evalMultiplicative(); skipWs();
-        while (p < end) {
-            TK k = (*T)[p].kind;
-            if (k != TK::PLUS && k != TK::MINUS && k != TK::DOT) break;
-            p++; FoldScalar r = evalMultiplicative(); skipWs();
-            if (!l.ok || !r.ok) return {};
-            if (k == TK::DOT) {
-                std::string a = l.numeric ? std::to_string(l.num) : l.str;
-                std::string b = r.numeric ? std::to_string(r.num) : r.str;
-                return sstr(a + b);
+    CondVal bind() {
+        CondVal l = unary();
+        while (!bad && (at(TK::BIND) || at(TK::NBIND))) {
+            bool neg = at(TK::NBIND); p++;
+            if (!at(TK::REGEX)) return fail("a pattern that is not a literal");
+            std::string raw = tok().text; p++;
+            size_t sep = raw.rfind('\x01');
+            std::string pat = sep == std::string::npos ? raw : raw.substr(0, sep);
+            std::string flags = sep == std::string::npos ? "" : raw.substr(sep + 1);
+            if (pat.find('$') != std::string::npos && pat.back() != '$')
+                return fail("an interpolated pattern");
+            uint32_t opts = 0;
+            for (char f : flags) {
+                if (f == 'i') opts |= PCRE2_CASELESS;
+                else if (f == 'm') opts |= PCRE2_MULTILINE;
+                else if (f == 's') opts |= PCRE2_DOTALL;
+                else if (f == 'x') opts |= PCRE2_EXTENDED;
+                else return fail(std::string("the /") + f + " flag");
             }
-            l.numeric = true; l.str.clear();
-            if (k == TK::PLUS) l.num = l.num + r.num;
-            else l.num = l.num - r.num;
+            int err; PCRE2_SIZE off;
+            pcre2_code *re = pcre2_compile((PCRE2_SPTR)pat.c_str(), pat.size(), opts, &err, &off, nullptr);
+            if (!re) return fail("pattern /" + pat + "/");
+            pcre2_match_data *md = pcre2_match_data_create_from_pattern(re, nullptr);
+            std::string subj = l.toStr();
+            int rc = pcre2_match(re, (PCRE2_SPTR)subj.c_str(), subj.size(), 0, 0, md, nullptr);
+            pcre2_match_data_free(md); pcre2_code_free(re);
+            l = CondVal::b((rc >= 0) != neg);
         }
         return l;
     }
-    /* * / % */ FoldScalar evalMultiplicative() {
-        FoldScalar l = evalPower(); skipWs();
-        while (p < end) {
-            TK k = (*T)[p].kind;
-            if (k != TK::STAR && k != TK::SLASH && k != TK::PERCENT) break;
-            p++; FoldScalar r = evalPower(); skipWs();
-            if (!l.ok || !r.ok) return {};
-            if (k == TK::STAR) l.num = l.num * r.num;
-            else if (k == TK::SLASH) l.num = r.num != 0.0 ? l.num / r.num : 0.0;
-            else l.num = std::fmod(l.num, r.num);
-            l.numeric = true; l.str.clear();
+    CondVal unary() {
+        if (at(TK::NOT)) { p++; return CondVal::b(!unary().truthy()); }
+        if (at(TK::MINUS)) {
+            p++; CondVal v = unary();
+            if (v.kind == CondVal::Str && !v.str.empty() && isalpha((unsigned char)v.str[0]))
+                return CondVal::s("-" + v.str);
+            return CondVal::n(-v.toNum());
         }
-        return l;
-    }
-    /* ** */ FoldScalar evalPower() {
-        FoldScalar l = evalUnary(); skipWs();
-        while (p < end && (*T)[p].kind == TK::STAR_STAR) {
-            p++; FoldScalar r = evalUnary(); skipWs();
-            if (!l.ok || !r.ok) return {};
-            return num(std::pow(l.num, r.num));
-        }
-        return l;
-    }
-    /* ! unary- ~ */ FoldScalar evalUnary() {
-        skipWs();
-        if (p < end) {
-            TK k = (*T)[p].kind;
-            if (k == TK::NOT || k == TK::MINUS || k == TK::TILDE) {
-                p++; FoldScalar r = evalUnary(); skipWs();
-                if (!r.ok) return {};
-                if (k == TK::MINUS) return num(-r.num);
-                if (k == TK::TILDE) { long long a = (long long)r.num; return num((long long)~a); }
-                return num(!r.isTruthy() ? 1.0 : 0.0);
+        if (at(TK::PLUS)) { p++; return unary(); }
+        if (at(TK::TILDE)) { p++; return CondVal::n((double)~(uint64_t)(int64_t)unary().toNum()); }
+        if (at(TK::FILETEST)) return fileTest();
+        if (at(TK::KW_DEFINED)) {
+            p++;
+            bool paren = at(TK::LPAREN); if (paren) p++;
+            CondVal r;
+            if (at(TK::AND)) {   /* defined &NAME */
+                p++;
+                if (!at(TK::IDENT)) return fail("defined & on an expression");
+                std::string name = tok().text; p++;
+                r = CondVal::b(subDefined && subDefined(name));
+            } else {
+                CondVal v = additive();
+                r = CondVal::b(v.kind != CondVal::Undef);
             }
+            if (paren) { if (!at(TK::RPAREN)) return fail("defined("); p++; }
+            return r;
         }
-        return evalPrimary();
+        if (at(TK::KW_EXISTS)) {
+            p++;
+            bool paren = at(TK::LPAREN); if (paren) p++;
+            bool found = false;
+            if (!hashElem(found)) {
+                skipVariable();
+                if (paren) { if (!at(TK::RPAREN)) return fail("exists("); p++; }
+                return unknown("exists on something other than $ENV{...} or $Config{...}");
+            }
+            if (paren) { if (!at(TK::RPAREN)) return fail("exists("); p++; }
+            return CondVal::b(found);
+        }
+        return power();
     }
-    /* primary: literal / $^O / $] / ( ) / do { } / defined &Sub */
-    FoldScalar evalPrimary() {
-        skipWs();
-        if (p >= end) return {};
-        const Token &t = (*T)[p];
-        TK k = t.kind;
-        if (k == TK::LPAREN) {
-            p++; FoldScalar v = evalOr(); skipWs();
-            if (p < end && (*T)[p].kind == TK::RPAREN) p++;
+    CondVal power() {
+        CondVal l = primary();
+        if (!bad && at(TK::STAR_STAR)) {
+            p++;
+            CondVal r = unary();
+            return CondVal::n(std::pow(l.toNum(), r.toNum()));
+        }
+        return l;
+    }
+    CondVal fileTest() {
+        std::string op = tok().text; p++;
+        if (op == "t") {
+            skipping++;
+            if (!at(TK::COMMA) && !at(TK::FATARROW) && p < end) unary();
+            skipping--;
+            return unknown("-t (a terminal test has no build-time answer)");
+        }
+        CondVal f = unary();
+        if (bad) return f;
+        std::string path = f.toStr();
+        struct stat st;
+        bool isLink = op == "l";
+        int rc = isLink ? lstat(path.c_str(), &st) : stat(path.c_str(), &st);
+        if (rc != 0) return CondVal::undef();
+        switch (op[0]) {
+        case 'e': return CondVal::b(true);
+        case 'f': return CondVal::b(S_ISREG(st.st_mode));
+        case 'd': return CondVal::b(S_ISDIR(st.st_mode));
+        case 'l': return CondVal::b(S_ISLNK(st.st_mode));
+        case 'r': return CondVal::b(access(path.c_str(), R_OK) == 0);
+        case 'w': return CondVal::b(access(path.c_str(), W_OK) == 0);
+        case 'x': return CondVal::b(access(path.c_str(), X_OK) == 0);
+        case 'z': return CondVal::b(st.st_size == 0);
+        case 's': return st.st_size ? CondVal::n((double)st.st_size) : CondVal::b(false);
+        }
+        return fail("-" + op);
+    }
+    /* `$ENV{K}` / `$Config{K}` with p at the `$`. On success sets found
+       (key present) and returns true; v gets the value. */
+    bool hashElem(bool &found, CondVal *v = nullptr) {
+        if (!(at(TK::SCALAR) && tok().text == "$" && p + 1 < end &&
+              (*T)[p + 1].kind == TK::IDENT && p + 2 < end && (*T)[p + 2].kind == TK::LBRACE))
+            return false;
+        std::string var = (*T)[p + 1].text;
+        if (var.rfind("main::", 0) == 0) var = var.substr(6);
+        else if (var.rfind("::", 0) == 0) var = var.substr(2);
+        if (var != "ENV" && var != "Config") return false;
+        size_t save = p;
+        auto no = [&] { p = save; return false; };
+        p += 3;
+        std::string key;
+        if (at(TK::IDENT)) key = tok().text;
+        else if (at(TK::STRING)) {
+            key = tok().text;
+            if (!key.empty() && key[0] == '\x01') {
+                key = key.substr(1);
+                if (key.find_first_of("$@\\") != std::string::npos) return no();
+            }
+        } else return no();
+        p++;
+        if (!at(TK::RBRACE)) return no();
+        p++;
+        if (var == "ENV") {
+            const char *e = getenv(key.c_str());
+            found = e != nullptr;
+            if (v) *v = e ? CondVal::s(e) : CondVal::undef();
+        } else {
+            found = false;
+            if (haveConfig)
+                for (int k = 0; k < perlc_config_pairs_n; k++)
+                    if (key == perlc_config_pairs[k].key) {
+                        found = true;
+                        if (v) *v = CondVal::s(perlc_config_pairs[k].value);
+                        break;
+                    }
+            if (!found && v) *v = CondVal::undef();
+        }
+        return true;
+    }
+    /* Statements of a do/eval block up to the matching `}`; returns the
+       last value. `require MODULE` fails the block (undef) when the module
+       is not available; pragma statements are skipped. */
+    CondVal block(bool isEval) {
+        CondVal last = CondVal::undef();
+        while (!bad && p < end && !at(TK::RBRACE)) {
+            if (at(TK::SEMI)) { p++; continue; }
+            if (at(TK::KW_USE) || atWord("no")) {
+                while (p < end && !at(TK::SEMI) && !at(TK::RBRACE)) p++;
+                continue;
+            }
+            if (at(TK::KW_REQUIRE)) {
+                p++;
+                if (!(at(TK::IDENT) || at(TK::STRING) || at(TK::INT) || at(TK::FLOAT)))
+                    return fail("require of an expression");
+                std::string m = tok().text; TK mk = tok().kind; p++;
+                if (mk == TK::INT || mk == TK::FLOAT) { last = CondVal::n(1); continue; }
+                if (!m.empty() && m[0] == '\x01') m = m.substr(1);
+                if (m.size() > 3 && m.compare(m.size() - 3, 3, ".pm") == 0) {
+                    m = m.substr(0, m.size() - 3);
+                    for (size_t k; (k = m.find('/')) != std::string::npos; ) m.replace(k, 1, "::");
+                }
+                bool ok = moduleAvailable && moduleAvailable(m);
+                if (!ok) {
+                    if (!isEval) { unknown("require of a module perlc does not find"); continue; }
+                    int d = 0;   /* the eval dies: skip to its `}` */
+                    while (p < end && !(d == 0 && at(TK::RBRACE))) {
+                        if (at(TK::LBRACE)) d++; else if (at(TK::RBRACE)) d--;
+                        p++;
+                    }
+                    if (at(TK::RBRACE)) p++;
+                    return CondVal::undef();
+                }
+                last = CondVal::n(1);
+                continue;
+            }
+            last = lowOr();
+        }
+        if (!at(TK::RBRACE)) return fail("an unterminated block");
+        p++;
+        return last;
+    }
+    CondVal primary() {
+        if (p >= end) return fail("a missing operand");
+        const Token &t = tok();
+        switch (t.kind) {
+        case TK::LPAREN: {
+            p++;
+            if (at(TK::RPAREN)) { p++; return CondVal::undef(); }
+            CondVal v = lowOr();
+            if (!at(TK::RPAREN)) return fail("a list");
+            p++;
             return v;
         }
-        if (k == TK::KW_DO) { p++; return evalDoBlock(); }
-        if (k == TK::KW_DEFINED) {
-            p++; /* defined */
-            if (p < end && (*T)[p].kind == TK::AND) { /* & */
-                p++;
-                if (p < end && (*T)[p].kind == TK::IDENT) {
-                    std::string name = (*T)[p].text; p++;
-                    bool exists = isDefined && isDefined(name);
-                    return num(exists ? 1.0 : 0.0);
-                }
-            }
-            return {}; /* cannot determine definition */
-        }
-        if (k == TK::INT || k == TK::FLOAT) { p++; return num(toDouble(t.text)); }
-        if (k == TK::STRING) {
+        case TK::INT: case TK::FLOAT: {
             p++;
             std::string s = t.text;
-            if (!s.empty() && s[0] == '\x01') s = s.substr(1);
-            /* "$]" interpolation → perl version; the lexer leaves it as the
-               literal `$]` (sometimes doubled) inside the string. */
-            if (s.find("$]") != std::string::npos || s.find("]") == 0)
-                return num(5.044); /* == perl_get_perl_version() "5.044000" */
-            return sstr(s);
+            s.erase(std::remove(s.begin(), s.end(), '_'), s.end());
+            if (s.size() > 1 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+                return CondVal::n((double)strtoull(s.c_str() + 2, nullptr, 16));
+            if (s.size() > 1 && s[0] == '0' && (s[1] == 'b' || s[1] == 'B'))
+                return CondVal::n((double)strtoull(s.c_str() + 2, nullptr, 2));
+            if (t.kind == TK::INT && s.size() > 1 && s[0] == '0')
+                return CondVal::n((double)strtoull(s.c_str(), nullptr, 8));
+            return CondVal::n(strtod(s.c_str(), nullptr));
         }
-        if (k == TK::SCALAR) {
+        case TK::STRING: {
             p++;
-            if (t.text == "^O") return sstr("linux"); /* $^O on this platform */
-            if (t.text == "]") return num(5.044);      /* bare $] */
-            return {}; /* other scalar: cannot fold */
+            std::string s = t.text;
+            if (s.empty() || s[0] != '\x01') return CondVal::s(s);
+            s = s.substr(1);
+            if (s == "$]") return CondVal::s("5.044000");
+            if (s == "$^O") return CondVal::s("linux");
+            if (s.find_first_of("$@\\") != std::string::npos)
+                return fail("an interpolated string");
+            return CondVal::s(s);
         }
-        if (k == TK::IDENT && isDefined) return {}; /* bareword constant: not foldable */
-        return {};
-    }
-    /* do { ... } : skip leading statement pragmas, return last expr value */
-    FoldScalar evalDoBlock() {
-        FoldScalar last;
-        while (p < end && (*T)[p].kind != TK::RBRACE) {
-            TK k = (*T)[p].kind;
-            if (k == TK::SEMI) { p++; continue; }
-            if (k == TK::IDENT && p + 1 < end && (*T)[p + 1].kind == TK::IDENT) {
-                std::string a = (*T)[p].text, b = (*T)[p + 1].text;
-                if (a == "no" || a == "use" || a == "strict" || a == "warnings" ||
-                    a == "feature" || a == "integer") {
+        case TK::SCALAR: {
+            if (t.text == "^O") { p++; return CondVal::s("linux"); }
+            if (t.text == "]") { p++; CondVal v = CondVal::n(5.044); v.str = "5.044000"; return v; }
+            if (t.text == "^V") { p++; CondVal v; v.kind = CondVal::Ver; v.ver = {5, 44, 0}; return v; }
+            bool found; CondVal v;
+            if (hashElem(found, &v)) return v;
+            std::string name = t.text == "$" && p + 1 < end ? (*T)[p + 1].text : t.text;
+            skipVariable();
+            return unknown("$" + name);
+        }
+        case TK::KW_DO: case TK::KW_EVAL: {
+            bool isEval = t.kind == TK::KW_EVAL; p++;
+            if (!at(TK::LBRACE)) return fail(isEval ? "eval of a string" : "do FILE");
+            p++;
+            return block(isEval);
+        }
+        case TK::IDENT: {
+            /* v-string: v5.10.1 lexes as IDENT v5, DOT, FLOAT 10.1 */
+            if (t.text.size() > 1 && t.text[0] == 'v' &&
+                std::all_of(t.text.begin() + 1, t.text.end(), ::isdigit)) {
+                CondVal v = CondVal::s("");
+                v.vstr = true;
+                std::string dotted = t.text.substr(1);
+                p++;
+                while (at(TK::DOT) && p + 1 < end &&
+                       ((*T)[p + 1].kind == TK::INT || (*T)[p + 1].kind == TK::FLOAT)) {
+                    dotted += "." + (*T)[p + 1].text;
                     p += 2;
-                    if (p < end && (*T)[p].kind == TK::SEMI) p++;
-                    continue;
                 }
+                std::stringstream ss(dotted); std::string part;
+                while (std::getline(ss, part, '.')) {
+                    long n = strtol(part.c_str(), nullptr, 10);
+                    v.ver.push_back(n);
+                    if (n < 0x80) v.str += (char)n;
+                    else return fail("a v-string above v127");
+                }
+                return v;
             }
-            FoldScalar v = evalOr();
-            if (v.ok) last = v;
-            else return last; /* stop folding if the tail can't be folded */
+            auto it = g_constTokens.end();
+            if (t.text.find("::") == std::string::npos)
+                it = g_constTokens.find(pkg + "::" + t.text);
+            if (it == g_constTokens.end()) it = g_constTokens.find(t.text);
+            if (it == g_constTokens.end() && t.text.rfind("main::", 0) == 0)
+                it = g_constTokens.find(t.text.substr(6));
+            if (it != g_constTokens.end()) {
+                p++;
+                if (at(TK::LPAREN) && p + 1 < end && (*T)[p + 1].kind == TK::RPAREN) p += 2;
+                if (depth > 8) return fail("a constant defined in terms of itself");
+                UseIfFolder sub = *this;
+                sub.T = &it->second; sub.p = 0; sub.end = it->second.size();
+                sub.bad = false; sub.depth = depth + 1;
+                CondVal v = sub.evalAll();
+                if (sub.bad) return fail("constant " + t.text + " (" + sub.why + ")");
+                return v;
+            }
+            /* a call or a bareword */
+            p++;
+            if (at(TK::LPAREN)) skipGroup();
+            return unknown("'" + t.text + "'");
         }
-        if (p < end && (*T)[p].kind == TK::RBRACE) p++;
-        return last;
+        default:
+            return fail("'" + t.text + "'");
+        }
     }
 };
 
@@ -807,6 +1167,9 @@ static std::vector<Token> inlineModules(
         "Term::ReadLine","CGI","MIME::QuotedPrint","Digest","Text::Tabs",
         "FileHandle","IO::Seekable","IO::Pipe","IO::Select","IO::Socket::UNIX",
         "SelectSaver","Fatal","open","Test::More",
+        /* deprecate: warns only for a module loaded from perl's core
+           library that has left the core; a no-op for programs */
+        "deprecate",
     };
 
     std::vector<Token> modTokens;   /* tokens from all inlined modules */
@@ -881,6 +1244,115 @@ static std::vector<Token> inlineModules(
         if (tokens[i].kind == TK::KW_PACKAGE && i + 1 < tokens.size() &&
             tokens[i+1].kind == TK::IDENT) {
             currentPackage = tokens[i+1].text;
+        }
+        /* `use if COND, MODULE => ARGS;` / `no if ...`: evaluate COND now
+           (UseIfFolder) and rewrite the statement in place, to `use MODULE
+           ARGS;` when it holds or to nothing when it does not, so the
+           ordinary `use`/`no` handling (imports, pragmas, `use constant`,
+           the parser's `no warnings`) sees a plain statement. perl runs
+           COND at BEGIN time, so this is its timing; a condition perlc
+           cannot evaluate gets a warning and counts as false. `use unless`
+           (no such module in perl) is accepted as the negation. */
+        if ((tokens[i].kind == TK::KW_USE ||
+             (tokens[i].kind == TK::IDENT && tokens[i].text == "no" &&
+              (i == 0 || tokens[i-1].kind == TK::SEMI || tokens[i-1].kind == TK::LBRACE ||
+               tokens[i-1].kind == TK::RBRACE))) &&
+            i + 1 < tokens.size() &&
+            (tokens[i+1].kind == TK::KW_IF || tokens[i+1].kind == TK::KW_UNLESS)) {
+            bool negate = tokens[i+1].kind == TK::KW_UNLESS;
+            size_t e = i + 2;
+            int d = 0;
+            size_t sep = std::string::npos;
+            while (e < tokens.size() && tokens[e].kind != TK::EOF_TOK) {
+                TK k = tokens[e].kind;
+                if (k == TK::LBRACE || k == TK::LPAREN || k == TK::LBRACKET) d++;
+                else if (k == TK::RBRACE || k == TK::RPAREN || k == TK::RBRACKET) { if (d > 0) d--; }
+                else if (d == 0 && k == TK::SEMI) break;
+                else if (d == 0 && sep == std::string::npos &&
+                         (k == TK::COMMA || k == TK::FATARROW)) sep = e;
+                e++;
+            }
+            /* e: the `;` (or EOF). Without a module there is nothing to load. */
+            bool apply = false;
+            if (sep != std::string::npos && sep + 1 < e) {
+                UseIfFolder f;
+                f.T = &tokens; f.p = i + 2; f.end = sep;
+                f.pkg = currentPackage;
+                for (size_t k = 0; k + 1 < i; k++)
+                    if (tokens[k].kind == TK::KW_USE && tokens[k+1].text == "Config") { f.haveConfig = true; break; }
+                f.subDefined = [&](const std::string &name) {
+                    if (name == "DynaLoader::boot_DynaLoader") return true;
+                    if (g_constTokens.count(name)) return true;
+                    std::string bare = name.rfind("main::", 0) == 0 ? name.substr(6) : name;
+                    for (size_t k = 0; k + 1 < i; k++)
+                        if (tokens[k].kind == TK::KW_SUB &&
+                            (tokens[k+1].text == bare || tokens[k+1].text == name ||
+                             currentPackage + "::" + tokens[k+1].text == name))
+                            return true;
+                    return false;
+                };
+                f.moduleAvailable = [&](const std::string &m) {
+                    if (PRAGMAS.count(m) || m == "constant" || m == "lib") return true;
+                    std::string rel = m;
+                    for (size_t k; (k = rel.find("::")) != std::string::npos; ) rel.replace(k, 2, "/");
+                    rel += ".pm";
+                    struct stat st;
+                    /* g_extraLibDirs: -I, PERL5LIB, and `use lib` seen so far */
+                    for (auto *dirs : {&g_extraLibDirs, &searchDirsBase})
+                        for (auto &dir : *dirs)
+                            if (stat((dir + "/" + rel).c_str(), &st) == 0 && S_ISREG(st.st_mode))
+                                return true;
+                    return false;
+                };
+                CondVal v = f.evalAll();
+                if (f.bad) {
+                    fprintf(stderr, "perlc: warning: the condition of `%s %s` at %s line %d uses %s, "
+                            "which perlc cannot evaluate at compile time; treating it as false\n",
+                            tokens[i].text.c_str(), tokens[i+1].text.c_str(),
+                            tokens[i].file ? tokens[i].file : "-", tokens[i].line, f.why.c_str());
+                } else {
+                    apply = v.truthy() != negate;
+                }
+            }
+            size_t stmtEnd = (e < tokens.size() && tokens[e].kind == TK::SEMI) ? e + 1 : e;
+            if (!apply) {
+                tokens.erase(tokens.begin() + (std::ptrdiff_t)i, tokens.begin() + (std::ptrdiff_t)stmtEnd);
+                continue;
+            }
+            /* use MODULE ARGS ; — the module token becomes a bareword and the
+               comma (or =>) after it goes. */
+            Token mod = tokens[sep + 1];
+            if (mod.kind == TK::STRING) {
+                std::string m = mod.text;
+                if (!m.empty() && m[0] == '\x01') m = m.substr(1);
+                mod.text = m;
+            }
+            {   /* the kind a bareword of that name lexes as (warnings, strict, open) */
+                std::vector<Token> lt = Lexer(mod.text).tokenize();
+                mod.kind = lt.empty() ? TK::IDENT : lt[0].kind;
+                if (mod.kind == TK::STRING || mod.kind == TK::EOF_TOK) mod.kind = TK::IDENT;
+            }
+            size_t argStart = sep + 2;
+            if (argStart < e && (tokens[argStart].kind == TK::COMMA || tokens[argStart].kind == TK::FATARROW))
+                argStart++;
+            /* if.pm calls MODULE->import(ARGS) with ARGS as a list, so an
+               empty `()` or `qw()` is no arguments (the default import),
+               not `use MODULE ()` */
+            bool noArgs = (e - argStart == 2 && tokens[argStart].kind == TK::LPAREN &&
+                           tokens[argStart + 1].kind == TK::RPAREN) ||
+                          (e - argStart == 1 && tokens[argStart].kind == TK::QWORDS &&
+                           tokens[argStart].text.find_first_not_of(" \t\n") == std::string::npos);
+            std::vector<Token> repl;
+            repl.push_back(tokens[i]);
+            repl.push_back(mod);
+            if (!noArgs)
+                repl.insert(repl.end(), tokens.begin() + (std::ptrdiff_t)argStart, tokens.begin() + (std::ptrdiff_t)e);
+            Token semi = e < tokens.size() && tokens[e].kind == TK::SEMI ? tokens[e] : tokens[i];
+            semi.kind = TK::SEMI; semi.text = ";";
+            repl.push_back(semi);
+            tokens.erase(tokens.begin() + (std::ptrdiff_t)i, tokens.begin() + (std::ptrdiff_t)stmtEnd);
+            tokens.insert(tokens.begin() + (std::ptrdiff_t)i, repl.begin(), repl.end());
+            continue;
         }
         /* ── require "file.pm" or require Module::Name ── */
         if (tokens[i].kind == TK::KW_REQUIRE &&
@@ -1001,66 +1473,6 @@ static std::vector<Token> inlineModules(
         size_t useEnd = j;  /* index of SEMI (or EOF_TOK if unterminated) */
         i = (j < tokens.size() && tokens[j].kind == TK::SEMI) ? j + 1 : j;
 
-        /* use if / use unless COND, MODULE, ARGS — compile-time
-            conditional use. `if` loads MODULE when COND is true;
-            `unless` when COND is false (real Perl defers to the if /
-            unless pragma's import/unimport, which runs at compile
-            time). perlc constant-folds the condition here so the whole
-            `use` becomes a no-op when it doesn't apply. The module
-            name is usually a quoted string (a ::-bareword is illegal
-            under `strict subs`), so strip the surrounding quotes and
-            any interpolating `\x01` prefix before resolving it. */
-        bool isUnless = (modName == "unless");
-        if (modName == "if" || isUnless) {
-            /* find the 'use' keyword (token stream already had `i` advanced
-               past the statement at line ~1007) and the top-level COMMA that
-               separates the condition from the module name. The comma may be
-               nested inside the condition (e.g. `use if @a, "M"` would be
-               rare, but a do-block like `use if do { ... }, "M"` must not
-               stop at the ';' inside the block — that one is at depth>0 and
-               already excluded; here we only skip COMMAs inside () {} []). */
-            size_t ui = useEnd;
-            while (ui > 0 && tokens[ui].kind != TK::KW_USE) ui--;
-            size_t condStart = ui + 2;  /* first token after if/unless */
-            size_t commaPos = std::string::npos;
-            int depth = 0;
-            for (size_t c = condStart; c < useEnd; c++) {
-                TK k = tokens[c].kind;
-                if (k == TK::LPAREN || k == TK::LBRACE || k == TK::LBRACKET) depth++;
-                else if (k == TK::RPAREN || k == TK::RBRACE || k == TK::RBRACKET) {
-                    if (depth > 0) depth--;
-                } else if (k == TK::COMMA && depth == 0) {
-                    commaPos = c; break;
-                }
-            }
-            if (commaPos == std::string::npos) continue;
-            /* Fold the condition; treat any un-foldable condition as a
-               no-op (module not loaded), matching the pre-existing
-               literal-only behaviour for conditions perlc can't evaluate. */
-            CondFolder folder;
-            folder.T = &tokens;
-            folder.p = condStart;
-            folder.end = commaPos;
-            folder.isDefined = [&](const std::string &n) { return constMap->count(n) != 0; };
-            FoldScalar v = folder.eval();
-            if (!v.ok) continue;
-            bool apply = isUnless ? !v.isTruthy() : v.isTruthy();
-            if (!apply) continue;
-            /* module name: first token after the (top-level) comma, with the
-               leading \x01 marker and surrounding quotes stripped. */
-            size_t mStart = commaPos + 1;
-            while (mStart < useEnd && tokens[mStart].kind == TK::COMMA) mStart++;
-            if (mStart >= useEnd) continue;
-            std::string m = tokens[mStart].text;
-            if (!m.empty() && m[0] == '\x01') m = m.substr(1);
-            if (m.size() >= 2 &&
-                ((m.front() == '"' && m.back() == '"') ||
-                 (m.front() == '\'' && m.back() == '\'')))
-                m = m.substr(1, m.size() - 2);
-            if (m.empty()) continue;
-            modName = std::move(m);
-        }
-
         /* ── use constant NAME => VALUE  or  use constant { NAME => V, ... } */
         if (modName == "constant") {
             size_t k = /* skip past 'use constant' */ (tokens[i-1-1].text == "constant" ? i-1-1 : 2);
@@ -1078,17 +1490,6 @@ static std::vector<Token> inlineModules(
             /* tokens[ui] = 'use', tokens[ui+1] = 'constant', tokens[ui+2..useEnd-1] = definition */
             size_t defStart = ui + 2;
             size_t defEnd   = useEnd; /* exclusive */
-            if (ui + 1 < tokens.size() && tokens[ui + 1].text == "if") {
-                size_t cp = ui + 2;
-                auto tname = [](const Token &t) {
-                    std::string s = t.text;
-                    if (!s.empty() && s[0] == '\x01') s = s.substr(1);
-                    return s;
-                };
-                while (cp < useEnd && tname(tokens[cp]) != "constant") cp++;
-                defStart = cp + 1;
-                if (defStart < useEnd && tokens[defStart].kind == TK::COMMA) defStart++;
-            }
 
             auto emitOneConstSub = [&](const std::string &subName, const std::vector<Token> &valTokens) {
                 /* inject: sub SUBNAME { return VALUE; } */
@@ -1101,6 +1502,12 @@ static std::vector<Token> inlineModules(
                 constToks.push_back({TK::RBRACE,    "}",      0});
             };
             auto emitConstSub = [&](const std::string &cname, const std::vector<Token> &valTokens) {
+                /* a later `use if NAME, ...` evaluates the value's tokens */
+                if (isMainScript) g_constTokens[cname] = valTokens;
+                else {
+                    g_constTokens[currentPackage + "::" + cname] = valTokens;
+                    if (visibleUnqualified.count(cname)) g_constTokens[cname] = valTokens;
+                }
                 if (isMainScript) {
                     /* No cross-package boundary — always create the
                        bareword-global sub (unchanged pre-D26 behavior). */
@@ -1253,6 +1660,7 @@ static std::vector<Token> inlineModules(
         /* extract explicit import list: use Module qw(...) or use Module ('a','b') */
         /* tokens between modName and SEMI */
         std::vector<std::string> explicitImports;
+        bool emptyImportList = false;
         {
             size_t p = /* skip 'use' and modName, both already consumed */ 0;
             /* find the IDENT token for modName in the original stream — it's at useEnd-? */
@@ -1279,6 +1687,10 @@ static std::vector<Token> inlineModules(
             size_t afterMod = mnIdx + 1;
             if (afterMod < useEnd)
                 explicitImports = extractQw(tokens, afterMod, useEnd);
+            /* `use M ()`: import nothing (not even @EXPORT) */
+            emptyImportList = afterMod + 1 < useEnd &&
+                              tokens[afterMod].kind == TK::LPAREN &&
+                              tokens[afterMod + 1].kind == TK::RPAREN;
         }
 
         /* D30: Time::HiRes — built-in (no .pm file), like POSIX/
@@ -1857,6 +2269,20 @@ static std::vector<Token> inlineModules(
            and re-scan the file for its exports since they weren't
            cached from the first load). */
         if (loaded.count(modName)) {
+            /* a later package's plain `use M;` imports @EXPORT there too */
+            if (explicitImports.empty() && !emptyImportList) {
+                for (auto &dir : searchDirs) {
+                    std::string fullPath = dir + "/" + modPath;
+                    if (access(fullPath.c_str(), R_OK) != 0) continue;
+                    auto exports =
+                        scanExports(Lexer(readFile(fullPath), fullPath).tokenize());
+                    auto it = exports.find("EXPORT");
+                    if (it != exports.end())
+                        for (auto &name : it->second)
+                            importMap[currentPackage][name] = modName + "::" + name;
+                    break;
+                }
+            }
             if (!explicitImports.empty()) {
                 for (auto &dir : searchDirs) {
                     std::string fullPath = dir + "/" + modPath;
@@ -2067,7 +2493,7 @@ static std::vector<Token> inlineModules(
                     }
                 }
                 importList = effectiveImports;
-            } else {
+            } else if (!emptyImportList) {
                 /* no list: use @EXPORT by default */
                 auto it = exports.find("EXPORT");
                 if (it != exports.end()) importList = it->second;

@@ -255,6 +255,50 @@ binary (same `readlink -f` and md5), so this was a stale snapshot, not a
 code bug. `tools/gen_config_data.pl` regenerated the header from this
 host; `perladmin`/`cf_email` is now `joe@hermes.scalability.org`.
 
+**D299i (2026-12-05): `use if` conditions (MVP blocker #4's last item).**
+The full semantics and the limits are in `docs/use_if.md`.
+- **The old folder worked by accident.** `CondFolder` treated `eq` / `ne`
+  / `lt` ... as operators, but the lexer emits them as `IDENT`, so parsing
+  stopped at the first one and the condition was the left operand:
+  `use if $^O eq 'MSWin32' || $^O eq 'cygwin', M` loaded M on Linux
+  (`"linux"` is true), `$^O =~ /MSWin32/` loaded it too, and `?:` was
+  ignored. Anything it could not fold (`$^V`, a constant, `$Config{..}`,
+  `$ENV{..}`, `-e`, `defined &sub`, `eval { require }`, `not`) silently
+  meant "not loaded".
+- **The parser skipped every `use if` statement**, so a pragma behind one
+  (`no if $] >= 5.022, warnings => 'redundant'`, `use if 1, 'warnings'`)
+  had no effect.
+- Now `UseIfFolder` (`src/main.cpp`) evaluates the condition with perl's
+  operators and precedence, every token must be consumed, and a
+  short-circuited operand is parsed but not evaluated. Exact at compile
+  time: `$^O`, `$]`, `$^V` (version-object comparison), `$Config{K}` after
+  `use Config`, `use constant` values (also ones defined from `$^O`),
+  `defined &NAME` for a sub earlier in the file, `eval { require M; 1 }`
+  (native module or `M.pm` on the search path, including `use lib`). Read
+  on the build machine and frozen: `$ENV{..}` and file tests. Anything
+  else (another variable, `-t`, a call, string eval) prints `perlc:
+  warning: the condition of `use if` at FILE line N uses X, which perlc
+  cannot evaluate at compile time; treating it as false`.
+- The statement is then rewritten in the token stream to `use MODULE
+  ARGS;` (or `no MODULE ARGS;`) or removed, so the ordinary `use` / `no`
+  paths handle imports, pragmas and `use constant`. `use if C, M => ()`
+  is M's default import (if.pm passes no arguments), not `use M ()`.
+- Pre-existing, found on the way: `use M 'a', 'b'` (an unparenthesised
+  list of quoted names) imported only `a`; a module already loaded by one
+  package imported nothing into a second package's plain `use M;`; `use
+  M ()` imported `@EXPORT`; `deprecate.pm` did not parse (`caller $i++`)
+  and is now a no-op pragma; `tests/use_if_cond_smoke.pl` and
+  `tests/use_if_noop_smoke.pl` used `use unless`, which perl rejects (no
+  `unless.pm`), so the harness had been reporting them SKIP, never
+  compared. They use `use if !COND` now. perlc still accepts `use unless`.
+Differences that stay (documented in `docs/use_if.md`): `$ENV` / file
+tests are the build machine's; a condition that is an empty list in perl
+(a failed `eval {}` or a failed match used directly) dies "Too few
+arguments" in perl and is false in perlc.
+Tests: `tests/use_if_{smoke,deep}.pl`, `tests/use_if_warn.sh` (run by
+`make test-all`, prints `USE_IF_WARN_OK`), fixtures `tests/lib/E/IfList.pm`,
+`tests/lib/E/IfDebug.pm`, `tests/lib/E/Avail/UseIfAvail.pm`.
+
 **D299h (2026-12-04): format / write, rand, and what real scripts hit.**
 - **format / write (MVP blocker #5) rewritten.** The old version rebuilt
   picture lines from tokens (losing their spacing) and emulated fields with
@@ -1103,8 +1147,8 @@ Tests: `tests/d218_block_hash_assign_{smoke,deep}.pl`.
 
 **D219 (2026-11-09): `use if` condition with braces.** The use-scan and
 the module inliner stop at the depth-0 semicolon, so
-`use if do { ... }, 'utf8';` parses. A non-constant condition does not
-inline the module. Tests: `tests/d219_use_if_block_{smoke,deep}.pl`.
+`use if do { ... }, 'utf8';` parses. (How conditions are evaluated is
+D299i / `docs/use_if.md`.) Tests: `tests/d219_use_if_block_{smoke,deep}.pl`.
 
 **D220 (2026-11-09): `tie` on a typeglob.** `tie *$g, $class, $x` reaches
 `perl_tie` and calls `TIESCALAR` / `TIEARRAY` / `TIEHASH` / `TIEHANDLE`.
@@ -1496,6 +1540,7 @@ eval STRING and eval-defined subs see outer `my`).
 
 | ID | Status | Notes |
 |----|--------|-------|
+| D300 | **open** (found 2026-12-05 by D299i) | `defined &Pkg::name` is false in perlc when `name` was imported into `Pkg` (`package P; use E::IfFlag; ... defined &P::enabled`); perl says true. The unqualified `defined &enabled` inside `P`, and calls, work. A qualified name is not looked up through the package's import map. |
 | D211 | **FIXED 2026-11-08** | **Sub-inlining scoping bug: an inlined user-sub param of a name shared with an enclosing scope leaked the CALLER's slot.** The module-inlining feature (D-cs that added real `.pm` inlining) compiles an inlined sub's body inline, binding each param to a boxed ptr slot. The i64/float *fast* read paths (`emitExprI64` `case NK::ScalarVar`, `emitExprF64` `case NK::ScalarVar`, and the boxed `emitExpr` arm) resolve a scalar *by bare name* via `intScopes_`/`floatScopes_` — an inlined param has no alloca in those maps, so a read silently fell through to an ENCLOSING scope's same-named var. Repro `tests/t_composemod_probe.pl`: `use lib 'tests/lib'; use ComposeMod qw(process); use Helper qw(halver)` where `ComposeMod::process` (inlined) also declares `my ($v)` — `process(20)` printed `40` (leaked `halver`'s own `/2` into `process`'s `*2`) instead of `20`; `direct halver(20)=10` was fine. **Root cause, two-fold:** (1) the fast paths had no awareness that a name is currently an inlined param at all; (2) a naive "drop the param name from the fast-path map on exit" fix was WRONG for nesting: if a DEEPER inlined body shares the param name with a shallower one, popping it on the inner body's exit erases the shallower body's shadow. **Fix — depth counter, not a set:** `CodeGen::inlinedParams_` is `unordered_map<std::string,int>` (`name→open-depth`), incremented/decremented around `tryEmitInline`'s body emission; a read is a shadow iff `inlinedParamDepth_(nm) > 0`. But a body's *own* genuine read of its param (e.g. a FLOAT_PAIR param of the `cplx(float,float)` complex literal) also sees `depth>0` and must NOT be blocked — so `tryEmitInline` sets `inlinedOuterDepth_ = floatScopes_.size()-1` (the floor of THIS body's own scopes) and `inlinedParamOwnSlot_(nm)` returns true iff the name still resolves in `floatScopes_`/`intScopes_` at index ≥ the floor. The guard is therefore **`inlinedParamDepth_(nm) > 0 && !inlinedParamOwnSlot_(nm)`**: block only the *leak*, keep the *own* read. **Regression caught on the way:** an early over-aggressive version did `if (inlinedParamDepth_(nm) > 0) return nullptr;` unconditionally, which nulled `emitExprF64`/`emitExprI64` for the `cplx(re,im)` FLOAT_PAIR path (`emitPackedPairComponents` → `perl_alloc_float_pair`), producing `LLVM verify error: perl_alloc_float_pair(<null operand!>, <null operand!>)` on `tests/mbs.pl` and `tests/cplx_row_deep.pl`. Same bug would strand `fastBB` in `emitF64BinOpWithBigIntGuard` (block created with no terminator); `emitI64OverflowCheckedBinOp` checks null before making blocks so it was safe there. **Final verified:** `tests/mbs.pl` + `tests/cplx_row_deep.pl` compile cleanly (exit 0) and run byte-identical vs perl; `mbs.pl` MATCHES. **Out of scope:** the real `.pm` module inlining itself (that's a separate corpus feature, gated by `tests/realworld`); this closes only the *lexical shadowing during inline-body emission*. **Tests:** `tests/t_lexical_collision.pl` (`doubler(halver($v))` = `20`, the same-name-in-same-scope case), `tests/t_composemod_probe.pl` (cross-module `process(20)=20`, `halver(20)=10`), and the six `tests/t_*_smoke.pl` module probes — all byte-identical vs perl. Serial harness 635/635 PASS, 0 FAIL. |
 | D197 | **FIXED 2026-11-06** | `defined($param)` lies for missing `@_` args when the param gets INT-promoted by Stage 25's ladder: `sub m2 { my ($y) = @_; return defined($y) ? "D" : "U"; }  print m2();` — perl: `U`, perlc: `D`. Root cause, two layers: (1) the ladder's body-use gate (`floatSafe`, the only definedness-adjacent row it had) **never walked the ternary condition at all** — the `? :` node stores its condition in `n->cond` and `floatSafe`'s BinOp case walked only left/right, so a definedness check inside a ternary was invisible; (2) even when reached, the gate had no definedness row: the promoted alloca's undef sentinel numerifies to 0 and the boxed INT is always defined. Fixes: (a) `floatSafe` now walks `n->cond` and returns **false** for a `defined($param)` read (matching sigil-flexibly — the unpack bind's LHS names arrive bare while body scalar reads carry the sigil, so `nm` is e.g. `y` while the operand is `$y`); (b) Stage 37's whole-program pre-pass additionally refuses any proven param whose body observes `defined()` on it before committing to the atArgInt sets (`definedObservesName`). Promotion is preserved for params that never observe definedness (arith-only bodies promote exactly as before). Splice/each adjacency stays scoped out (a separate real-script shape, tracked for the follow-up class). Found by `tests/atarg_int_unbox_*` while landing the perf items. Tests: `tests/d197_defined_promo_{smoke,deep}.pl` (ternary/if/chain/loop/closure observers, the proven path, and the promotion-preserved counterparts) — byte-identical with and without `PERLC_OPT_DISABLE=st37,st40`. |
 | D198 | **FIXED 2026-11-06** (defect re-surfaced as ternary context propagation) | The row as filed ("`wantarray()` inside a de-boxed prologue reads a stale/genuine-LIST context", repro `sub cq {...} print cq(1)`) did not reproduce: (1) real perl prints `want-list` for `print cq(1)` (print args are list context), matching perlc; (2) a 28-position probe battery of wantarray()-reading subs called from every context shape (list-assign/unpack/print/args/void/grep/map/comparator/…) is **byte-identical perlc vs perl** — no stale-stack read reproduces today. Re-deriving the family empirically found the REAL defect hiding under the same repro: **the conditional operator's branch context**. Real Perl propagates the ternary's OWN immediate context to whichever branch runs; perlc's branches were evaluated through a wantarray-*stack* consult (`perl_array_to_list_return` / `perl_current_wantarray_ctx`) that reports the enclosing sub's CALL context — which disagrees with the local context in both directions: a list-context ternary inside a scalar-called sub collapsed its branch (`my @r = $x ? (1,2) : (3)` → `(2)`; `my ($c,$d) = cond ? (1,2) : (3,4)` → `2/undef`; `printf "%d %d", cond ? (1,2) : (3,4)` → `2 0`; `join(",", …)` → `2`; and the same shapes at print/sprintf/map-body positions), and a scalar-position ternary inside a list-called sub expanded (`my $v = 1 ? (1,2) : (3)` inside a list-called sub → `@o=(1,2)` instead of `(2)`). The D198-row repro's historical confusion came from the contents bug, not wantarray. **Fix (context flows through `?:` like real Perl):** (a) `emitArrayPtr` gains a `BinOp "?:` case — list-position ternaries collect the chosen branch *syntactically* into a fresh PerlArray (`collectTernListBranch` helper: `emitArrayPtr`-first per branch, scalar branches become their 1-element list via `perl_array_push_list_or_scalar` — the ArrayLit fallback convention; extend/push both clone, so the `av = rhsArr` non-borrowed backing path can never alias a source var); the branch is emitted under `callCtx_ = 1` so calls in the taken branch see list context; (b) `emitExpr`'s ternary now evaluates branches with plain `emitExpr` (scalar rules — last element for ArrayLit comma-chains, count for map/grep, undef for sort, exactly as the same expression written without the ternary) and keeps the old wantarray-stack consult ONLY in the D87 `return EXPR` mode (`callCtx_ == -1`), where the branch context genuinely IS the sub's runtime call context — `return cond ? (1,2) : (3)` keeps its caller-context semantics in both call contexts; (c) `isExplicitListKind` covers `?:` so the print/say/sprintf arg loops expand it; (d) printf's arg loop expands list-shaped args like print's (mirrors the D145 per-arg loop); (e) MethodCall's arg loop expands a ternary arg like sub-call's `flattenArgInto` (method args are list context too). All other positions (plain `@arr = tern`, `my (%h) = tern`, list-unpack, ArrayLit elements, `join`, CallCodeRef args, map/grep bodies) self-heal through the existing emitArrayPtr-first per-arg/per-element paths. The D95 `(f()) x N` string-repetition recognition is unaffected (parse-level, AST-unchanged). Tests: `tests/d198_ternary_ctx_{smoke,deep}.pl` — both arms of every consuming position, alias independence (fresh-array collect), one-branch-only side effects, branch wantarray in both directions, nested ternaries, list-unpack, printf/sprintf/join/call-args, map-body ternary, and the return-ternary caller-context cases — byte-identical vs real perl. |
@@ -5204,7 +5249,7 @@ Tests: `tests/findbin_{smoke,deep}.pl`, `tests/symbol_{smoke,deep}.pl`,
 - **File::Compare:** `compare` (0 same, 1 different, -1 missing).
 - **File::stat:** overrides `stat`/`lstat` after `use File::stat` to return a blessed object (`->size`/`->mode`/…).
 - **English:** `$PID`/`$OS_ERROR`/`$OSNAME`/… aliases gated on `use English`.
-- **if:** `use if LITERAL, MODULE, ARGS` (compile-time; `if` is `TK::KW_IF`; quoted module names strip the lexer `\x01` prefix).
+- **if:** `use if COND, MODULE, ARGS` (compile-time; `if` is `TK::KW_IF`; quoted module names strip the lexer `\x01` prefix). Conditions: D299i, `docs/use_if.md`.
 - **experimental:** `use experimental 'signatures'` enables the same signature parser as `use feature`.
 - **HTTP::Tiny:** `new`/`get`/`request` HTTP/1.0, no TLS (`can_ssl` is false). Response hash: status/reason/success/content/headers/url. 599 on connect failure.
 - **version:** `version->parse`/`qv`, `numify`/`normal`, `""` and `<=>` overloads.
