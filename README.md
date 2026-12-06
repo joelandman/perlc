@@ -494,9 +494,9 @@ fixed-defect write-ups live there too.
   one alive past its scope, and it is freed with the last ref. A
   container whose name is `local`ized or used by a named sub stays
   allocated.
-- Element arguments are not aliased through `@_` (`sub inc { $_[0]++ }
-  inc($a[1])` leaves `$a[1]` alone), and `foreach` over an array slice
-  does not alias.
+- `@_` aliases its arguments (`sub inc { $_[0]++ } inc($a[1])`
+  increments `$a[1]`), and `foreach`, `map` and `grep` over an array
+  slice alias its elements, as in perl (D292, D299).
 - A dynamic `do FILE`, `eval EXPR`, or runtime `require` re-invokes
   `perlc` + `clang-22` through `/bin/sh` and `dlopen`s the result. That
   is the design, not a gap to close: a binary that reaches one needs

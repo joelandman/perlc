@@ -20,8 +20,8 @@ and the option analysis below are kept as the history of that decision.
 | # | Blocker | Category | Impact | Severity | Evidence | Recommended |
 |---|---------|----------|--------|----------|----------|-------------|
 | 1 | Generated binary is not self-contained (**closed: by design, 2026-11-30**) | Portability | A perlc binary re-invokes the compiler at runtime for `do FILE`, string `eval EXPR`, and dynamic XS: it bakes `PERLC_SELF_PATH` into the linked binary (`main.cpp:1769`) and calls `system("$PERLC --do-lib …")` then `dlopen`s (`runtime.c:909`). Requires perlc + clang-22 + `/bin/sh` + writable `/tmp` on the target. | Critical | Central to "stand alone MVP" — the output is not a standalone native binary. | Decide scope. **Recommended (a): restrict runtime do/eval to compile-time-only** (error if not statically resolvable) — the only low-risk way to ship a self-contained binary (see #1/#6 decision note). (b) bundle a static eval path (embeds a compiler; biggest lift). (c) document "needs toolchain at runtime" + content-addressed `.so` cache — stopgap. Until decided, any do/eval script is not deployable. |
-| 2 | Correctness-gate failures (**closed 2026-12-04**) | Defect | `make test-all` is 931/931 (and `test-opt2`), the mandatory pre-commit gate. | — | TESTS.md scoreboard. | Keep green. |
-| 3 | Module availability for offline/standalone use | Ecosystem | **Resolved (2026-11-16).** 0/31 real scripts fail on missing modules now — the high-frequency core modules are natively implemented and functional at runtime (see writeup below). Standalone MVP no longer needs host Pod::/Archive::/Encode:: modules present. | High | `tests/realworld/` live survey (compile-only) + dedicated runtime tests (`d227`/`d247`/`d257`/`d258`/`d260`/`d251`). | Native path adds opt-in override via `PERLC_NATIVE_OVERRIDE=0` — a user `.pm` in @INC then beats the built-in stub for `require` (see `docs/do-eval-options.md`). Remaining realworld failures are *parser-exporter fidelity* in a few complex host modules, not module availability. |
+| 2 | Correctness-gate failures (**closed 2026-12-04**) | Defect | `make test-all` is 953/953 and `make test-opt2` 953/953 (2026-12-05), the mandatory pre-commit gate. | — | TESTS.md scoreboard. | Keep green. |
+| 3 | Module availability for offline/standalone use | Ecosystem | **Resolved (2026-11-16).** 0/31 real scripts fail on missing modules now — the high-frequency core modules are natively implemented and functional at runtime (see writeup below). Standalone MVP no longer needs host Pod::/Archive::/Encode:: modules present. | High | `tests/realworld/` live survey (compile-only) + dedicated runtime tests (`d227`/`d247`/`d257`/`d258`/`d260`/`d251`). | Native path adds opt-in override via `PERLC_NATIVE_OVERRIDE=0` — a user `.pm` in @INC then beats the built-in stub for `require` (see `docs/do-eval-options.md`). `make test-realworld` (2026-12-05): 28/31 compile, 0 parse errors, 0 missing modules; the other 3 are files not installed on this host. |
 | 4 | Exporter / `import()` full semantics (**closed 2026-12-05, D299i**) | Verified | `%EXPORT_TAGS` / `:tag` / `:all` / `:OK`, default `@EXPORT`, `no Module`, caller-namespace imports (also a second package's `use` of a loaded module), unparenthesised import lists, and `use if` / `no if` with conditions evaluated at compile time (perl's BEGIN timing; `docs/use_if.md`). | — | `tests/use_if_{smoke,deep}.pl`, `tests/use_if_warn.sh`, the Exporter fixtures in `tests/lib/E/`. | Done. Remaining divergences are documented in `docs/use_if.md` (build-machine `$ENV`/file tests; empty-list conditions). |
 | 5 | `format`/`write` runtime fidelity (**closed 2026-12-04, D299h**) | Verified | Rewritten and checked byte-for-byte against perl: 28 programs from perlform and web tutorials (fields, numeric rules, `~`/`~~`, `...`, pages, `$~ $^ $% $= $- $^L $^A`, handles, packages) plus `/usr/bin/ucfq`'s report. | — | `tests/format_write_{smoke,deep}.pl`. | Done. |
 | 6 | Runtime do/eval compiler-spawn cost (**closed: by design, 2026-11-30**) | Perf/Portability | Even once #1 is scoped, every runtime `do`/`eval` currently launches a full perlc+clang compile (seconds each) into `/tmp`. | Med | `runtime.c` `perl_do_file`/`perl_eval_string` use `system()`. | Compile-time resolution / static lib (option (a) above). A content-addressed `.so` cache reduces cold start but still needs the toolchain — keep as a documented stopgap, not the MVP answer. |
@@ -29,14 +29,94 @@ and the option analysis below are kept as the history of that decision.
 | 8 | Auto-parallel `map`/`foreach` | **Landed** (perf) | Closed-body Stage 45/46 (`autopar`, `mappar`, `sortpar`, `outerpar`) landed 2026-11-06…11-22. | Low (perf) | `docs/opt_strat.md`. | Done; arbitrary blocks stay sequential by design. |
 | 9 | DBI beyond SQLite | Scope | Only the SQLite subset is implemented; non-SQLite drivers out of scope. | Low | README. | Keep SQLite-only for MVP. |
 | 10 | valgrind SIGILL on perlc binaries | Env issue | `make test-valgrind` can't run on this host (SIGILL, environmental, noted as D151). | Non-blocker | README/TESTS.md notes. | Track as host-specific, not a code defect. |
+| 11 | Real scripts run wrong (**open, found 2026-12-05**) | Defect | Compiling is not running: the 2026-12-05 runtime survey (`tests/realworld/survey/`) ran 80 invocations of 60 host Perl tools under perl and as perlc binaries. 20 match byte for byte, 38 differ, 21 fail to compile (perl compiles all but one). See "#11" below. | Critical | `tests/realworld/survey/survey.sh` | Work the categories below, largest blast radius first: native module gaps, the two crashes, the `DEBUG` constant warning, then the parse errors. |
 
-## Gate (2026-11-30)
+## Gate (2026-12-05)
 
 `make test-all` = **953 PASS / 0 FAIL** (2026-12-05), then `D271_OK`,
 `D276_OK`, `D259_OK`, `USE_IF_WARN_OK`. #1/#6 closed by design (see the
 decision at the top). #2 and #5 closed (D299h). #4 closed (D299i: `use if`
 conditions, see `docs/use_if.md`). #8 landed. #7, #9, #10 are documented
-scope limits. No MVP blocker is open.
+scope limits. #11 (real scripts run wrong, found by the 2026-12-05
+runtime survey) is open.
+
+## #11 Real scripts run wrong — runtime survey (open, 2026-12-05)
+
+`make test-realworld` only compiles. `tests/realworld/survey/survey.sh`
+runs each case under perl and as a perlc binary with the same args, stdin
+and fixtures (each in its own temp dir, `PERL5LIB=/usr/share/perl5`,
+`LC_ALL=C.UTF-8 TZ=UTC`) and compares stdout+stderr and the exit code.
+It is a survey, not a gate.
+
+First run, 2026-12-05 (HEAD `5a8c946`): 80 cases over 60 scripts. 20
+pass, 38 differ, 21 fail to compile, 1 script missing. Of the 21, perl
+also fails `md5pass` (module not installed); perl compiles the other 20.
+
+Passing: `shasum` (5 cases), `debconf-escape` (2), `piconv` ascii and
+utf8→latin1, `ucfq`, `geteltorito`, `podebconf-report-po`, `update-rc.d`
+and `deb-systemd-helper` usage paths, `ccc-analyzer --version`, `ts`,
+`c_rehash -h`, `grog`, `splitdiff`.
+
+**A. Native modules missing subs and methods (most of the diffs).** The
+module compiles as a native stub, then the call fails at run time:
+
+| Missing | Hit by |
+|---|---|
+| `Archive::Tar->new`, `->iter` | ptar, ptargrep, ptardiff |
+| `App::Prove->new` | prove |
+| `ExtUtils::Installed->new` | instmodsh |
+| `Pod::Checker` (`SUPER::new`) | podchecker |
+| `Pod::Usage->import` | pod2usage |
+| `Text::Diff->import` | ptardiff |
+| `CPAN::Version->vlt`, `App::Cpan->run` | cpan |
+| `Exporter::export_ok_tags` | streamzip |
+| `POSIX::uname`, `POSIX::getcwd` | linux-version, helpztags |
+| `Config::local_patches` | perlbug, perlthanks |
+| `Encode::Alias::define_alias` | mimetype |
+| `Dpkg::Gettext::dgettext` | dpkg-architecture |
+| Encode's encoding list (`piconv -l` prints 10 names) | piconv |
+| `JSON::PP` error text, `-t dumper` keeps UTF-8 bytes and drops the boolean blessing | json_pp |
+| Getopt::Long's `Duplicate specification "V" for option "v"` warning | json_pp |
+| enc2xs `-h` (Getopt::Std `Unknown option` path) | enc2xs |
+
+**B. Crashes.** `free(): invalid pointer` (abort) in `corelist strict`
+(after a spurious `Odd number of elements in hash assignment` at
+`Module/CoreList/Utils.pm` line 2285) and in `pod2html`.
+
+**C. Wrong behaviour in compiled code.**
+- Pod::Simple: `DEBUG > 4` with `DEBUG` a constant sub defined in a
+  `BEGIN` block warns `Argument "DEBUG" isn't numeric` (bareword taken
+  as a string). Every pod2text/pod2man/pod2html case prints it.
+- splain: `die` inside a multi-line `or die "..."` reports line 232;
+  perl says 231. The perldiag reader prints `Unknown escape: E<gt>` and
+  dumps the pod raw.
+- pl2pm writes no `.pm` and misses perl's `$1` uninitialized warning.
+- ptar: `BEGIN { pop @INC if $INC[-1] eq '.' }` warns uninitialized.
+- sha3sum fails on a plain file (`$errmsg` uninitialized, exit 1).
+- zipdetails: `No Central Directory records found` on a valid zip
+  (binary seek/read).
+
+**D. Parse errors on code perl compiles** (script, then module):
+- `$::{"compare_$op"}` stash lookup (combine).
+- `local $"=","` (dshbak).
+- `grep { length && $_ ne '.' }`, `length` with no argument before `&&`
+  (perlivp).
+- `[ '1', '', ,'', ... ]`, an empty list element (inxi). ms_print line
+  428 and h2xs line 2208 need a look.
+- `exec({ $prog[0] } @prog)` (Dpkg/IPC.pm, so all of dpkg-*).
+- `defined *{$fh}{SCALAR}` (File/Rename.pm).
+- `*$$rval{$k}` (Data/Dump.pm, json_xs).
+- `pack "C*" => ...`, a fat comma after a builtin name
+  (Archive/Zip/Member.pm), and `} => __PACKAGE__` (Encode/Unicode.pm).
+- `walksymtable(\%$fullname, ...)` (B.pm, libnetcfg).
+- `delete $^H{regcomp}` (re.pm), and `use re 'eval'` rejected as "not
+  exported" (xsubpp).
+- `Win32_MODE` "not exported by IPC::Run" (chronic).
+
+**E. `BEGIN { unshift @INC, DIR }` is not seen at compile time.**
+aclocal, automake, autoscan, ifnames and texi2any put their own library
+directory on `@INC` that way; perlc's module search does not, so
+`Can't locate Automake/Config.pm`.
 
 ## Resolution and next set (2026-11-16, HEAD `45c3dca`)
 
@@ -260,22 +340,29 @@ high-frequency core ones run correctly at runtime:
     throwing "not defined in %EXPORT_TAGS". The module's own tag-building is
     authoritative; only a bogus *literal bareword* import is rejected
     (matching real Exporter). No test depends on the bogus-tag error.
+- **Superseded 2026-12-05:** all 28 scripts present on the host compile
+  (the 3 others are not installed). The 2026-11-16 note follows.
 - **Why "missing" is now 0 but realworld isn't 31/31.** The 4 remaining
   failures (`perlbug`/`perlthanks`/`CoreList.pm`, `streamzip`/`Bzip2.pm`,
   `zipdetails`/`encoding.pm`) are **parser** errors on advanced Perl inside
   those deep host modules (see next set), not missing modules. #3's
   availability goal is met; standalone MVP needs these host modules present.
 
-### Remaining realworld failures (parser-exporter fidelity — out of #3)
+### Remaining realworld failures, 2026-11-16 (all fixed since; history)
 | Script | Error | Root cause |
 |--------|-------|------------|
 | `perlbug`, `perlthanks` | `Module/CoreList.pm:82 expected ) but got '$'` | host-module parse |
 | `streamzip` | `Compress/Raw/Bzip2.pm:53 unexpected token '}'` | `*{$AUTOLOAD} = sub {$val}` computed-typeglob RHS (D192 model present, this form not emitted) |
 | `zipdetails` | `encoding.pm:48 unexpected token '&'` | host-module parse |
 
-## #1/#6 — do/eval scope decision (pending; recommended: (a))
+## #1/#6 — do/eval scope decision (history; closed by design 2026-11-30)
 
-**Status: open (partially closed).** Not resolved by the #3 work this session.
+**Status: closed by design (2026-11-30).** Option (c) without the cache
+was chosen: runtime `do`/`eval` keeps spawning perlc + clang-22 (see the
+decision at the top of this file). The analysis below is the record of how
+that was decided; its recommendation of (a) was not adopted.
+
+_As written 2026-11-16:_ not resolved by the #3 work this session.
 `perl_do_file()` and `perl_eval_string()` (`src/runtime.c:1347`, `:1692`) still
 `system()` a perlc `--do-lib`/`--eval-lib` compile at runtime and `dlopen` the
 `.so`, so a *dynamic* `do`/`eval` is not self-contained (needs perlc + clang +
@@ -364,12 +451,11 @@ current locations are noted so the blockers stay actionable.
   failures are parser-exporter fidelity, not availability.
 - **#4** — `:DEFAULT` now expands to `@EXPORT` and same-named imported
   subs no longer inherit builtin arity (both fixed 2026-11-16; fixtures in
-  builtin arity (both fixed 2026-11-16; fixtures in
   `tests/` / `tests/lib/E/`). The full `import()` lifecycle is now closed —
   `no Module` un-import, conditional `use if`/`use unless` import lists, and
   caller-namespace injection all work (see writeups below).
-- **#5** — documented in `docs/format_write_design.md`; needs a runtime
-  byte-for-byte check (currently compile-only).
+- **#5** — closed 2026-12-04 (D299h): runtime byte-for-byte check against
+  perl on 28 programs plus `/usr/bin/ucfq` (`tests/format_write_*`).
 - **#7** — DynaLoader-compatible FFI present; genuine perlguts XSUB is a
   documented non-goal (`docs/xs_ffi_design.md`).
 

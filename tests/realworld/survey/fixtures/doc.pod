@@ -1,0 +1,37 @@
+=head1 NAME
+
+demo - a demo B<program> with I<style> and C<code>
+
+=head1 SYNOPSIS
+
+  demo [options] file...
+
+=head1 OPTIONS
+
+=over 4
+
+=item B<-v>
+
+Verbose. See L<perlpod/"Formatting Codes"> and L<http://example.com/>.
+
+=item B<-n> I<count>
+
+Repeat E<lt>countE<gt> times; caf\x{e9} E<eacute>.
+
+=back
+
+=head2 Lists
+
+=over
+
+=item *
+
+one
+
+=item *
+
+two S<non breaking>
+
+=back
+
+=cut
