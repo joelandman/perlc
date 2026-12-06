@@ -72,6 +72,35 @@ Parser::Parser(std::vector<Token> tokens) : toks_(std::move(tokens)) {
                k == TK::KW_ANY || k == TK::KW_ALL || k == TK::KW_NONE || k == TK::KW_UNIQ ||
                k == TK::KW_REDUCE;
     };
+    /* #11: a sub installed by a glob assignment in BEGIN (Pod::Simple's
+       `BEGIN { *DEBUG = sub () {0} unless defined &DEBUG }`) exists before
+       the rest of the file compiles, so a later bare `DEBUG` is a call. */
+    {
+        std::string bpkg = "main";
+        for (size_t i = 0; i < toks_.size(); i++) {
+            if (toks_[i].kind == TK::KW_PACKAGE && i + 1 < toks_.size()) bpkg = toks_[i + 1].text;
+            if (toks_[i].kind != TK::KW_BEGIN || i + 1 >= toks_.size() ||
+                toks_[i + 1].kind != TK::LBRACE) continue;
+            int depth = 0;
+            size_t j = i + 1;
+            for (; j < toks_.size(); j++) {
+                TK k = toks_[j].kind;
+                if (k == TK::LBRACE) depth++;
+                else if (k == TK::RBRACE && --depth == 0) break;
+                else if (k == TK::STAR && j + 3 < toks_.size() &&
+                         toks_[j + 1].kind == TK::IDENT && toks_[j + 2].kind == TK::ASSIGN &&
+                         (toks_[j + 3].kind == TK::KW_SUB || toks_[j + 3].kind == TK::BACKSLASH)) {
+                    const std::string &nm = toks_[j + 1].text;
+                    std::string q = nm.find("::") != std::string::npos ? nm : bpkg + "::" + nm;
+                    beginGlobSubs_.insert(q);
+                    if (toks_[j + 3].kind == TK::KW_SUB && j + 5 < toks_.size() &&
+                        toks_[j + 4].kind == TK::LPAREN && toks_[j + 5].kind == TK::RPAREN)
+                        beginGlobConsts_.insert(q);
+                }
+            }
+            i = j;
+        }
+    }
     std::set<std::string> userSubs;   /* "pkg\x01name" */
     std::vector<std::string> pkgAt(toks_.size());
     std::string pkg = "main";
@@ -1137,7 +1166,7 @@ NodePtr Parser::parseStmtInner() {
         n->sval  = txt.substr(0, s1);                       /* pattern */
         n->name  = txt.substr(s1 + 1, s2 - s1 - 1)         /* replacement */
                  + "\x01" + txt.substr(s2 + 1);             /* flags */
-        if (NodePtr interp = interpRegexPattern(n->sval, line))
+        if (NodePtr interp = interpRegexPattern(n->sval, line, txt.substr(s2 + 1)))
             n->right = std::move(interp);
         /* D235 / opt_strat 18: wrap the bareword s/// in an ExprStmt, just
            like the general expression-statement fallback at line 1061 (and
@@ -3048,7 +3077,7 @@ NodePtr Parser::parseBinding() {
             n->sval  = txt.substr(0, s1);                       /* pattern */
             n->name  = txt.substr(s1 + 1, s2 - s1 - 1)         /* replacement */
                      + "\x01" + txt.substr(s2 + 1);             /* flags */
-            if (NodePtr interp = interpRegexPattern(n->sval, line))
+            if (NodePtr interp = interpRegexPattern(n->sval, line, txt.substr(s2 + 1)))
                 n->right = std::move(interp);   /* pattern built at runtime */
             lhs = std::move(n);
         } else if (check(TK::REGEX)) {
@@ -3056,7 +3085,7 @@ NodePtr Parser::parseBinding() {
             size_t sep = txt.find('\x01');
             std::string pat = txt.substr(0, sep);
             std::string flags = (sep != std::string::npos) ? txt.substr(sep + 1) : "";
-            if (NodePtr interp = interpRegexPattern(pat, line)) {
+            if (NodePtr interp = interpRegexPattern(pat, line, flags)) {
                 auto n = std::make_unique<Node>(); n->kind = NK::RegexMatchInterp;
                 n->line = line;
                 n->left = std::move(lhs);
@@ -3696,7 +3725,42 @@ NodePtr Parser::parsePostfix() {
    runtime. Returns the pattern's InterpolatedStr AST (via the same
    parseStringInterp scanner string literals use), or nullptr when the
    pattern is static (use the compile-time sval). */
-NodePtr Parser::interpRegexPattern(const std::string &pattern, int line) {
+/* #11: under /x a `#` comment (outside a character class, not escaped)
+   runs to the end of the line; perl does not interpolate variables there
+   (Pod::Simple::BlackBox's pattern comments mention $1 .. $6). */
+static std::string stripXComments(const std::string &p) {
+    std::string out;
+    bool inClass = false;
+    for (size_t i = 0; i < p.size(); i++) {
+        char c = p[i];
+        if (c == '\\' && i + 1 < p.size()) { out += c; out += p[++i]; continue; }
+        if (inClass) {
+            if (c == ']') inClass = false;
+            out += c;
+            continue;
+        }
+        if (c == '[') {
+            inClass = true;
+            out += c;
+            if (i + 1 < p.size() && p[i + 1] == '^') out += p[++i];
+            if (i + 1 < p.size() && p[i + 1] == ']') out += p[++i];
+            continue;
+        }
+        if (c == '#') {
+            while (i < p.size() && p[i] != '\n') i++;
+            if (i < p.size()) out += '\n';
+            continue;
+        }
+        out += c;
+    }
+    return out;
+}
+
+NodePtr Parser::interpRegexPattern(const std::string &patternIn, int line,
+                                   const std::string &flags) {
+    std::string pattern = flags.find('x') != std::string::npos &&
+                                  patternIn.find('#') != std::string::npos
+                              ? stripXComments(patternIn) : patternIn;
     for (size_t i = 0; i < pattern.size(); i++) {
         char c = pattern[i];
         if ((c == '$' || c == '@') && i + 1 < pattern.size()) {
@@ -3839,6 +3903,30 @@ NodePtr Parser::parsePrimary() {
 
     if (!inKeyContext_ && check(TK::KW_TIE))
         return parseTie(line);
+
+    /* #11: `exec { $prog[0] } @prog` — the block names the program, the
+       LIST is its argv (always the list form). sval "indirect", args[0]
+       is the program (Dpkg::IPC). */
+    if (!inKeyContext_ && check(TK::IDENT) && cur().text == "exec" &&
+        (peek(1).kind == TK::LBRACE ||
+         (peek(1).kind == TK::LPAREN && peek(2).kind == TK::LBRACE))) {
+        advance();
+        bool hp = match(TK::LPAREN);
+        advance();   /* { */
+        auto n = std::make_unique<Node>(); n->kind = NK::Call; n->line = line;
+        n->name = "exec"; n->sval = "indirect";
+        n->args.push_back(parseExpr());
+        consume(TK::RBRACE, "}");
+        if (!(hp && check(TK::RPAREN)) && !check(TK::SEMI) && !isModifier()) {
+            n->args.push_back(parseListOpArg(hp));
+            while (match(TK::COMMA)) {
+                if ((hp && check(TK::RPAREN)) || check(TK::SEMI) || isModifier()) break;
+                n->args.push_back(parseListOpArg(hp));
+            }
+        }
+        if (hp) consume(TK::RPAREN, ")");
+        return n;
+    }
 
     /* `strict` / `warnings` are pragma keywords but are also usable as
        bareword/package identifiers in expression position — the classic
@@ -5858,7 +5946,7 @@ NodePtr Parser::parsePrimary() {
             n->ival = 1; n->sval = splitPat; n->name = splitFlags;
             /* `split /$pat/` interpolates like `=~ /$pat/`: n->left is
                the pattern built at runtime, ival 2 */
-            if (NodePtr interp = interpRegexPattern(splitPat, line)) {
+            if (NodePtr interp = interpRegexPattern(splitPat, line, splitFlags)) {
                 n->left = std::move(interp);
                 n->ival = 2;
             }
@@ -6157,7 +6245,7 @@ NodePtr Parser::parsePrimary() {
         size_t sep = txt.find('\x01');
         std::string pat = txt.substr(0, sep);
         std::string flags = (sep != std::string::npos) ? txt.substr(sep + 1) : "";
-        if (NodePtr interp = interpRegexPattern(pat, line)) {
+        if (NodePtr interp = interpRegexPattern(pat, line, flags)) {
             auto n = std::make_unique<Node>(); n->kind = NK::RegexMatchInterp;
             n->line = line;
             n->left = makeScalar("_", line);
@@ -6181,7 +6269,7 @@ NodePtr Parser::parsePrimary() {
         auto n = std::make_unique<Node>(); n->kind = NK::QrRegex; n->line = line;
         n->sval = txt.substr(0, sep);
         n->name = (sep != std::string::npos) ? txt.substr(sep + 1) : "";
-        if (NodePtr interp = interpRegexPattern(n->sval, line)) {
+        if (NodePtr interp = interpRegexPattern(n->sval, line, n->name)) {
             n->right = std::move(interp);   /* pattern built at runtime */
         }
         return n;
@@ -6197,7 +6285,7 @@ NodePtr Parser::parsePrimary() {
         /* D258: expression-level bare s/// (Pod::Text::wrap's
            `s/^(.{0,$width})//`) must interpolate like `$x =~ s///`.
            The statement form already did. */
-        if (NodePtr interp = interpRegexPattern(n->sval, line))
+        if (NodePtr interp = interpRegexPattern(n->sval, line, txt.substr(s2 + 1)))
             n->right = std::move(interp);
         return n;
     }
@@ -6248,6 +6336,12 @@ NodePtr Parser::parsePrimary() {
         advance();
         bool hp = match(TK::LPAREN);
         auto n = std::make_unique<Node>(); n->kind = NK::SystemFunc; n->line = line;
+        if (check(TK::LBRACE)) {   /* #11: system { PROG } LIST */
+            advance();
+            n->right = parseExpr();
+            consume(TK::RBRACE, "}");
+            n->sval = "indirect";
+        }
         if (!(hp && check(TK::RPAREN)) && !check(TK::SEMI) && !check(TK::EOF_TOK)
             && !isModifier()) {
             n->left = parseListOpArg(hp);
@@ -6680,6 +6774,15 @@ NodePtr Parser::parsePrimary() {
            Also: bareword at end of expression (e.g. `my $y = mysub;`) is a
            call with no args — real Perl treats barewords as sub calls when
            the name matches a known sub, and errors otherwise. */
+        /* #11: `BEGIN { *DEBUG = sub () {0} }` — an empty prototype takes
+           no arguments: `DEBUG + 1` is DEBUG() + 1, `DEBUG > 4` a compare */
+        if (beginGlobConsts_.count(nm.find("::") != std::string::npos ? nm
+                                   : currentPackage_ + "::" + nm) &&
+            !check(TK::LPAREN) && !check(TK::FATARROW) && !inKeyContext_) {
+            auto n = std::make_unique<Node>(); n->kind = NK::Call;
+            n->name = nm; n->args = NodeList{}; n->line = line; n->ival = 1;
+            return n;
+        }
         if (looksLikeBareCallArg()) {
             return parseBareCall(nm, line);
         }
@@ -6777,8 +6880,9 @@ NodePtr Parser::parsePrimary() {
                     /* D195: a qualified name is a sub call, not a bareword
                        string. `::ZIP_SIG,` is main::ZIP_SIG (a constant or
                        sub). Unqualified `print S_IRUSR, ","` stays a string
-                       below. */
-                    if (nm.find("::") != std::string::npos) {
+                       below. #11: so is a BEGIN glob-installed sub. */
+                    if (nm.find("::") != std::string::npos ||
+                        beginGlobSubs_.count(currentPackage_ + "::" + nm)) {
                         auto n = std::make_unique<Node>(); n->kind = NK::Call;
                         n->name = nm; n->args = NodeList{}; n->line = line;
                         n->ival = 1;
@@ -6839,7 +6943,9 @@ NodePtr Parser::parsePrimary() {
            parses the whole file first, so the name is not a known sub
            yet. Emit a call; codegen calls it only when a sub is
            actually installed, and otherwise keeps the bare word. */
-        if (cur().kind == TK::KW_AND || cur().kind == TK::KW_OR) {
+        if (cur().kind == TK::KW_AND || cur().kind == TK::KW_OR ||
+            beginGlobSubs_.count(nm.find("::") != std::string::npos ? nm
+                                 : currentPackage_ + "::" + nm)) {   /* #11 */
             auto n = std::make_unique<Node>(); n->kind = NK::Call;
             const std::string *iit = resolveImport(nm);
             n->name = (iit ? *iit : nm);
@@ -7167,7 +7273,7 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line) {
            it isn't unambiguous: "a\\$x" also produces a literal '\'
            immediately before a genuine, unescaped $x trigger. Append
            just the $/@ character itself and move on two positions. */
-        if (raw[i] == '\x02' && i + 1 < raw.size() && (raw[i+1] == '$' || raw[i+1] == '@')) {
+        if (raw[i] == '\x02' && i + 1 < raw.size()) {   /* #11: also \{ \[ \- \: */
             cur_s += raw[i+1];
             i += 2;
             continue;

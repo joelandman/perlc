@@ -435,6 +435,7 @@ private:
     std::set<std::string> nativeDefined_;
     std::map<std::string, std::string> nativeTarget_;   /* D301: see main.cpp g_nativeTarget */
     llvm::Function *nativeWrapperFn(const std::string &name);
+    std::string callSubName(const std::string &name);   /* #11 */
     bool isNativeCall(const Node &n);
     llvm::Value *emitNativeReturn(const Node &call);
     void pushSuffixArgs(llvm::Value *av, const Node &n);

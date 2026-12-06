@@ -361,6 +361,15 @@ static bool returnsArrayCount(const Node &e) {
            (e.args[0]->kind == NK::ArrayVar || e.args[0]->kind == NK::DerefArray);
 }
 
+/* #11: `return %h` / `return %$r` / a sub ending in `%h` returns the
+   key/value list in list context and the key count in scalar context. */
+static bool returnsHashList(const Node &e) {
+    if (e.kind == NK::HashVar)
+        return e.name != "ENV" && e.name != "Config" && e.name != "Config::Config" &&
+               e.name != "+" && e.name != "-";
+    return e.kind == NK::DerefHash && e.left;
+}
+
 /* True if the program ties a scalar (`tie $s, ...` / `tie my $s, ...`). */
 static bool hasScalarTieStmt(const Node &n) {
     if (n.kind == NK::TieStmt && n.ival == 0 && n.left &&
@@ -783,7 +792,7 @@ static std::string definedSubName(llvm::Module &mod, const std::string &name);
    name): POSIX::floor, an imported List::Util uniq */
 bool CodeGen::isNativeCall(const Node &n) {
     if (n.kind != NK::Call || n.name.empty() || n.ival == 2) return false;
-    if (mod_->getFunction(subLLVMName(definedSubName(*mod_, n.name)))) return false;
+    if (mod_->getFunction(subLLVMName(callSubName(n.name)))) return false;
     std::string q = n.name;
     if (q.rfind("::", 0) == 0) q = "main" + q;
     else if (q.find("::") == std::string::npos)
@@ -812,6 +821,20 @@ static std::string definedSubName(llvm::Module &mod, const std::string &name) {
             return bare;
     }
     return name;
+}
+
+/* The compiled sub a call by `name` reaches: definedSubName, then (#11) an
+   unqualified name inside `package P` means P::name when that sub exists.
+   Every call path must resolve the same way (the list-context path missed
+   the package and treated `f()` in package M as a non-sub). */
+std::string CodeGen::callSubName(const std::string &name) {
+    std::string r = definedSubName(*mod_, name);
+    if (name.find("::") == std::string::npos && r.find("::") == std::string::npos &&
+        !currentPackage_.empty() && currentPackage_ != "main") {
+        std::string qual = currentPackage_ + "::" + name;
+        if (mod_->getFunction(subLLVMName(qual))) r = qual;
+    }
+    return r;
 }
 
 /* #1 / do-eval-options (a): static `do "literal"` expansion — a `do` whose
@@ -1344,6 +1367,8 @@ void CodeGen::declareRuntime() {
     RT("perl_env_set",    voidTy, pv, pv);
     RT("perl_system",     pv, pv);
     RT("perl_system_list", pv, av);
+    RT("perl_system_prog", pv, pv, av);   /* #11 */
+    RT("perl_exec_prog",   pv, pv, av);
     RT("perl_quotemeta_str", pv, pv);
     RT("perl_get_perl_version", pv);
     RT("perl_get_dollar_rbracket", pv);
@@ -4996,7 +5021,7 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
     if (n.kind == NK::Call &&
         (n.name == "which" || n.name == "File::Which::which" ||
          n.name == "where" || n.name == "File::Which::where") &&
-        !mod_->getFunction(subLLVMName(definedSubName(*mod_, n.name)))) {   /* a user sub wins */
+        !mod_->getFunction(subLLVMName(callSubName(n.name)))) {   /* a user sub wins */
         Value *nm = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
         return callRT("perl_where", {nm});
     }
@@ -5090,7 +5115,7 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
     }
     /* user-defined sub call in list context: call with ctx=1, unwrap result */
     if (n.kind == NK::Call) {
-        std::string resolvedSub = definedSubName(*mod_, n.name);
+        std::string resolvedSub = callSubName(n.name);
         if (auto *fn = mod_->getFunction(subLLVMName(resolvedSub))) {
             Value *argsArr = callRT("perl_array_new", {});
             bool alias = callAliasesArgs(n) || s_aliasSubs.count(aliasKey(resolvedSub));
@@ -5186,6 +5211,18 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         if (isOwnedTemp(obj))
             callRT("perl_free_unless_returned", {obj, result});
         return callRT("perl_unwrap_list_return_own", {result});
+    }
+    /* #11: File::Spec->splitpath / splitdir (and the other class-string
+       special forms) build their own context-adapted result in emitExpr:
+       call it in list context and unwrap, so a list RHS spreads. */
+    if (n.kind == NK::MethodCall && n.left && n.left->kind == NK::StringLit &&
+        (n.left->sval == "File::Spec" || n.left->sval == "File::Spec::Unix")) {
+        int saved = callCtx_;
+        callCtx_ = 1;
+        Value *pv = emitExpr(n);
+        callCtx_ = saved;
+        return callRT(isOwnedTemp(pv) ? "perl_unwrap_list_return_own"
+                                      : "perl_unwrap_list_return", {pv});
     }
     return nullptr;
 }
@@ -5381,7 +5418,7 @@ bool CodeGen::isOwnedTemp(llvm::Value *v) {
         "perl_alloc_flat_array", "perl_alloc_float_pair", "perl_repeat_flat_array", "perl_flat_fill_pair",
         "perl_abs_val", "perl_int_trunc", "perl_sqrt_val",
         "perl_uc_str", "perl_lc_str", "perl_ucfirst_str", "perl_lcfirst_str",
-        "perl_quotemeta_str", "perl_system_list", "perl_get_perl_version",
+        "perl_quotemeta_str", "perl_system_list", "perl_system_prog", "perl_exec_prog", "perl_get_perl_version",
         "perl_pod2usage",
         "perl_chr_val", "perl_ord_val",
         "perl_length", "perl_substr2", "perl_substr3",
@@ -13696,8 +13733,9 @@ static bool hasWantarrayOrUserCall(const Node &n) {
         if (lk == NK::ArrayLit || lk == NK::ArrayVar || lk == NK::MapFunc ||
             lk == NK::GrepFunc || lk == NK::SortFunc || lk == NK::DerefArray ||
             lk == NK::ReverseFunc || lk == NK::SpliceFunc ||
-            ((lk == NK::KeysFunc || lk == NK::ValuesFunc) && n.left->sval != "scalar"))
-            return true;   /* D299h */
+            ((lk == NK::KeysFunc || lk == NK::ValuesFunc) && n.left->sval != "scalar") ||
+            returnsHashList(*n.left))
+            return true;   /* D299h, #11 */
     }
     /* D115: bare `return;` (no expression) also reads the wantarray
        stack now, to decide between an empty list and undef — without
@@ -13711,7 +13749,7 @@ static bool hasWantarrayOrUserCall(const Node &n) {
         n.kind == NK::EachFunc ||
         ((n.kind == NK::KeysFunc || n.kind == NK::ValuesFunc) && n.sval != "scalar")) return true;
     /* implicit last-expr `(1,2,3)` / `@arr` — string eval and `sub f{(1,2)}` */
-    if (n.kind == NK::ArrayLit || n.kind == NK::ArrayVar) return true;
+    if (n.kind == NK::ArrayLit || n.kind == NK::ArrayVar || returnsHashList(n)) return true;
     bool r = false;
     if (n.left)  r = r || hasWantarrayOrUserCall(*n.left);
     if (n.right) r = r || hasWantarrayOrUserCall(*n.right);
@@ -14217,7 +14255,9 @@ Value *CodeGen::emitBlockLast(const Node &n) {
                                    lk == NK::ArrayVar || lk == NK::SpliceFunc ||
                                    lk == NK::EachFunc ||
                                    ((lk == NK::KeysFunc || lk == NK::ValuesFunc) &&
-                                    le.sval != "scalar"));   /* D299h */
+                                    le.sval != "scalar") ||   /* D299h */
+                                   returnsHashList(le));
+
             if (isListProducer && currentSubNeedsWantarray_) {
                 Value *av = emitArrayPtr(le);
                 if (!av) av = callRT("perl_array_new", {});
@@ -14226,7 +14266,7 @@ Value *CodeGen::emitBlockLast(const Node &n) {
                    sort returns undef in scalar context (D29). */
                 if (lk == NK::GrepFunc || lk == NK::MapFunc || lk == NK::SortFunc ||
                     lk == NK::ReverseFunc || lk == NK::EachFunc || returnsArrayCount(le) ||
-                    lk == NK::KeysFunc || lk == NK::ValuesFunc) {
+                    lk == NK::KeysFunc || lk == NK::ValuesFunc || returnsHashList(le)) {
                     auto *i32Ty = Type::getInt32Ty(ctx_);
                     Value *ctx = callRT("perl_current_wantarray_ctx", {});
                     /* D87: only ctx==1 is list; void(2) and scalar(0) are not */
@@ -14290,7 +14330,8 @@ Value *CodeGen::emitBlockLast(const Node &n) {
                                 ((work->left->kind == NK::KeysFunc || work->left->kind == NK::ValuesFunc) &&
                                  work->left->sval != "scalar") ||
                                 (work->left->kind == NK::ReverseFunc &&
-                                 work->left->sval != "scalar_ctx"))) {
+                                 work->left->sval != "scalar_ctx") ||
+                                returnsHashList(*work->left))) {
                 Value *av = emitArrayPtr(*work->left);
                 if (!av) av = callRT("perl_array_new", {});
                 av = ownListArray(av);   /* a list result owns its array */
@@ -14299,7 +14340,7 @@ Value *CodeGen::emitBlockLast(const Node &n) {
                 if (work->left->kind == NK::GrepFunc || work->left->kind == NK::MapFunc ||
                     work->left->kind == NK::SortFunc || work->left->kind == NK::ReverseFunc ||
                     work->left->kind == NK::KeysFunc || work->left->kind == NK::ValuesFunc ||
-                    returnsArrayCount(*work->left)) {
+                    returnsArrayCount(*work->left) || returnsHashList(*work->left)) {
                     auto *i32Ty = Type::getInt32Ty(ctx_);
                     Value *ctx = callRT("perl_current_wantarray_ctx", {});
                     Value *isList = builder_.CreateICmpEQ(ctx, ConstantInt::get(i32Ty, 1));
@@ -14544,9 +14585,7 @@ Value *CodeGen::emitNativeReturn(const Node &call) {
     Value *av = emitArrayPtr(call);
     if (!av) {
         av = callRT("perl_array_new", {});
-        Value *one = emitExpr(call);
-        callRT("perl_array_push", {av, one});
-        freeIfOwned(one);
+        pushListOrScalar(av, emitExpr(call));   /* #11 */
     }
     av = ownListArray(av);
     Value *lv = callRT("perl_array_to_list_return", {av});
@@ -16734,7 +16773,8 @@ void CodeGen::emitStmtInner(const Node &n) {
                         ((n.left->kind == NK::KeysFunc || n.left->kind == NK::ValuesFunc) &&
                          n.left->sval != "scalar") ||
                         (n.left->kind == NK::ReverseFunc &&
-                         n.left->sval != "scalar_ctx"))) {
+                         n.left->sval != "scalar_ctx") ||
+                        returnsHashList(*n.left))) {
             /* return list-producing expr — wrap for list/scalar context at runtime */
             Value *av = emitArrayPtr(*n.left);
             if (!av) av = callRT("perl_array_new", {});
@@ -16744,7 +16784,7 @@ void CodeGen::emitStmtInner(const Node &n) {
             if (n.left->kind == NK::GrepFunc || n.left->kind == NK::MapFunc ||
                 n.left->kind == NK::SortFunc || n.left->kind == NK::ReverseFunc ||
                 n.left->kind == NK::KeysFunc || n.left->kind == NK::ValuesFunc ||
-                returnsArrayCount(*n.left)) {
+                returnsArrayCount(*n.left) || returnsHashList(*n.left)) {
                 auto *i32Ty = Type::getInt32Ty(ctx_);
                 Value *ctx = callRT("perl_current_wantarray_ctx", {});
                 Value *isList = builder_.CreateICmpEQ(ctx, ConstantInt::get(i32Ty, 1));
@@ -17283,6 +17323,11 @@ Value *CodeGen::listScalarValue(const Node &e, Value *av) {
         callRT("perl_free", {cat});
         return r;
     }
+    if (returnsHashList(e)) {   /* #11: scalar(%h) is the key count */
+        auto *i64Ty = Type::getInt64Ty(ctx_);
+        Value *len = callRT("perl_array_len_i64", {av});
+        return callRT("perl_alloc_int", {builder_.CreateSDiv(len, ConstantInt::get(i64Ty, 2))});
+    }
     return callRT("perl_array_len", {av});
 }
 
@@ -17318,9 +17363,11 @@ Value *CodeGen::ownListArray(Value *av) {
    value when it was an owned temp: pushing a call result left the
    original leaked, so `(k => N->new)` never reached DESTROY. */
 void CodeGen::pushExprValue(Value *arr, const Node &e) {
-    Value *v = emitExpr(e);
-    callRT("perl_array_push", {arr, v});
-    freeIfOwned(v);
+    /* #11: a call emitArrayPtr has no list case for (File::Spec->splitpath)
+       can still hand back a list result: spread it. Pushed as one element,
+       its array was freed twice (`my ($v, $d, $f) = File::Spec->splitpath`
+       in Pod::Html::Util::unixify aborted pod2html). */
+    pushListOrScalar(arr, emitExpr(e));
 }
 
 /* Append v (a list result spreads, a scalar is one element). An owned temp
@@ -17898,10 +17945,7 @@ Value *CodeGen::emitExpr(const Node &n) {
                 /* local @arr = LIST — extend newAV with rhs */
                 Value *src = emitArrayPtr(*n.left);
                 if (src) extendFromList(newAV, src);
-                else {
-                    Value *v = emitExpr(*n.left);
-                    callRT("perl_array_push", {newAV, v});
-                }
+                else pushListOrScalar(newAV, emitExpr(*n.left));   /* #11 */
             }
             builder_.CreateStore(newAV, git->second);
         } else if (!lookupArrayScoped(n.name)) {
@@ -18550,9 +18594,7 @@ Value *CodeGen::emitExpr(const Node &n) {
                    (silent type confusion / OOB read otherwise). Matches the
                    pattern already used for @arr=RHS and lvalue slices below. */
                 rhsArr = callRT("perl_array_new", {});
-                Value *v = emitExpr(*n.right);
-                callRT("perl_array_push", {rhsArr, v});
-                freeIfOwned(v);
+                pushListOrScalar(rhsArr, emitExpr(*n.right));   /* #11 */
             }
             callCtx_ = 0;
             bool fromUnderbar = (n.right->kind == NK::ArrayVar && n.right->name == "_");
@@ -21078,9 +21120,7 @@ Value *CodeGen::emitExpr(const Node &n) {
                 /* D105: no promotion needed here — a ScalarVar `elem` (e.g.
                    `[$inner, [3,4]]`) already comes back promoted from
                    emitExpr(ScalarVar) itself. */
-                Value *pv = emitExpr(*elem);
-                callRT("perl_array_push", {av, pv});
-                freeIfOwned(pv);
+                pushListOrScalar(av, emitExpr(*elem));   /* #11 */
             }
         }
         return callRT("perl_ref_array", {av});
@@ -21105,9 +21145,7 @@ Value *CodeGen::emitExpr(const Node &n) {
             if (Value *sub = emitArrayPtr(*elem)) {
                 extendFromList(listArr, sub);
             } else {
-                Value *pv = emitExpr(*elem);
-                callRT("perl_array_push", {listArr, pv});
-                freeIfOwned(pv);
+                pushListOrScalar(listArr, emitExpr(*elem));   /* #11 */
             }
         }
         if (warn_.misc) emitFatalNext(warn_.fMisc); if (warn_.misc) callRT("perl_warn_odd_hash", {listArr, ConstantInt::get(Type::getInt32Ty(ctx_), true ? 1 : 0), warnFileGV(), ConstantInt::get(Type::getInt32Ty(ctx_), n.line)});   /* D299d */
@@ -21658,6 +21696,12 @@ Value *CodeGen::emitExpr(const Node &n) {
         };
         if (n.left) pushSys(*n.left);
         for (auto &a : n.args) pushSys(*a);
+        if (n.sval == "indirect" && n.right) {   /* #11: system { PROG } LIST */
+            Value *prog = emitExpr(*n.right);
+            Value *r = callRT("perl_system_prog", {prog, av});
+            freeIfOwned(prog);
+            return r;
+        }
         return callRT("perl_system_list", {av});
     }
 
@@ -22401,7 +22445,7 @@ Value *CodeGen::emitExpr(const Node &n) {
             freeIfOwned(nm);
             return ref;
         }
-        std::string subName = definedSubName(*mod_, n.name);
+        std::string subName = callSubName(n.name);
         auto *subFn = mod_->getFunction(subLLVMName(subName));
         if (!subFn) {
             /* D301: a native module function's wrapper sub */
@@ -24447,6 +24491,7 @@ Value *CodeGen::emitCall(const Node &n) {
         for (auto &arg : n.args) {
             NK k = arg->kind;
             bool listy = k == NK::ArrayVar || k == NK::DerefArray || k == NK::HashVar ||
+                         k == NK::ArrayLit ||   /* #11: GetOptions(\%o, qw[a b]) */
                          k == NK::ArraySlice || k == NK::HashSlice ||
                          (k == NK::PostfixDeref && arg->sval == "all_array") ||
                          /* strftime($fmt, gmtime($t)) */
@@ -25431,7 +25476,7 @@ Value *CodeGen::emitCall(const Node &n) {
        to where(). where() itself in scalar context returns the match
        COUNT, not a path — verified against the real installed module,
        not guessed. */
-    bool userWhich = mod_->getFunction(subLLVMName(definedSubName(*mod_, n.name))) != nullptr;
+    bool userWhich = mod_->getFunction(subLLVMName(callSubName(n.name))) != nullptr;
     if ((n.name == "which" || n.name == "File::Which::which") && !userWhich) {
         Value *nm = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
         return callRT("perl_which", {nm});
@@ -26069,6 +26114,18 @@ Value *CodeGen::emitCall(const Node &n) {
         return callRT("perl_waitpid", {pid, fl});
     }
     if (n.name == "kill")     return callRT("perl_kill", {buildArgArray()});
+    if (n.name == "exec" && n.sval == "indirect" && !n.args.empty()) {   /* #11 */
+        Value *prog = emitExpr(*n.args[0]);
+        Value *av = callRT("perl_array_new", {});
+        for (size_t i = 1; i < n.args.size(); i++) {
+            if (Value *sub = emitArrayPtr(*n.args[i])) extendFromList(av, sub);
+            else pushListOrScalar(av, emitExpr(*n.args[i]));
+        }
+        Value *r = callRT("perl_exec_prog", {prog, av});
+        callRT("perl_array_free", {av});
+        freeIfOwned(prog);
+        return r;
+    }
     if (n.name == "exec")     return callRT("perl_exec", {buildArgArray()});
     if (n.name == "exit") {
         Value *c = n.args.empty() ? perlInt(0) : emitExpr(*n.args[0]);
@@ -26081,7 +26138,7 @@ Value *CodeGen::emitCall(const Node &n) {
                            n.name == "is_shared" || n.name == "threads::shared::shared_clone" ||
                            n.name == "threads::shared::share" ||
                            n.name == "threads::shared::is_shared") &&
-        !mod_->getFunction(subLLVMName(definedSubName(*mod_, n.name)))) {
+        !mod_->getFunction(subLLVMName(callSubName(n.name)))) {
         std::string fn = n.name.substr(n.name.rfind(':') == std::string::npos ? 0 : n.name.rfind(':') + 1);
         const Node *a0 = n.args.empty() ? nullptr : n.args[0].get();
         if (fn == "shared_clone") {
@@ -26316,21 +26373,11 @@ Value *CodeGen::emitCall(const Node &n) {
         freeIfOwned(sig);
         return ret;
     }
-    std::string resolvedSub = definedSubName(*mod_, n.name);
     /* Intra-package bareword call: an unqualified sub call `cleanEval`
-       inside `package TextEncoding` means TextEncoding::cleanEval.
-       definedSubName() only handles the main:: prefix, so qualify the name
-       against the current package when the bareword call is unqualified and
-       that package-qualified sub actually exists in the module. Only then, so
-       a genuinely undefined sub still falls through to the predeclare/
-       runtime-error paths (real Perl also fails on those). */
-    if (n.name.find("::") == std::string::npos &&
-        resolvedSub.find("::") == std::string::npos &&
-        !currentPackage_.empty() && currentPackage_ != "main") {
-        std::string qual = currentPackage_ + "::" + n.name;
-        if (mod_->getFunction(subLLVMName(qual)))
-            resolvedSub = qual;
-    }
+       inside `package TextEncoding` means TextEncoding::cleanEval (only
+       when that sub exists, so a genuinely undefined sub still falls
+       through to the predeclare/runtime-error paths). */
+    std::string resolvedSub = callSubName(n.name);
     if (auto *fn = mod_->getFunction(subLLVMName(resolvedSub))) {
         /* Stage 40 (E6): known-arity exact-int call site → the `_ai`
            variant takes raw i64 params directly (no args array/push/

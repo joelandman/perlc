@@ -153,6 +153,19 @@ private:
     Token readNumber();
     Token readString(char delim, bool interpolates, char openDelim = 0);
     void appendEscape(char esc, std::string &raw, bool &wide); /* D154: shared "..." / qq{} escape handling */
+    /* #11: inside a string's ${ ... } / @{ ... } block the text is code;
+       its escapes pass through unchanged (strCode_ = brace depth). */
+    int  strCode_ = 0;
+    bool strCodePending_ = false;
+    void noteStrChar(char c, char next) {
+        if (strCode_ > 0) {
+            if (c == '{') strCode_++;
+            else if (c == '}') strCode_--;
+            return;
+        }
+        if (c == '{' && strCodePending_) strCode_ = 1;
+        strCodePending_ = (c == '$' || c == '@') && next == '{';
+    }
     static std::string processEscapes(const std::string &in, bool &wide); /* D154: heredoc bodies */
     Token readHeredoc();
     Token readIdent();

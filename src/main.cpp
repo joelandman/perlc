@@ -1260,6 +1260,46 @@ static std::vector<Token> inlineModules(
     std::vector<Token> modTokens;   /* tokens from all inlined modules */
     std::vector<Token> constToks;   /* synthetic constant sub definitions */
 
+    /* #11: `BEGIN { unshift @INC, '/dir' }` / `push (@INC, "/dir")` runs
+       before the `use` lines below it, so a literal directory joins the
+       module search path (automake, aclocal, autoscan, ifnames). */
+    for (size_t i = 0; i + 1 < tokens.size(); i++) {
+        if (tokens[i].kind != TK::KW_BEGIN || tokens[i + 1].kind != TK::LBRACE) continue;
+        int depth = 0;
+        size_t j = i + 1;
+        for (; j < tokens.size(); j++) {
+            TK k = tokens[j].kind;
+            if (k == TK::LBRACE) depth++;
+            else if (k == TK::RBRACE) { if (--depth == 0) break; }
+            else if ((k == TK::KW_UNSHIFT || k == TK::KW_PUSH) && j + 2 < tokens.size()) {
+                bool front = k == TK::KW_UNSHIFT;
+                size_t q = j + 1;
+                if (tokens[q].kind == TK::LPAREN) q++;
+                if (q + 2 >= tokens.size() || tokens[q].kind != TK::ARRAY ||
+                    tokens[q + 1].kind != TK::IDENT || tokens[q + 1].text != "INC") continue;
+                q += 2;
+                std::vector<std::string> dirs;
+                while (q + 1 < tokens.size() && tokens[q].kind == TK::COMMA &&
+                       tokens[q + 1].kind == TK::STRING) {
+                    std::string d = tokens[q + 1].text;
+                    if (!d.empty() && d[0] == '\x01') d = d.substr(1);
+                    if (d.find('$') != std::string::npos || d.find('@') != std::string::npos) break;
+                    dirs.push_back(d);
+                    q += 2;
+                }
+                for (size_t di = 0; di < dirs.size(); di++) {
+                    const std::string &d = front ? dirs[dirs.size() - 1 - di] : dirs[di];
+                    bool have = false;
+                    for (auto &e : g_extraLibDirs) if (e == d) { have = true; break; }
+                    if (have) continue;
+                    if (front) g_extraLibDirs.insert(g_extraLibDirs.begin(), d);
+                    else g_extraLibDirs.push_back(d);
+                }
+            }
+        }
+        i = j;
+    }
+
     std::vector<std::string> searchDirsBase = {
         baseDir, baseDir + "/lib", "lib", "lib/lib/perl5", "."
     };
@@ -2341,6 +2381,28 @@ static std::vector<Token> inlineModules(
                 modTokens.push_back({TK::SEMI, ";", 0});
             }
             continue;
+        }
+
+        /* #11: `use Getopt::Long qw(:config no_ignore_case ...)` configures
+           at compile time: run Getopt::Long::Configure(...) first. */
+        if (modName == "Getopt::Long") {
+            std::vector<std::string> cfg;
+            bool inCfg = false;
+            for (auto imp : explicitImports) {
+                if (!imp.empty() && imp[0] == '\x01') imp = imp.substr(1);
+                if (imp == ":config") { inCfg = true; continue; }
+                if (inCfg) cfg.push_back(imp);
+            }
+            if (!cfg.empty()) {
+                modTokens.push_back({TK::IDENT, "Getopt::Long::Configure", 0});
+                modTokens.push_back({TK::LPAREN, "(", 0});
+                for (size_t ci = 0; ci < cfg.size(); ci++) {
+                    if (ci) modTokens.push_back({TK::COMMA, ",", 0});
+                    modTokens.push_back({TK::STRING, cfg[ci], 0});
+                }
+                modTokens.push_back({TK::RPAREN, ")", 0});
+                modTokens.push_back({TK::SEMI, ";", 0});
+            }
         }
 
         if (PRAGMAS.count(modName)) continue;

@@ -154,6 +154,7 @@ Token Lexer::readString(char delim, bool interpolates, char openDelim) {
        `openDelim` different from `delim` enables depth tracking. */
     int depth = 1;
     bool tracking = openDelim != 0 && openDelim != delim;
+    strCode_ = 0; strCodePending_ = false;
     while (pos_ < src_.size()) {
         char c = src_[pos_];
         if (tracking && c == openDelim) depth++;
@@ -179,6 +180,7 @@ Token Lexer::readString(char delim, bool interpolates, char openDelim) {
             continue;
         }
         if (c == '\n') line_++;
+        noteStrChar(c, pos_ + 1 < src_.size() ? src_[pos_ + 1] : 0);
         raw += c;
         pos_++;
     }
@@ -265,7 +267,22 @@ void Lexer::appendEscape(char esc, std::string &raw, bool &wide) {
            an escaped literal from a real interpolation trigger. */
         case '$':  raw += '\x02'; raw += '$'; break;
         case '@':  raw += '\x02'; raw += '@'; break;
-        default:   raw += '\\'; raw += esc; break;
+        default:
+            /* #11: perl drops the backslash of an unrecognized
+               non-word escape ("\\\(bu" is \(bu, "\." is "."). `{ [ - :`
+               after a variable stop a subscript, an arrow or a package
+               name: they get the D51 \x02 escaped-literal marker. */
+            if (strCode_ > 0) { raw += '\\'; raw += esc; break; }
+            if (esc == '{' || esc == '[' || esc == '-' || esc == ':') {
+                raw += '\x02'; raw += esc;
+                break;
+            }
+            if (!isalnum((unsigned char)esc) && esc != '_' &&
+                !isspace((unsigned char)esc) && (unsigned char)esc < 0x80) {
+                raw += esc;
+                break;
+            }
+            raw += '\\'; raw += esc; break;
     }
 }
 
@@ -474,6 +491,7 @@ std::string Lexer::processEscapes(const std::string &in, bool &wide) {
             tmp.appendEscape(esc, out, wide);
             continue;
         }
+        tmp.noteStrChar(c, tmp.pos_ + 1 < tmp.src_.size() ? tmp.src_[tmp.pos_ + 1] : 0);
         out += c;
         tmp.pos_++;
     }
@@ -833,6 +851,7 @@ std::vector<Token> Lexer::tokenize() {
                 std::string raw;
                 bool qqWide = false;
                 int depth = 1;
+                strCode_ = 0; strCodePending_ = false;
                 while (pos_ < src_.size() && depth > 0) {
                     char ch = src_[pos_];
                     if (ch == '\\' && pos_+1 < src_.size()) {
@@ -851,6 +870,7 @@ std::vector<Token> Lexer::tokenize() {
                     if (ch == '{') depth++;
                     else if (ch == '}') { if (--depth == 0) { pos_++; break; } }
                     if (ch == '\n') line_++;
+                    noteStrChar(ch, pos_ + 1 < src_.size() ? src_[pos_ + 1] : 0);
                     raw += ch; pos_++;
                 }
                 Token t{TK::STRING, dq ? "\x01" + raw : raw, line_};
@@ -906,6 +926,7 @@ std::vector<Token> Lexer::tokenize() {
                     std::string raw;
                     bool qxWide = false;
                     int depth = 1;
+                    strCode_ = 0; strCodePending_ = false;
                     while (pos_ < src_.size() && depth > 0) {
                         char ch = src_[pos_];
                         if (ch == '\\' && pos_ + 1 < src_.size()) {
@@ -917,6 +938,7 @@ std::vector<Token> Lexer::tokenize() {
                         if (ch == '{') depth++;
                         else if (ch == '}') { if (--depth == 0) { pos_++; break; } }
                         if (ch == '\n') line_++;
+                        noteStrChar(ch, pos_ + 1 < src_.size() ? src_[pos_ + 1] : 0);
                         raw += ch; pos_++;
                     }
                     toks.push_back({TK::BACKTICK, "\x01" + raw, line_});

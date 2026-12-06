@@ -320,6 +320,52 @@ Tests: `tests/d300_defined_sub_{smoke,deep}.pl`.
   for the invocant.
 Tests: `tests/d301_native_coderef_{smoke,deep}.pl`.
 
+**D306-D310 (2026-12-05), MVP blocker #11: found by the runtime survey
+(`tests/realworld/survey/`).**
+- **D306: list returns.** `return %h` and a sub ending in `%h` (or
+  `%$r`) returned the key count in list context; they now return the
+  key/value list (and the count in scalar context). `Module::CoreList`'s
+  `_undelta` warned "Odd number of elements". A list-context call to an
+  unqualified sub inside `package P` (`sort { } f()` in `M`) missed
+  `P::f` (`callSubName`), so it sorted one list wrapper; `corelist`
+  aborted with `free(): invalid pointer`. A call result that
+  `emitArrayPtr` has no list case for (`File::Spec->splitpath`) was
+  pushed into a list as one element and freed twice; the `!av`
+  fallbacks now spread a list result, and File::Spec class methods have
+  a list case. `pod2html` aborted in `Pod::Html::Util::unixify`.
+- **D307: a sub installed in BEGIN** (`BEGIN { *DEBUG = sub () {0} unless
+  defined &DEBUG }`, `*X = \&f`) is a known sub for the rest of the file
+  (perl runs BEGIN before compiling on). The parser pre-scans BEGIN blocks
+  (`beginGlobSubs_`); a bare `DEBUG` is a call, and with an empty
+  prototype it takes no arguments (`DEBUG > 4`, `DEBUG + 1`). Every
+  Pod::Simple user printed `Argument "DEBUG" isn't numeric`.
+- **D308: string escapes and /x comments.** perl drops the backslash of an
+  unrecognized non-word escape in a double-quoted string (`"\\\(bu"` is
+  `\(bu`); perlc kept it (pod2man's bullets). `\{ \[ \- \:` get the
+  D51 escaped-literal marker so `"$x\{a}"` stays unsubscripted; inside a
+  `${ }` / `@{ }` block the text is code and keeps its escapes. A `#`
+  comment in an `/x` pattern is not interpolated (Pod::Simple's comments
+  name `$1`..`$6`, which warned uninitialized).
+- **D309: Getopt::Long.** A `qw[...]` spec list after the hash ref lost
+  all but its last spec (a LIST builtin's ArrayLit argument now spreads).
+  `use Getopt::Long qw(:config ...)` now configures. `:s` / `:i` with no
+  value give `""` / `0` instead of eating the next option. Names that
+  collide under ignore_case warn `Duplicate specification "V" for option
+  "v"` as perl does, and the later spec wins. `--noX` negates like
+  `--no-X`.
+- **D310:** `BEGIN { unshift @INC, 'DIR' }` / `push` with literal
+  directories joins the module search path before the following `use`
+  (aclocal, automake). `exec { PROG } LIST` and `system { PROG } LIST`
+  parse, run PROG with LIST as its argv, never through the shell
+  (Dpkg::IPC).
+- Not covered: perl's `Can't exec "PROG": ...` warning when `system` or
+  `exec` cannot start the program. `local our @x` does not parse.
+Tests: `tests/d306_list_return_{smoke,deep}.pl`,
+`tests/d307_begin_glob_sub_{smoke,deep}.pl`,
+`tests/d308_escape_xcomment_{smoke,deep}.pl`,
+`tests/d309_getopt_long_{smoke,deep}.pl`,
+`tests/d310_begin_inc_exec_{smoke,deep}.pl` (+ `tests/lib/D310/`).
+
 **D305 (2026-12-05, found by D301): File::Basename suffixes.**
 - **`fileparse` suffixes are patterns.** perl matches each suffix as
   `(SUFFIX)$` under `/s`. perlc compared literal strings and skipped
@@ -1666,6 +1712,11 @@ eval STRING and eval-defined subs see outer `my`).
 
 | ID | Status | Notes |
 |----|--------|-------|
+| D306 | **FIXED 2026-12-05** | `return %h` in list context, package-qualified list calls, list results spread in list assignments (the corelist and pod2html aborts). See "D306-D310" above. |
+| D307 | **FIXED 2026-12-05** | Subs installed by a glob assignment in BEGIN are known subs; empty prototype takes no arguments. See "D306-D310" above. |
+| D308 | **FIXED 2026-12-05** | Unrecognized punctuation escapes drop the backslash; `/x` comments are not interpolated. See "D306-D310" above. |
+| D309 | **FIXED 2026-12-05** | Getopt::Long: qw spec lists, `:config` import, optional values, duplicate-spec warning, `--noX`. See "D306-D310" above. |
+| D310 | **FIXED 2026-12-05** | `BEGIN { unshift @INC, DIR }`; `exec`/`system { PROG } LIST`. See "D306-D310" above. |
 | D305 | **FIXED 2026-12-05** | File::Basename suffixes: `fileparse` matches them as patterns (and `qr//`), every suffix is tried, array arguments spread, `basename` edge cases. See "D305" above. |
 | D301 | **FIXED 2026-12-05** | Native module functions as code values (`\&POSIX::floor`, `P->can('max')`), `return NATIVE(...)` in list context, `strftime($f, gmtime($t))`, `UNIVERSAL::can`. See "D301" above. |
 | D302 | **FIXED 2026-12-05** | `\&name->(...)` precedence, and file-scope `@_` passing `(0)`. See "D302-D304" above. |

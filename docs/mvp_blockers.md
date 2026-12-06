@@ -20,7 +20,7 @@ and the option analysis below are kept as the history of that decision.
 | # | Blocker | Category | Impact | Severity | Evidence | Recommended |
 |---|---------|----------|--------|----------|----------|-------------|
 | 1 | Generated binary is not self-contained (**closed: by design, 2026-11-30**) | Portability | A perlc binary re-invokes the compiler at runtime for `do FILE`, string `eval EXPR`, and dynamic XS: it bakes `PERLC_SELF_PATH` into the linked binary (`main.cpp:1769`) and calls `system("$PERLC --do-lib …")` then `dlopen`s (`runtime.c:909`). Requires perlc + clang-22 + `/bin/sh` + writable `/tmp` on the target. | Critical | Central to "stand alone MVP" — the output is not a standalone native binary. | Decide scope. **Recommended (a): restrict runtime do/eval to compile-time-only** (error if not statically resolvable) — the only low-risk way to ship a self-contained binary (see #1/#6 decision note). (b) bundle a static eval path (embeds a compiler; biggest lift). (c) document "needs toolchain at runtime" + content-addressed `.so` cache — stopgap. Until decided, any do/eval script is not deployable. |
-| 2 | Correctness-gate failures (**closed 2026-12-04**) | Defect | `make test-all` is 953/953 and `make test-opt2` 953/953 (2026-12-05), the mandatory pre-commit gate. | — | TESTS.md scoreboard. | Keep green. |
+| 2 | Correctness-gate failures (**closed 2026-12-04**) | Defect | `make test-all` is 963/963 and `make test-opt2` 963/963 (2026-12-06), the mandatory pre-commit gate. | — | TESTS.md scoreboard. | Keep green. |
 | 3 | Module availability for offline/standalone use | Ecosystem | **Resolved (2026-11-16).** 0/31 real scripts fail on missing modules now — the high-frequency core modules are natively implemented and functional at runtime (see writeup below). Standalone MVP no longer needs host Pod::/Archive::/Encode:: modules present. | High | `tests/realworld/` live survey (compile-only) + dedicated runtime tests (`d227`/`d247`/`d257`/`d258`/`d260`/`d251`). | Native path adds opt-in override via `PERLC_NATIVE_OVERRIDE=0` — a user `.pm` in @INC then beats the built-in stub for `require` (see `docs/do-eval-options.md`). `make test-realworld` (2026-12-05): 28/31 compile, 0 parse errors, 0 missing modules; the other 3 are files not installed on this host. |
 | 4 | Exporter / `import()` full semantics (**closed 2026-12-05, D299i**) | Verified | `%EXPORT_TAGS` / `:tag` / `:all` / `:OK`, default `@EXPORT`, `no Module`, caller-namespace imports (also a second package's `use` of a loaded module), unparenthesised import lists, and `use if` / `no if` with conditions evaluated at compile time (perl's BEGIN timing; `docs/use_if.md`). | — | `tests/use_if_{smoke,deep}.pl`, `tests/use_if_warn.sh`, the Exporter fixtures in `tests/lib/E/`. | Done. Remaining divergences are documented in `docs/use_if.md` (build-machine `$ENV`/file tests; empty-list conditions). |
 | 5 | `format`/`write` runtime fidelity (**closed 2026-12-04, D299h**) | Verified | Rewritten and checked byte-for-byte against perl: 28 programs from perlform and web tutorials (fields, numeric rules, `~`/`~~`, `...`, pages, `$~ $^ $% $= $- $^L $^A`, handles, packages) plus `/usr/bin/ucfq`'s report. | — | `tests/format_write_{smoke,deep}.pl`. | Done. |
@@ -33,7 +33,7 @@ and the option analysis below are kept as the history of that decision.
 
 ## Gate (2026-12-05)
 
-`make test-all` = **953 PASS / 0 FAIL** (2026-12-05), then `D271_OK`,
+`make test-all` = **963 PASS / 0 FAIL** (2026-12-06), then `D271_OK`,
 `D276_OK`, `D259_OK`, `USE_IF_WARN_OK`. #1/#6 closed by design (see the
 decision at the top). #2 and #5 closed (D299h). #4 closed (D299i: `use if`
 conditions, see `docs/use_if.md`). #8 landed. #7, #9, #10 are documented
@@ -56,6 +56,19 @@ Passing: `shasum` (5 cases), `debconf-escape` (2), `piconv` ascii and
 utf8→latin1, `ucfq`, `geteltorito`, `podebconf-report-po`, `update-rc.d`
 and `deb-systemd-helper` usage paths, `ccc-analyzer --version`, `ts`,
 `c_rehash -h`, `grog`, `splitdiff`.
+
+**Progress (2026-12-05, D306-D310, TESTS.md):** 28 of 80 cases pass
+(was 20). Fixed: both `free()` crashes (`return %h`, list calls inside
+packages, list results pushed as one element), Pod::Simple's `DEBUG`
+(BEGIN glob-installed subs), the `/x` comment and `"\("` escapes
+(pod2text, pod2man, pod2html now match), Getopt::Long's qw spec lists,
+`:config` import, optional values and duplicate warning (json_pp's
+default and canonical runs match), `BEGIN { unshift @INC }`, and
+`exec`/`system { PROG } LIST`. Also found: `Archive::Tar`, `App::Prove`,
+`App::Cpan`, `CPAN::Version`, `ExtUtils::Packlist`, `ExtUtils::Installed`
+and `Encode::Alias` are on the PRAGMAS skip list (main.cpp, since
+e1ca2a5), so their real source never loads; category A for those
+means removing them and compiling the real modules.
 
 **A. Native modules missing subs and methods (most of the diffs).** The
 module compiles as a native stub, then the call fails at run time:

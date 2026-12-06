@@ -128,6 +128,8 @@ private:
     const std::map<std::string, std::string> *nativeTarget_ = nullptr;  /* D301 */
     std::set<std::string> nativeWraps_;   /* D301: module functions taken as code values */
     std::set<std::string> canNames_;      /* D301: literal `->can('NAME')` names */
+    std::set<std::string> beginGlobSubs_; /* #11: "Pkg::NAME" from BEGIN { *NAME = sub ... } */
+    std::set<std::string> beginGlobConsts_; /* #11: the `sub () {...}` ones (take no args) */
     void noteNativeRef(const std::string &name);
     void appendNativeWrappers(NodeList &stmts);
     std::map<std::string,NodePtr>     constMap_;   /* constant name → parsed AST */
@@ -264,7 +266,8 @@ private:
     NodePtr parseHashKeySingle(); /* $h{"a","b"} multi-dim-emulation key */
     /* D120: subscript group(s) inside interpolated strings — see
        parseStringInterp for the node shapes. */
-    NodePtr interpRegexPattern(const std::string &pattern, int line);
+    NodePtr interpRegexPattern(const std::string &pattern, int line,
+                               const std::string &flags = "");
     NodePtr parseSubscriptGroup(const std::string &raw, size_t &i, int line,
                                 const char *nameRef, bool isOpenBracket,
                                 NodePtr exprRef = nullptr);

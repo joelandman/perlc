@@ -16357,6 +16357,40 @@ PerlValue *perl_kill(PerlArray *args) {
     return perl_alloc_int(n);
 }
 
+/* #11: exec { PROG } LIST / system { PROG } LIST — PROG is the file run,
+   LIST its argv (argv[0] may differ), never through the shell */
+static char **prog_argv(PerlArray *args) {
+    long long n = args ? args->len : 0;
+    char **argv = (char **)calloc((size_t)n + 1, sizeof(char *));
+    for (long long i = 0; argv && i < n; i++) argv[i] = perl_to_string_dup(args->elems[i]);
+    return argv;
+}
+PerlValue *perl_exec_prog(PerlValue *prog, PerlArray *args) {
+    char *p = perl_to_string_dup(prog);
+    char **argv = prog_argv(args);
+    fflush(stdout); fflush(stderr);
+    if (argv && argv[0]) execvp(p, argv);
+    for (long long i = 0; argv && args && i < args->len; i++) free(argv[i]);
+    free(argv); free(p);
+    return perl_alloc_bool(0);
+}
+PerlValue *perl_system_prog(PerlValue *prog, PerlArray *args) {
+    fflush(stdout); fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) { perl_set_dollar_question(-1); return perl_alloc_int(-1); }
+    if (pid == 0) {
+        char *p = perl_to_string_dup(prog);
+        char **argv = prog_argv(args);
+        if (argv && argv[0]) execvp(p, argv);
+        _exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) { perl_set_dollar_question(-1); return perl_alloc_int(-1); }
+    perl_set_dollar_question(status);
+    perl_sig_poll();
+    return perl_alloc_int(status);
+}
+
 PerlValue *perl_exec(PerlArray *args) {
     if (!args || args->len < 1) return perl_alloc_undef();
     if (args->len == 1) {
@@ -18578,10 +18612,12 @@ typedef struct {
     char *names[8];
     int   nnames;
     char  type;      /* 0, 's', 'i', 'f' */
+    int   optional;  /* `:s` — the value may be absent */
     char  collect;   /* 0, '@', '%' */
     int   negatable;
     int   incr;
     PerlValue *target; /* explicit \$x / \@x / \%x, or NULL (use optHash) */
+    const char *orig;  /* the spec as written (for the duplicate warning) */
 } GetoptSpec;
 
 static void getopt_parse_spec(const char *spec, GetoptSpec *out) {
@@ -18599,6 +18635,7 @@ static void getopt_parse_spec(const char *spec, GetoptSpec *out) {
     if (len > 0 && (buf[len - 1] == 's' || buf[len - 1] == 'i' || buf[len - 1] == 'f') &&
         len > 1 && (buf[len - 2] == '=' || buf[len - 2] == ':')) {
         out->type = buf[len - 1];
+        out->optional = buf[len - 2] == ':';
         buf[len - 2] = '\0';
         len -= 2;
     } else if (len > 0 && buf[len - 1] == '!') {
@@ -18656,7 +18693,8 @@ PerlValue *perl_getopt_configure(PerlArray *args) {
    long name when auto_abbrev is on */
 static GetoptSpec *getopt_find_spec_cfg(GetoptSpec *specs, int nspecs, const char *name,
                                         int icase, int allowAbbrev) {
-    for (int k = 0; k < nspecs; k++)
+    /* #11: a later spec redefines a name (perl's %opctl is overwritten) */
+    for (int k = nspecs - 1; k >= 0; k--)
         for (int a = 0; a < specs[k].nnames; a++)
             if ((icase ? strcasecmp(specs[k].names[a], name) : strcmp(specs[k].names[a], name)) == 0)
                 return &specs[k];
@@ -18815,6 +18853,7 @@ PerlValue *perl_getopt_long(PerlArray *args, PerlArray *argv_arr) {
         PerlValue *specPV = args->elems[i++];
         if (specPV->tag != PERL_STRING) continue;
         getopt_parse_spec(perl_to_string(specPV), &specs[nspecs]);
+        specs[nspecs].orig = perl_to_string(specPV);
         if (i < args->len) {
             PerlTag t = args->elems[i]->tag;
             if (t == PERL_REF_SCALAR || t == PERL_REF_ARRAY || t == PERL_REF_HASH ||
@@ -18823,6 +18862,44 @@ PerlValue *perl_getopt_long(PerlArray *args, PerlArray *argv_arr) {
             }
         }
         nspecs++;
+    }
+
+    /* #11: Getopt::Long's ParseOptionSpec warns when a name is already
+       taken (after lowercasing under ignore_case, except single-letter
+       names with bundling): json_pp's 'v' and 'V'. A negatable `x!` also
+       takes "nox" and "no-x". */
+    {
+        char *seen[512];
+        int nseen = 0;
+        for (int k = 0; k < nspecs; k++) {
+            for (int a = 0; a < specs[k].nnames; a++) {
+                const char *nm = specs[k].names[a];
+                size_t L = strlen(nm);
+                char *low = malloc(L + 4);
+                for (size_t q = 0; q <= L; q++)
+                    low[q] = (s_go_ignore_case && !(s_go_bundling && L == 1))
+                                 ? (char)tolower((unsigned char)nm[q]) : nm[q];
+                int dup = 0;
+                for (int q = 0; q < nseen && !dup; q++) dup = !strcmp(seen[q], low);
+                if (dup) {
+                    char buf[600];
+                    snprintf(buf, sizeof buf, "Duplicate specification \"%s\" for option \"%s\"\n",
+                             specs[k].orig ? specs[k].orig : nm, low);
+                    warn_emit(buf);
+                }
+                if (nseen < 510) {
+                    seen[nseen++] = low;
+                    if (specs[k].negatable && nseen < 508) {
+                        char *n1 = malloc(L + 4), *n2 = malloc(L + 4);
+                        snprintf(n1, L + 4, "no%s", low);
+                        snprintf(n2, L + 4, "no-%s", low);
+                        seen[nseen++] = n1;
+                        seen[nseen++] = n2;
+                    }
+                } else free(low);
+            }
+        }
+        for (int q = 0; q < nseen; q++) free(seen[q]);
     }
 
     PerlArray *leftover = perl_array_new();
@@ -18885,6 +18962,12 @@ PerlValue *perl_getopt_long(PerlArray *args, PerlArray *argv_arr) {
             if (!sp && negate) {          /* --no-x for a non-negatable "no-x" */
                 sp = NULL;
             }
+            if (sp && negate && !sp->negatable) sp = NULL;
+            /* #11: --noverbose, perl's other spelling of --no-verbose */
+            if (!sp && !negate && !strncmp(namebuf, "no", 2) && namebuf[2]) {
+                GetoptSpec *ns = getopt_find_spec_cfg(specs, nspecs, namebuf + 2, s_go_ignore_case, 0);
+                if (ns && ns->negatable) { sp = ns; negate = 1; }
+            }
             if (!sp) {
                 if (s_go_pass_through) {  /* D299c: left in @ARGV, not an error */
                     perl_array_push(leftover, tok);
@@ -18905,10 +18988,13 @@ PerlValue *perl_getopt_long(PerlArray *args, PerlArray *argv_arr) {
             if (sp->type) {
                 const char *raw = NULL;
                 int consumedNext = 0;
+                const char *nx = (!eq && idx + 1 < n) ? perl_to_string(argv_arr->elems[idx + 1]) : NULL;
                 if (eq) {
                     raw = eq + 1;
-                } else if (idx + 1 < n) {
-                    raw = perl_to_string(argv_arr->elems[idx + 1]);
+                } else if (sp->optional && (!nx || (nx[0] == '-' && nx[1] != '\0'))) {
+                    raw = sp->type == 's' ? "" : "0";   /* #11: `:s` with no value */
+                } else if (nx) {
+                    raw = nx;
                     consumedNext = 1;
                 } else {
                     ok = 0; idx++; continue;
