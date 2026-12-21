@@ -260,7 +260,7 @@ static bool installMissingModules(const std::vector<Token> &tokens,
         "English","if","experimental","PerlIO","PerlIO::scalar",
         "HTTP::Tiny","version","autodie",
         "Term::ReadLine","CGI","MIME::QuotedPrint","Digest","Text::Tabs",
-        "FileHandle","IO::Seekable","IO::Pipe","IO::Select","IO::Socket::UNIX",
+        "FileHandle","IO::Seekable","IO::Pipe","IO::Select","IO::Socket::UNIX","IO::Zlib",
         "SelectSaver","Fatal","open","Test::More",
     };
 
@@ -364,6 +364,34 @@ scanExports(const std::vector<Token> &toks)
         /* find semicolon as end bound */
         size_t end = j;
         while (end < toks.size() && toks[end].kind != TK::SEMI) end++;
+        /* #11: a computed list — Archive::Tar::Constant's
+           `@EXPORT = Archive::Tar::Constant->_list_consts(__PACKAGE__)`
+           returns the subs with an empty prototype, i.e. its constants.
+           For a call perlc cannot evaluate, export the module's
+           `use constant` names. */
+        bool computed = false;
+        for (size_t q = j; q < end; q++)
+            if (toks[q].kind == TK::ARROW ||
+                (toks[q].kind == TK::IDENT && q + 1 < end && toks[q + 1].kind == TK::LPAREN))
+                { computed = true; break; }
+        if (computed) {
+            std::vector<std::string> names;
+            for (size_t q = 0; q + 2 < toks.size(); q++) {
+                if (toks[q].kind != TK::KW_USE || toks[q + 1].text != "constant") continue;
+                if (toks[q + 2].kind == TK::IDENT) { names.push_back(toks[q + 2].text); continue; }
+                if (toks[q + 2].kind != TK::LBRACE) continue;
+                int d = 0;
+                for (size_t r = q + 2; r < toks.size(); r++) {
+                    TK k = toks[r].kind;
+                    if (k == TK::LBRACE || k == TK::LPAREN || k == TK::LBRACKET) d++;
+                    else if (k == TK::RBRACE || k == TK::RPAREN || k == TK::RBRACKET) { if (--d == 0) break; }
+                    else if (d == 1 && k == TK::IDENT && r + 1 < toks.size() &&
+                             toks[r + 1].kind == TK::FATARROW) names.push_back(toks[r].text);
+                }
+            }
+            result[arrName] = names;
+            continue;
+        }
         result[arrName] = extractQw(toks, j, end);
     }
     /* Exporter mechanism, phase 1b: %EXPORT_TAGS = (tag => [...], ...).
@@ -1239,10 +1267,6 @@ static std::vector<Token> inlineModules(
         "Text::CSV","Text::CSV_PP","Text::CSV_XS","Hash::Util",
         "Try::Tiny","List::MoreUtils","Term::ANSIColor","Encode",
         "Pod::Usage",
-        "Archive::Tar",
-        "App::Prove","App::Cpan","CPAN::Version",
-        "ExtUtils::Packlist","ExtUtils::Installed",
-        "Encode::Alias",
         "FindBin","Symbol","IPC::Open2","IPC::Open3",
         "IO::Handle","IO::File","IO::Socket","IO::Socket::INET","IO::Socket::IP",
         "Socket","MIME::Base64","Digest::MD5","Digest::SHA",
@@ -1250,7 +1274,7 @@ static std::vector<Token> inlineModules(
         "English","if","experimental","PerlIO","PerlIO::scalar",
         "HTTP::Tiny","version","autodie",
         "Term::ReadLine","CGI","MIME::QuotedPrint","Digest","Text::Tabs",
-        "FileHandle","IO::Seekable","IO::Pipe","IO::Select","IO::Socket::UNIX",
+        "FileHandle","IO::Seekable","IO::Pipe","IO::Select","IO::Socket::UNIX","IO::Zlib",
         "SelectSaver","Fatal","open","Test::More",
         /* deprecate: warns only for a module loaded from perl's core
            library that has left the core; a no-op for programs */
@@ -1544,6 +1568,23 @@ static std::vector<Token> inlineModules(
                 auto expanded = inlineModules(modToks, dirOf(fullPath), loaded, importMap, constMap, parser,
                                                /*isMainScript=*/false, /*explicitImportNames=*/{});
                 if (!expanded.empty() && expanded.back().kind == TK::EOF_TOK) expanded.pop_back();
+                /* #11: a module reached only by a run-time `require` that perlc
+                   cannot parse (CPAN::Meta::YAML's `use B`, under TAP::Harness's
+                   `eval { require ... }`) must not fail the whole build: leave
+                   it to the run-time require, which fails (inside an eval,
+                   catchably) the way a missing module does. */
+                {
+                    std::vector<Token> probe = expanded;
+                    Token eof{TK::EOF_TOK, "", 0};
+                    probe.push_back(eof);
+                    try {
+                        Parser tp(std::move(probe));
+                        (void)tp.parseProgram();
+                    } catch (const std::exception &) {
+                        loaded.erase(modName);   /* the runtime require must try it */
+                        return true;             /* found, deliberately not inlined */
+                    }
+                }
                 /* D112 is fixed in codegen.cpp instead (package-qualified
                    global storage keys) — a bare-block wrap here was tried
                    first but breaks named subs' visibility into their own
@@ -1572,6 +1613,9 @@ static std::vector<Token> inlineModules(
         }
 
         std::string modName = tokens[i+1].text;
+        /* #11: a module perlc provides natively counts as loaded (%INC) */
+        if (PRAGMAS.count(modName) && !modName.empty() && isupper((unsigned char)modName[0]))
+            loaded.insert(modName);
 
         /* find semicolon end of this use statement. D170: also stop at
            EOF_TOK — the lexer always appends one trailing EOF_TOK
@@ -1626,10 +1670,29 @@ static std::vector<Token> inlineModules(
             size_t defEnd   = useEnd; /* exclusive */
 
             auto emitOneConstSub = [&](const std::string &subName, const std::vector<Token> &valTokens) {
-                /* inject: sub SUBNAME { return VALUE; } */
+                /* #11: a constant is evaluated once: `use constant handlers
+                   => []` is one array every call returns (TAP's handler
+                   registry). For an anonymous constructor value the sub
+                   caches it: sub NAME { $__PERLC_CONST__::K ||= VALUE } */
+                bool anonCtor = !valTokens.empty() &&
+                    (valTokens.front().kind == TK::LBRACKET || valTokens.front().kind == TK::LBRACE ||
+                     valTokens.front().kind == TK::KW_SUB);
                 constToks.push_back({TK::KW_SUB,    "sub",    0});
                 constToks.push_back({TK::IDENT,     subName,  0});
                 constToks.push_back({TK::LBRACE,    "{",      0});
+                if (anonCtor) {
+                    std::string key = "__PERLC_CONST__::";
+                    for (char c : (subName.find("::") == std::string::npos
+                                       ? currentPackage + "::" + subName : subName))
+                        key += (c == ':') ? '_' : c;
+                    constToks.push_back({TK::SCALAR, "$", 0});
+                    constToks.push_back({TK::IDENT,  key, 0});
+                    constToks.push_back({TK::OR_ASSIGN, "||=", 0});
+                    for (const auto &vt : valTokens) constToks.push_back(vt);
+                    constToks.push_back({TK::SEMI,   ";", 0});
+                    constToks.push_back({TK::RBRACE, "}", 0});
+                    return;
+                }
                 constToks.push_back({TK::KW_RETURN, "return", 0});
                 for (const auto &vt : valTokens) constToks.push_back(vt);
                 constToks.push_back({TK::SEMI,      ";",      0});
@@ -1642,11 +1705,20 @@ static std::vector<Token> inlineModules(
                     g_constTokens[currentPackage + "::" + cname] = valTokens;
                     if (visibleUnqualified.count(cname)) g_constTokens[cname] = valTokens;
                 }
+                /* #11: an anonymous constructor is one value: no inlining
+                   (each use would build a new one); calls reach the cache */
+                bool anonCtorV = !valTokens.empty() &&
+                    (valTokens.front().kind == TK::LBRACKET || valTokens.front().kind == TK::LBRACE ||
+                     valTokens.front().kind == TK::KW_SUB);
                 if (isMainScript) {
                     /* No cross-package boundary — always create the
-                       bareword-global sub (unchanged pre-D26 behavior). */
+                       bareword-global sub (unchanged pre-D26 behavior).
+                       #11: inside `package P` it is also P::NAME. */
                     emitOneConstSub(cname, valTokens);
-                    if (constMap && !valTokens.empty() && parser) {
+                    if (!currentPackage.empty() && currentPackage != "main" &&
+                        cname.find("::") == std::string::npos)
+                        emitOneConstSub(currentPackage + "::" + cname, valTokens);
+                    if (constMap && !valTokens.empty() && parser && !anonCtorV) {
                         auto parsed = Parser::parseExprFromTokens(valTokens, constMap);
                         if (parsed) (*constMap)[cname] = std::move(parsed);
                     }
@@ -1662,7 +1734,7 @@ static std::vector<Token> inlineModules(
                 if (visibleUnqualified.count(cname)) {
                     emitOneConstSub(cname, valTokens);
                     /* also record in constMap so bare NAME (without parens) resolves */
-                    if (constMap && !valTokens.empty() && parser) {
+                    if (constMap && !valTokens.empty() && parser && !anonCtorV) {
                         /* W19: pass constMap so the value can reference
                            earlier constants (use constant B => A + 1). */
                         auto parsed = Parser::parseExprFromTokens(valTokens, constMap);
@@ -2317,7 +2389,7 @@ static std::vector<Token> inlineModules(
            `our @ISA = (...);` after this use so the existing ISA wiring
            runs in the caller's package. Pod::Text's only link to
            Pod::Simple is this statement. */
-        if (modName == "parent") {
+        if (modName == "parent" || modName == "base") {   /* #11: `use base` loads its bases too */
             bool norequire = false;
             std::vector<std::string> bases;
             for (auto &raw : explicitImports) {
@@ -3227,7 +3299,7 @@ int main(int argc, char **argv) {
          cmd += " -DPERLC_GAP_TRACE";
 #endif
          cmd += " " + tmpIR + " " + rtIn + " " + mgIn + " " + nstIn;
-         cmd += " -o " + outputFile + " -lm -lpcre2-8 -lsqlite3 -latomic -ldl -lcrypto 2>&1";
+         cmd += " -o " + outputFile + " -lm -lpcre2-8 -lsqlite3 -latomic -ldl -lcrypto -lz 2>&1";
         if (verbose) std::cerr << "[link] " << cmd << "\n";
 
         int rc = system(cmd.c_str());

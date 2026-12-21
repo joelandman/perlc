@@ -19,7 +19,7 @@ for t in "$@"; do
     if ! "$here/perlc" --emit-ir "$t" -o "$out/$b.ll" >/dev/null 2>&1; then continue; fi
     clang-22 -fsanitize=address -Wno-override-module -rdynamic "$out/$b.ll" \
         "$out/obj/runtime.o" "$out/obj/mini-gmp.o" "$out/obj/native_stdlib.o" \
-        -o "$out/$b" -lm -lpcre2-8 -lsqlite3 -latomic -ldl -lcrypto >/dev/null 2>&1 || continue
+        -o "$out/$b" -lm -lpcre2-8 -lsqlite3 -latomic -ldl -lcrypto -lz >/dev/null 2>&1 || continue
     in=/dev/null; [ -f "${t%.pl}.stdin" ] && in="${t%.pl}.stdin"
     (cd "$here" && ASAN_OPTIONS=detect_leaks=0:abort_on_error=0 timeout 60 \
         setarch -R "$out/$b" < "$in" > "$out/$b.out" 2>&1)

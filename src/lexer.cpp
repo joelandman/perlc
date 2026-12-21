@@ -1251,6 +1251,21 @@ std::vector<Token> Lexer::tokenize() {
         continue;
       }
     }
+    /* #11: $) and $( (effective / real group ids) as one token, so the
+       paren is not a delimiter: `(split ' ', $) )[0]` (Archive::Tar) */
+    /* not in a prototype or after another sigil: `sub f($)`, `($$;$)`,
+       `(\$)`, `kill 0, $$)` keep the paren */
+    if (c == '$' && pos_ < src_.size() &&
+        (src_[pos_] == ')' || src_[pos_] == '(' || src_[pos_] == '<' || src_[pos_] == '>') &&
+        !(toks.size() >= 2 && toks[toks.size() - 2].kind == TK::ARROW) &&
+        !((src_[pos_] == ')' || src_[pos_] == '(') && toks.size() >= 2 &&
+          (toks[toks.size() - 2].kind == TK::LPAREN || toks[toks.size() - 2].kind == TK::SCALAR ||
+           toks[toks.size() - 2].kind == TK::SEMI || toks[toks.size() - 2].kind == TK::BACKSLASH ||
+           toks[toks.size() - 2].kind == TK::ARRAY || toks[toks.size() - 2].kind == TK::HASH))) {
+        toks.back().text = std::string(1, src_[pos_]);
+        pos_++;
+        continue;
+    }
     /* D299f: $| as one token, so `$|=1` is not `$` followed by `|=` */
     if (c == '$' && pos_ < src_.size() && src_[pos_] == '|') {
       pos_++;
@@ -1398,7 +1413,7 @@ std::vector<Token> Lexer::tokenize() {
                 else if (peek() == '>') { pos_++; toks.push_back({TK::ARROW, "->", line_}); }
                 else {
                     /* file test: -e/-f/-d/-r/-w/-x/-z/-s/-l/-p only at expression start */
-                    static const std::string ftOps = "efdrzswxoltpSTMABC";
+                    static const std::string ftOps = "efdrzswxoltpSTMABCbcugkROWX";   /* #11 */
                     bool afterVal = !toks.empty() && [&]{
                         switch (toks.back().kind) {
                             case TK::INT: case TK::FLOAT: case TK::STRING:

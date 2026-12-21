@@ -965,10 +965,12 @@ void perl_print_string_fh(PerlValue *fh, const char *s) {
 }
 
 
-/* $! — errno as a string */
+/* $! — errno: the message as a string, errno as a number (#11: a
+   dualvar, so `$! == ENOENT`, `$! + 0` and `$!{ENOENT}` see the code) */
 static PerlValue s_dollar_bang = { .tag = PERL_UNDEF };
 PerlValue *perl_get_dollar_bang(void) {
     if (s_dollar_bang.tag == PERL_STRING && s_dollar_bang.sval) free(s_dollar_bang.sval);
+    s_dollar_bang._pad_reserved = PV_DUAL_MARK | (long long)(unsigned int)errno;
     if (errno) {
         s_dollar_bang.tag  = PERL_STRING;
         s_dollar_bang.sval = strdup(strerror(errno));
@@ -1350,6 +1352,20 @@ void perl_inc_push(const char *dir) {
     s_inc_dirs[s_inc_count++] = strdup(dir);
 }
 
+/* #11: @INC as a perl array: built from the list above on first use (by
+   then -I, use lib, PERL5LIB and the host dirs are in), then the one the
+   program and runtime require share — `BEGIN { pop @INC if $INC[-1] eq
+   '.' }` and `unshift @INC, $dir` see and change it. */
+static PerlArray *s_inc_arr = NULL;
+PerlArray *perl_get_inc_array(void) {
+    if (!s_inc_arr) {
+        s_inc_arr = perl_array_new();
+        for (int i = 0; i < s_inc_count; i++)
+            perl_array_push_nc(s_inc_arr, perl_alloc_string(s_inc_dirs[i]));
+    }
+    return s_inc_arr;
+}
+
 void perl_inc_load_env(void) {
     const char *env = getenv("PERL5LIB");
     if (!env || !*env) return;
@@ -1401,6 +1417,16 @@ static int perl_resolve_runtime_path(const char *name, int module_semantics,
 
     if (perl_try_inc_file(candidate, resolved, resolved_sz)) return 1;
 
+    if (s_inc_arr) {   /* #11: the program's @INC, as it is now */
+        for (long long ii = 0; ii < s_inc_arr->len; ii++) {
+            PerlValue *d = s_inc_arr->elems[ii];
+            if (!d || d->tag == PERL_UNDEF || d->tag == PERL_CODE_REF || d->tag == PERL_REF_ARRAY ||
+                d->tag == PERL_REF_HASH) continue;
+            char libpath[1024];
+            snprintf(libpath, sizeof(libpath), "%s/%s", perl_to_string(d), candidate);
+            if (perl_try_inc_file(libpath, resolved, resolved_sz)) return 1;
+        }
+    } else
     for (int ii = 0; ii < s_inc_count; ii++) {
         char libpath[1024];
         snprintf(libpath, sizeof(libpath), "%s/%s", s_inc_dirs[ii], candidate);
@@ -1537,17 +1563,16 @@ static int perl_native_override_enabled(void) {
 
 static int perl_native_module(const char *name) {
     static const char *names[] = {
-        "Archive::Tar", "App::Cpan", "App::Prove", "CGI", "CPAN::Version",
+        "CGI",
         "Carp", "Config", "Cpanel::JSON::XS", "Cwd", "Data::Dumper",
-        "Digest", "Digest::MD5", "Digest::SHA", "Encode", "Encode::Alias",
-        "English", "Errno", "Exporter", "ExtUtils::Installed",
-        "ExtUtils::Packlist", "Fatal", "Fcntl", "File::Basename",
+        "Digest", "Digest::MD5", "Digest::SHA", "Encode",
+        "English", "Errno", "Exporter", "Fatal", "Fcntl", "File::Basename",
         "File::Compare", "File::Copy", "File::Find", "File::Glob",
         "File::Path", "File::Spec", "File::Spec::Functions",
         "File::Spec::Unix", "File::Temp", "File::Which", "File::stat",
         "FileHandle", "FindBin", "Getopt::Long", "Getopt::Std",
         "HTTP::Tiny", "Hash::Util", "IO::File", "IO::Handle", "IO::Pipe",
-        "IO::Seekable", "IO::Select", "IO::Socket", "IO::Socket::INET",
+        "IO::Seekable", "IO::Select", "IO::Zlib", "IO::Socket", "IO::Socket::INET",
         "IO::Socket::IP", "IO::Socket::UNIX", "IPC::Open2", "IPC::Open3",
         "JSON", "JSON::PP", "List::MoreUtils", "List::Util",
         "MIME::Base64", "MIME::QuotedPrint", "Math::BigFloat",
@@ -2382,8 +2407,49 @@ static int perl_req_lookup(const char *name) {
     return 0;
 }
 
+/* #11: %INC — "Foo/Bar.pm" => its path, for every module the program has
+   loaded (inlined at compile time, or required at run time) */
+static PerlHash *s_inc_hash = NULL;
+static void inc_hash_add(const char *name) {
+    if (!s_inc_hash || !name || !*name) return;
+    char key[1024];
+    size_t L = strlen(name);
+    if (strchr(name, '/') || (L > 3 && !strcmp(name + L - 3, ".pm")) ||
+        (L > 3 && !strcmp(name + L - 3, ".pl"))) snprintf(key, sizeof key, "%s", name);
+    else {
+        size_t k = 0;
+        for (size_t i = 0; i < L && k + 4 < sizeof key; i++) {
+            if (name[i] == ':' && name[i + 1] == ':') { key[k++] = '/'; i++; }
+            else key[k++] = name[i];
+        }
+        key[k] = 0;
+        strncat(key, ".pm", sizeof key - k - 1);
+    }
+    char path[2048];
+    snprintf(path, sizeof path, "%s", key);
+    if (key[0] != '/')
+        for (int i = 0; i < s_inc_count; i++) {
+            char cand[2048];
+            snprintf(cand, sizeof cand, "%s/%s", s_inc_dirs[i], key);
+            if (access(cand, R_OK) == 0) { snprintf(path, sizeof path, "%s", cand); break; }
+        }
+    PerlValue *v = perl_alloc_string(path);
+    perl_hash_set_str(s_inc_hash, key, v);
+    perl_free(v);
+}
+static void perl_req_set(const char *name, int state);
+PerlHash *perl_get_inc_hash(void) {
+    if (!s_inc_hash) {
+        s_inc_hash = perl_hash_new();
+        for (int i = 0; i < s_req_n; i++)
+            if (s_req_tab[i].state == 2) inc_hash_add(s_req_tab[i].name);
+    }
+    return s_inc_hash;
+}
+
 static void perl_req_set(const char *name, int state) {
     if (!name || !*name) return;
+    if (state == 2) inc_hash_add(name);
     for (int i = 0; i < s_req_n; i++) {
         if (s_req_tab[i].name && strcmp(s_req_tab[i].name, name) == 0) {
             s_req_tab[i].state = state;
@@ -2509,6 +2575,10 @@ PerlValue *perl_eval_string(PerlValue *code_pv) {
     /* D264: nested `require` of a module already loading or loaded. */
     char reqname[160];
     int is_req = perl_eval_require_name(code, reqname, sizeof(reqname));
+    if (getenv("PERLC_EVAL_TRACE"))   /* debugging aid: each runtime-compiled eval */
+        fprintf(stderr, "[perlc eval] req=%d hit=%d: %.*s\n", is_req,
+                is_req ? (perl_native_module(reqname) || perl_req_lookup(reqname)) : 0,
+                (int)(n > 120 ? 120 : n), code);
     if (is_req && (perl_native_module(reqname) || perl_req_lookup(reqname))) {
         free(code);
         return perl_eval_require_hit();
@@ -3064,6 +3134,7 @@ PerlValue *perl_clone(const PerlValue *src) {
     if (src->tag == PERL_STRING) {
         PerlValue *v = perl_alloc_string_len(src->sval, src->slen);
         v->flags |= (src->flags & PV_FLAG_UTF8); /* D90 */
+        if (PV_IS_DUAL(src)) v->_pad_reserved = src->_pad_reserved;   /* #11 */
         v->blessed_class = src->blessed_class ? strdup(src->blessed_class) : NULL;
         return v;
     }
@@ -3589,7 +3660,7 @@ __attribute__((pure)) HOTX long long perl_to_int(const PerlValue *v) {
     switch (v->tag) {
         case PERL_INT:    return v->ival;
         case PERL_FLOAT:  return (long long)v->fval;
-        case PERL_STRING: return perl_atoll_decimal(v->sval);
+        case PERL_STRING: return PV_IS_DUAL(v) ? PV_DUAL_NUM(v) : perl_atoll_decimal(v->sval);
         case PERL_XS_PTR: return (long long)(uintptr_t)v->pval;
         /* D103: lossy but consistent with perl_bigint_numify — matches
            real Perl's own numeric-truncation semantics for values that
@@ -3604,7 +3675,7 @@ __attribute__((pure)) HOTX double perl_to_float(const PerlValue *v) {
     switch (v->tag) {
         case PERL_INT:    return (double)v->ival;
         case PERL_FLOAT:  return v->fval;
-        case PERL_STRING: return perl_atof_decimal(v->sval);
+        case PERL_STRING: return PV_IS_DUAL(v) ? (double)PV_DUAL_NUM(v) : perl_atof_decimal(v->sval);
         case PERL_XS_PTR: return (double)(uintptr_t)v->pval;
         /* D103/D132: mini-gmp's mpz_get_d TRUNCATES toward zero instead of
            rounding to nearest (it just masks off low limbs), which puts a
@@ -4751,6 +4822,13 @@ static int perl_bigint_cmp_exact(const PerlValue *a, const PerlValue *b) {
    "passed" before when malloc happened to reuse a just-freed wrapper's
    address). Real Perl's ref identity is the underlying sub (CV), so
    compare the wrapped function pointer instead. */
+/* #11: `$fh == $err` compares the handles, not their numeric value (0):
+   two handles on one stream (copies share the FILE*) are equal */
+static int fh_eq(const PerlValue *a, const PerlValue *b) {
+    if (a->pval || b->pval) return a->pval == b->pval;
+    return a == b;
+}
+
 static const void *perl_ref_identity(const PerlValue *v) {
     if (v->tag == PERL_CODE_REF && v->pval)
         return (const void *)((const PerlClosure *)v->pval)->fn;
@@ -4784,6 +4862,8 @@ HOTX PerlValue *perl_num_eq(const PerlValue *a, const PerlValue *b) {
          b->tag == PERL_REF_SCALAR || b->tag == PERL_CODE_REF ||
          b->tag == PERL_FLAT_ARRAY))
         return perl_alloc_bool(perl_ref_identity(a) == perl_ref_identity(b));
+    if (a && b && a->tag == PERL_FILEHANDLE && b->tag == PERL_FILEHANDLE)
+        return perl_alloc_bool(fh_eq(a, b));
     { int c = perl_bigint_cmp_exact(a, b); if (c != -2) return perl_alloc_bool(c == 0); }
     return perl_alloc_bool(perl_to_float(a) == perl_to_float(b));
 }
@@ -4805,6 +4885,8 @@ HOTX PerlValue *perl_num_ne(const PerlValue *a, const PerlValue *b) {
          b->tag == PERL_REF_SCALAR || b->tag == PERL_CODE_REF ||
          b->tag == PERL_FLAT_ARRAY))
         return perl_alloc_bool(perl_ref_identity(a) != perl_ref_identity(b));
+    if (a && b && a->tag == PERL_FILEHANDLE && b->tag == PERL_FILEHANDLE)
+        return perl_alloc_bool(!fh_eq(a, b));
     { int c = perl_bigint_cmp_exact(a, b); if (c != -2) return perl_alloc_bool(c != 0); }
     return perl_alloc_bool(perl_to_float(a) != perl_to_float(b));
 }
@@ -8960,9 +9042,10 @@ PerlValue *perl_bless(PerlValue *ref, PerlValue *class_pv) {
 /* ── inheritance (@ISA) ──────────────────────────────────────────────────── */
 
 typedef struct { char *child; char *parent; } IsaEntry;
-#define ISA_TABLE_MAX 64
-static IsaEntry s_isa_table[ISA_TABLE_MAX];
-static int      s_isa_count = 0;
+/* #11: grows as needed — a fixed 64 entries silently dropped the @ISA of
+   every class after that (prove's TAP classes lost their parents) */
+static IsaEntry *s_isa_table = NULL;
+static int      s_isa_count = 0, s_isa_cap = 0;
 
 void perl_set_isa(const char *child, const char *parent) {
     /* D75: this used to "update if already registered" — overwriting any
@@ -8977,11 +9060,19 @@ void perl_set_isa(const char *child, const char *parent) {
        (child,parent) entry — perl_isa_direct_parents/perl_find_method/
        perl_isa_check/perl_dispatch_method_super below now do the actual
        DFS over every registered parent instead of assuming exactly one. */
-    if (s_isa_count < ISA_TABLE_MAX) {
-        s_isa_table[s_isa_count].child  = strdup(child);
-        s_isa_table[s_isa_count].parent = strdup(parent);
-        s_isa_count++;
+    for (int i = 0; i < s_isa_count; i++)   /* the same pair once */
+        if (!strcmp(s_isa_table[i].child, child) && !strcmp(s_isa_table[i].parent, parent))
+            return;
+    if (s_isa_count == s_isa_cap) {
+        int ncap = s_isa_cap ? s_isa_cap * 2 : 128;
+        IsaEntry *n = realloc(s_isa_table, (size_t)ncap * sizeof(IsaEntry));
+        if (!n) return;
+        s_isa_table = n;
+        s_isa_cap = ncap;
     }
+    s_isa_table[s_isa_count].child  = strdup(child);
+    s_isa_table[s_isa_count].parent = strdup(parent);
+    s_isa_count++;
 }
 
 /* D75: collect ALL direct parents of `class_name`, in @ISA registration
@@ -8990,11 +9081,23 @@ void perl_set_isa(const char *child, const char *parent) {
    possible (see perl_set_isa above) — this walks the whole table instead
    of returning only the first match. */
 #define ISA_MAX_DIRECT_PARENTS 16
+static PerlArray *glob_find_array(const char *name);
 static int perl_isa_direct_parents(const char *class_name, const char **out, int max) {
     int n = 0;
     for (int i = 0; i < s_isa_count && n < max; i++) {
         if (strcmp(s_isa_table[i].child, class_name) == 0)
             out[n++] = s_isa_table[i].parent;
+    }
+    /* #11: the package's @ISA itself — `@Pkg::ISA = qw(Base)`,
+       `push @ISA, ...` and other plain writes never reach the table */
+    if (n == 0 && class_name) {
+        char key[512];
+        snprintf(key, sizeof key, "%s::ISA", class_name);
+        PerlArray *av = glob_find_array(key);
+        for (long long i = 0; av && i < av->len && n < max; i++) {
+            PerlValue *e = av->elems[i];
+            if (e && e->tag == PERL_STRING && e->sval && e->sval[0]) out[n++] = e->sval;
+        }
     }
     return n;
 }
@@ -9002,9 +9105,10 @@ static int perl_isa_direct_parents(const char *class_name, const char **out, int
 /* ── method dispatch table ───────────────────────────────────────────────── */
 
 typedef struct { char *key; PerlSubFnCtx fn; } MethodEntry;
-#define METHOD_TABLE_MAX 1024
-static MethodEntry s_method_table[METHOD_TABLE_MAX];
-static int s_method_count = 0;
+/* #11: grows as needed — a fixed 1024 silently dropped every sub after
+   that (a program loading TAP::Harness and CPAN registers thousands) */
+static MethodEntry *s_method_table = NULL;
+static int s_method_count = 0, s_method_cap = 0;
 
 /* ── operator overloading table ──────────────────────────────────────────── */
 /* Maps class_name → {op_string → method_name (qualified)}.
@@ -9140,10 +9244,81 @@ void perl_register_method(const char *key, PerlSubFnCtx fn) {
             s_method_table[i].fn = fn;
             return;
         }
-    if (s_method_count < METHOD_TABLE_MAX) {
-        s_method_table[s_method_count].key = strdup(key);
-        s_method_table[s_method_count].fn  = fn;
-        s_method_count++;
+    if (s_method_count == s_method_cap) {
+        int ncap = s_method_cap ? s_method_cap * 2 : 1024;
+        MethodEntry *nt = realloc(s_method_table, (size_t)ncap * sizeof(MethodEntry));
+        if (!nt) return;
+        s_method_table = nt;
+        s_method_cap = ncap;
+    }
+    s_method_table[s_method_count].key = strdup(key);
+    s_method_table[s_method_count].fn  = fn;
+    s_method_count++;
+}
+
+/* #11: `Class->import(LIST)` at run time (a module loaded by a runtime
+   `require`): Exporter's behaviour for subs — each requested name (or
+   @EXPORT, plus :tag lists from %EXPORT_TAGS) is made callable as
+   Caller::name. A class with no import of its own and nothing to export
+   does nothing, as perl skips a missing import. */
+static PerlSubFnCtx method_exact(const char *key) {
+    for (int i = 0; i < s_method_count; i++)
+        if (s_method_table[i].key && strcmp(s_method_table[i].key, key) == 0)
+            return s_method_table[i].fn;
+    return NULL;
+}
+static void runtime_export_name(const char *cls, const char *caller, const char *nm) {
+    char src[512], dst[512];
+    if (nm[0] == '&') nm++;
+    if (nm[0] == '$') {
+        snprintf(src, sizeof src, "%s::%s", cls, nm + 1);
+        snprintf(dst, sizeof dst, "%s::%s", caller, nm + 1);
+        perl_glob_set_scalar(dst, perl_glob_get_scalar(src));
+        return;
+    }
+    if (nm[0] == '@' || nm[0] == '%' || nm[0] == '*' || !nm[0]) return;
+    snprintf(src, sizeof src, "%s::%s", cls, nm);
+    PerlSubFnCtx fn = method_exact(src);
+    if (!fn) return;
+    snprintf(dst, sizeof dst, "%s::%s", caller, nm);
+    perl_register_method(dst, fn);
+}
+static void runtime_export_list(const char *cls, const char *caller, PerlArray *names, int depth) {
+    char key[512];
+    for (long long i = 0; names && i < names->len; i++) {
+        char *nm = perl_to_string_dup(names->elems[i]);
+        if (!nm) continue;
+        if (nm[0] == ':' && depth < 4) {
+            const char *tag = nm + 1;
+            if (!strcmp(tag, "DEFAULT")) {
+                snprintf(key, sizeof key, "%s::EXPORT", cls);
+                runtime_export_list(cls, caller, perl_glob_get_array(key), depth + 1);
+            } else if (!strcmp(tag, "all")) {
+                snprintf(key, sizeof key, "%s::EXPORT", cls);
+                runtime_export_list(cls, caller, perl_glob_get_array(key), depth + 1);
+                snprintf(key, sizeof key, "%s::EXPORT_OK", cls);
+                runtime_export_list(cls, caller, perl_glob_get_array(key), depth + 1);
+            } else {
+                snprintf(key, sizeof key, "%s::EXPORT_TAGS", cls);
+                PerlValue *tv = perl_hash_get_str_ref(perl_glob_get_hash(key), tag);
+                if (tv && tv->tag == PERL_REF_ARRAY && tv->pval)
+                    runtime_export_list(cls, caller, (PerlArray *)tv->pval, depth + 1);
+            }
+        } else if (nm[0] != ':') {
+            runtime_export_name(cls, caller, nm);
+        }
+        free(nm);
+    }
+}
+static void perl_runtime_import(const char *cls, PerlArray *args) {
+    const char *caller = s_call_depth > 0 ? s_call_stack[s_call_depth - 1].package : NULL;
+    char key[512];
+    if (!caller || !caller[0]) caller = "main";
+    if (args && args->len > 0) {
+        runtime_export_list(cls, caller, args, 0);
+    } else {
+        snprintf(key, sizeof key, "%s::EXPORT", cls);
+        runtime_export_list(cls, caller, perl_glob_get_array(key), 0);
     }
 }
 
@@ -9635,9 +9810,8 @@ PerlValue *perl_call_named_sub_checked(const char *name, PerlArray *args, int ct
    otherwise thread-safety-hardened either, and locking only this table
    wouldn't fix that; kept consistent rather than over-engineered. */
 typedef struct { char *key; PerlValue *pv; } GlobalScalarEntry;
-#define GLOBAL_SCALAR_TABLE_MAX 1024
-static GlobalScalarEntry s_global_scalar_table[GLOBAL_SCALAR_TABLE_MAX];
-static int s_global_scalar_count = 0;
+static GlobalScalarEntry *s_global_scalar_table = NULL;   /* #11: grows */
+static int s_global_scalar_count = 0, s_global_scalar_cap = 0;
 
 /* ── typeglob slot table ───────────────────────────────────────────────────
    *foo = \$x shares the scalar cell; *foo = \@a / \%h share the array/hash.
@@ -9650,9 +9824,10 @@ typedef struct PerlGlob {
     PerlValue *io;       /* FILEHANDLE cell for *NAME{IO} */
     PerlValue *format;   /* FORMAT slot — undef unless set */
 } PerlGlob;
-#define GLOB_TABLE_MAX 1024
-static PerlGlob s_glob_table[GLOB_TABLE_MAX];
-static int s_glob_count = 0;
+/* #11: grows as needed, one allocation per glob so a slot address stays
+   stable (a fixed 1024 handed every later name one shared dummy glob) */
+static PerlGlob **s_glob_table = NULL;
+static int s_glob_count = 0, s_glob_cap = 0;
 
 /* bare "foo" and "main::foo" are one glob. Any other package is exact
    only — stripping at the first "::" made Widget::VERSION and
@@ -9675,13 +9850,18 @@ static int glob_names_match(const char *a, const char *b) {
 static PerlGlob *glob_get_or_create(const char *name) {
     if (!name) name = "";
     for (int i = 0; i < s_glob_count; i++)
-        if (s_glob_table[i].name && glob_names_match(s_glob_table[i].name, name))
-            return &s_glob_table[i];
-    if (s_glob_count >= GLOB_TABLE_MAX) {
-        static PerlGlob dummy;
-        return &dummy;
+        if (s_glob_table[i]->name && glob_names_match(s_glob_table[i]->name, name))
+            return s_glob_table[i];
+    if (s_glob_count == s_glob_cap) {
+        int ncap = s_glob_cap ? s_glob_cap * 2 : 1024;
+        PerlGlob **nt = realloc(s_glob_table, (size_t)ncap * sizeof(PerlGlob *));
+        if (!nt) { static PerlGlob dummy; return &dummy; }
+        s_glob_table = nt;
+        s_glob_cap = ncap;
     }
-    PerlGlob *g = &s_glob_table[s_glob_count++];
+    PerlGlob *g = calloc(1, sizeof(PerlGlob));
+    if (!g) { static PerlGlob dummy2; return &dummy2; }
+    s_glob_table[s_glob_count++] = g;
     g->name = strdup(name);
     g->scalar = NULL;
     g->array = NULL;
@@ -9689,6 +9869,14 @@ static PerlGlob *glob_get_or_create(const char *name) {
     g->io = NULL;
     g->format = NULL;
     return g;
+}
+
+/* an existing glob's array, or NULL (no glob is created) */
+static PerlArray *glob_find_array(const char *name) {
+    for (int i = 0; i < s_glob_count; i++)
+        if (s_glob_table[i]->name && glob_names_match(s_glob_table[i]->name, name))
+            return s_glob_table[i]->array;
+    return NULL;
 }
 
 void perl_glob_set_scalar(const char *name, PerlValue *cell) {
@@ -9972,11 +10160,17 @@ PerlValue *perl_get_or_create_global_scalar(const char *key) {
             return s_global_scalar_table[i].pv;
     }
     PerlValue *pv = perl_alloc_undef();
-    if (s_global_scalar_count < GLOBAL_SCALAR_TABLE_MAX) {
-        s_global_scalar_table[s_global_scalar_count].key = strdup(key);
-        s_global_scalar_table[s_global_scalar_count].pv  = pv;
-        s_global_scalar_count++;
+    if (s_global_scalar_count == s_global_scalar_cap) {
+        int ncap = s_global_scalar_cap ? s_global_scalar_cap * 2 : 1024;
+        GlobalScalarEntry *nt = realloc(s_global_scalar_table,
+                                        (size_t)ncap * sizeof(GlobalScalarEntry));
+        if (!nt) return pv;
+        s_global_scalar_table = nt;
+        s_global_scalar_cap = ncap;
     }
+    s_global_scalar_table[s_global_scalar_count].key = strdup(key);
+    s_global_scalar_table[s_global_scalar_count].pv  = pv;
+    s_global_scalar_count++;
     return pv;
 }
 
@@ -10111,6 +10305,7 @@ PerlValue *perl_get_autoload_name(void) { return &s_autoload_pv; }
 static int enc_is_encoding_obj(const PerlValue *obj);
 static PerlValue *enc_get_encoding(PerlValue *namev);
 
+static int perl_isa_dfs_match(const char *class_name, const char *want, int depth);
 PerlValue *perl_dispatch_method(PerlValue *obj, const char *method, PerlArray *args) {
     {
         PerlValue *io = perl_io_method(obj, method, args);
@@ -10472,8 +10667,8 @@ PerlValue *perl_dispatch_method(PerlValue *obj, const char *method, PerlArray *a
         int i;
         snprintf(key, sizeof key, "%s::VERSION", class_name);
         for (i = 0; i < s_glob_count; i++) {
-            if (s_glob_table[i].name && strcmp(s_glob_table[i].name, key) == 0) {
-                cell = s_glob_table[i].scalar;
+            if (s_glob_table[i]->name && strcmp(s_glob_table[i]->name, key) == 0) {
+                cell = s_glob_table[i]->scalar;
                 break;
             }
         }
@@ -10508,6 +10703,30 @@ PerlValue *perl_dispatch_method(PerlValue *obj, const char *method, PerlArray *a
             }
         }
         return cell ? perl_clone(cell) : perl_alloc_undef();
+    }
+    if (!fn && (strcmp(method, "import") == 0 || strcmp(method, "unimport") == 0)) {
+        /* #11: no import of its own: Exporter's (an Exporter subclass, or a
+           package with @EXPORT / @EXPORT_OK), or nothing — with perl's
+           default-on warning when it was given arguments */
+        char ek[512], ok[512];
+        snprintf(ek, sizeof ek, "%s::EXPORT", class_name);
+        snprintf(ok, sizeof ok, "%s::EXPORT_OK", class_name);
+        int exporter = perl_isa_dfs_match(class_name, "Exporter", 0) ||
+                       perl_glob_get_array(ek)->len > 0 || perl_glob_get_array(ok)->len > 0;
+        if (exporter) {
+            if (method[0] == 'i') perl_runtime_import(class_name, args);
+        } else if (args && args->len > 0) {
+            const char *f = NULL; int ln = 0;
+            perl_current_call_frame(&f, &ln);
+            char *a0 = perl_to_string_dup(args->elems[0]);
+            char *inv = obj && obj->tag != PERL_STRING ? perl_to_string_dup(obj) : strdup(class_name);
+            fprintf(stderr, "Attempt to call missing %s method with arguments (\"%s\"%s) via "
+                            "package \"%s\" (Perhaps you forgot to load the package?) at %s line %d.\n",
+                    method, a0 ? a0 : "", args->len > 1 ? " ..." : "", inv ? inv : class_name,
+                    f ? f : "-", ln);
+            free(a0); free(inv);
+        }
+        return perl_alloc_undef();
     }
     if (!fn) {
         /* Try AUTOLOAD in the package's ISA chain */
@@ -11425,6 +11644,7 @@ void perl_die_owned(PerlValue *msg, const char *filename, int line) {
 }
 
 void perl_die(PerlValue *msg, const char *filename, int line) {
+     int die_errno = errno;   /* #11: an uncaught die exits with $! */
      /* D102: die REF / die $blessed_obj propagates the reference itself,
         unmodified — confirmed directly against real Perl that no
         " at FILE line N." location suffix is appended even for an
@@ -11473,8 +11693,14 @@ void perl_die(PerlValue *msg, const char *filename, int line) {
      free(full);
      perl_exit_unwind();
      /* Real perl exits 255 on an uncaught top-level die (verified:
-        `perl -e 'die "x"'` → 255). */
-     exit(255);
+        `perl -e 'die "x"'` → 255). #11: perl's rule is $! if non-zero,
+        else ($? >> 8) if non-zero, else 255 (ptardiff's croak after a
+        failed open exits 2). */
+     {
+         int code = die_errno & 0xff;
+         if (!code) code = (int)((perl_to_int(&s_dollar_question) >> 8) & 0xff);
+         exit(code ? code : 255);
+     }
  }
 
 PerlValue *perl_unlink_files(PerlArray *files) {
@@ -12885,102 +13111,122 @@ static void ff_set_under(PerlValue *wanted, const char *path,
     (void)wanted;
 }
 
+/* #11: paths are named relative to the starting directory, but the
+   callback runs with the CWD changed (perl's chdir contract), so every
+   stat / opendir resolves against the directory find() started in. */
+static __thread char s_ff_origcwd[4096];
+static void ff_abs(const char *path, char *out, size_t n) {
+    if (path[0] == '/') snprintf(out, n, "%s", path);
+    else snprintf(out, n, "%s/%s", s_ff_origcwd, path);
+}
+static void ff_call(PerlValue *wanted) {
+    PerlValue *r = perl_call_code_ref(wanted, perl_array_new());
+    if (r) perl_free(r);
+}
+static void ff_set_under_str(const char *v) {
+    PerlValue *t = perl_alloc_string(v);
+    perl_assign(perl_get_dollar_under(), t);
+    perl_free(t);
+}
+static void ff_set_str(const char *key, const char *v) {
+    PerlValue *t = perl_alloc_string(v);
+    ff_set_global(key, t);
+    perl_free(t);
+}
+
 static void ff_walk(PerlValue *wanted, const char *path,
                     const char *parentdir, int depth_first, int no_chdir,
                     int is_root) {
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
-    ff_set_global("File::Find::name", perl_alloc_string(path));
-    ff_set_global("File::Find::dir",  perl_alloc_string(parentdir));
-    ff_set_global("File::Find::fullname", perl_alloc_string(path));
+    char abspath[8192], absparent[8192];
+    ff_abs(path, abspath, sizeof abspath);
+    ff_abs(parentdir, absparent, sizeof absparent);
+    ff_set_str("File::Find::name", path);
+    ff_set_str("File::Find::dir", parentdir);
+    ff_set_str("File::Find::fullname", path);
 
     struct stat st;
-    int isdir = (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+    int isdir = (stat(abspath, &st) == 0 && S_ISDIR(st.st_mode));
 
-    /* chdir into this dir if it's one (root or any dir we're about to
-       enumerate); children of it run with CWD == path, matching real
-       File::Find. The callback for a plain FILE runs with the CWD of
-       its containing dir (already set by the parent's chdir). */
-    char *prevCwd = NULL;
-    if (is_root && isdir && !no_chdir) {
-        /* Only the traversal ROOT is chdir'd into before its own
-           callback (real File::Find chdir's there to start, so the
-           root's $_ is "."). Non-root dir entries keep the parent's
-           CWD during their callback (real behavior), and are chdir'd
-           into only implicitly by the recursion below. */
-        char cwdbuf[4096];
-        if (getcwd(cwdbuf, sizeof(cwdbuf))) prevCwd = strdup(cwdbuf);
-        if (chdir(path) != 0) { free(prevCwd); prevCwd = NULL; }
-        base = ".";
+    /* the callback's CWD: a root directory is entered ($_ is "."); a root
+       file runs in its directory; any other entry in its parent's (the
+       parent chdir'd there to enumerate it) */
+    const char *under = base;
+    if (!no_chdir) {
+        if (is_root && isdir) { if (chdir(abspath) == 0) under = "."; }
+        else if (is_root) { if (chdir(absparent) != 0) {} }
     }
-    PerlValue *under = perl_get_dollar_under();
-    perl_assign(under, perl_alloc_string(no_chdir ? path : base));
+    ff_set_under_str(no_chdir ? path : under);
 
-    if (!depth_first || !isdir) {
-        PerlValue *r = perl_call_code_ref(wanted, perl_array_new());
-        if (r) perl_free(r);
-    }
+    if (!depth_first || !isdir) ff_call(wanted);
 
     /* prune check AFTER the callback (real File::Find reads the flag
        the wanted sub just set) */
     PerlGlob *pg = glob_get_or_create("File::Find::prune");
     if (!pg->scalar) pg->scalar = perl_alloc_undef();
     int pruned = pg->scalar && perl_is_true(pg->scalar);
-    if (pg->scalar) perl_assign(pg->scalar, perl_alloc_int(0));
+    if (pg->scalar) { PerlValue *z = perl_alloc_int(0); perl_assign(pg->scalar, z); perl_free(z); }
 
     if (!pruned && isdir) {
-        /* chdir into this dir to enumerate it (children callbacks run
-           with CWD = this dir, matching real File::Find); restore after. */
-        char *enumCwd = NULL;
-        if (!no_chdir && !is_root) {
-            char cwdbuf[4096];
-            if (getcwd(cwdbuf, sizeof(cwdbuf))) enumCwd = strdup(cwdbuf);
-            if (chdir(path) != 0) { free(enumCwd); enumCwd = NULL; }
-        }
-        DIR *d = opendir(path);
+        DIR *d = opendir(abspath);
         if (d) {
+            /* read the names first: a callback may change the directory */
+            size_t cap = 16, n = 0;
+            char **names = malloc(cap * sizeof(char *));
             struct dirent *ent;
             while ((ent = readdir(d)) != NULL) {
-                if (strcmp(ent->d_name, ".") == 0 ||
-                    strcmp(ent->d_name, "..") == 0)
-                    continue;
-                char *child = (char *)malloc(strlen(path) + 1 +
-                                             strlen(ent->d_name) + 1);
-                if (!child) continue;
-                sprintf(child, "%s/%s",
-                        (path[strlen(path)-1] == '/') ? "" : path,
-                        ent->d_name);
+                if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+                if (n == cap) { cap *= 2; names = realloc(names, cap * sizeof(char *)); }
+                names[n++] = strdup(ent->d_name);
+            }
+            closedir(d);
+            /* perl's order: the entries that are not directories in
+               readdir order, then the subdirectories off a stack (last
+               read first), each before (find) or after (finddepth) its
+               own contents */
+            size_t plen = strlen(path);
+            char **dirsList = malloc((n ? n : 1) * sizeof(char *));
+            size_t nd = 0;
+            for (size_t k = 0; k < n; k++) {
+                char *child = malloc(plen + strlen(names[k]) + 2);
+                if (plen && path[plen - 1] == '/') sprintf(child, "%s%s", path, names[k]);
+                else sprintf(child, "%s/%s", path, names[k]);
+                char absc[8192];
+                ff_abs(child, absc, sizeof absc);
+                struct stat cst;
+                if (lstat(absc, &cst) == 0 && S_ISDIR(cst.st_mode)) { dirsList[nd++] = child; free(names[k]); continue; }
+                if (!no_chdir && chdir(abspath) != 0) {}
+                ff_walk(wanted, child, path, depth_first, no_chdir, 0);
+                free(child);
+                free(names[k]);
+            }
+            while (nd > 0) {
+                char *child = dirsList[--nd];
+                if (!no_chdir && chdir(abspath) != 0) {}
                 ff_walk(wanted, child, path, depth_first, no_chdir, 0);
                 free(child);
             }
-            closedir(d);
-        }
-        if (enumCwd) {
-            chdir(enumCwd);
-            free(enumCwd);
+            free(dirsList);
+            free(names);
         }
     }
 
     if (depth_first && isdir && !pruned) {
-        /* re-point the globals at THIS dir — the last child's walk
-           overwrote them (finddepth visits the dir after its contents) */
-        ff_set_global("File::Find::name", perl_alloc_string(path));
-        ff_set_global("File::Find::dir",  perl_alloc_string(parentdir));
-        ff_set_global("File::Find::fullname", perl_alloc_string(path));
-        {
-            const char *b2 = strrchr(path, '/');
-            b2 = b2 ? b2 + 1 : path;
-            PerlValue *under = perl_get_dollar_under();
-            perl_assign(under, perl_alloc_string(no_chdir ? path : b2));
+        /* finddepth visits the dir after its contents, from its parent
+           (a root from inside itself, $_ ".") */
+        ff_set_str("File::Find::name", path);
+        ff_set_str("File::Find::dir", parentdir);
+        ff_set_str("File::Find::fullname", path);
+        const char *u = base;
+        if (!no_chdir) {
+            if (is_root) { if (chdir(abspath) == 0) u = "."; }
+            else if (chdir(absparent) != 0) {}
         }
-        PerlValue *r = perl_call_code_ref(wanted, perl_array_new());
-        if (r) perl_free(r);
+        ff_set_under_str(no_chdir ? path : u);
+        ff_call(wanted);
     }
-
-    if (prevCwd) {
-        chdir(prevCwd);
-        free(prevCwd);
-    }
+    if (!no_chdir && !is_root && chdir(absparent) != 0) {}
 }
 
 /* find(\&wanted, @dirs) / finddepth(\&wanted, @dirs) /
@@ -13001,10 +13247,29 @@ PerlValue *perl_file_find(PerlValue *wanted, PerlArray *dirs, int depth_first) {
     }
     if (wanted->tag != PERL_CODE_REF)
         return perl_alloc_undef();
+    if (!getcwd(s_ff_origcwd, sizeof s_ff_origcwd)) strcpy(s_ff_origcwd, ".");
+    char saved[4096];
+    snprintf(saved, sizeof saved, "%s", s_ff_origcwd);
     for (long long i = 0; i < dirs->len; i++) {
         char *d = perl_to_string_dup(dirs->elems[i]);
         if (!d) continue;
-        ff_walk(wanted, d, d, depth_first, no_chdir, 1);
+        size_t L = strlen(d);
+        while (L > 1 && d[L - 1] == '/') d[--L] = 0;   /* "sub/" is "sub" */
+        char abs[8192];
+        ff_abs(d, abs, sizeof abs);
+        struct stat st;
+        if (stat(abs, &st) == 0 && !S_ISDIR(st.st_mode)) {
+            /* a file argument: dir is its directory with the slash (or
+               "./"), name is "./FILE" when it has no directory part */
+            const char *sl = strrchr(d, '/');
+            char dir[4096], name[8192];
+            if (sl) { snprintf(dir, sizeof dir, "%.*s", (int)(sl - d + 1), d); snprintf(name, sizeof name, "%s", d); }
+            else { strcpy(dir, "./"); snprintf(name, sizeof name, "./%s", d); }
+            ff_walk(wanted, name, dir, depth_first, no_chdir, 1);
+        } else {
+            ff_walk(wanted, d, d, depth_first, no_chdir, 1);
+        }
+        if (chdir(saved) != 0) {}
         free(d);
     }
     return perl_alloc_undef();
@@ -13287,7 +13552,10 @@ void perl_sprintf_warnctx(const char *op, const char *file, int line, int flags,
 }
 
 PerlValue *perl_sprintf(PerlValue *fmt_pv, PerlArray *args) {
-    char *fmt = perl_to_string_dup(fmt_pv);
+    /* #11: the format may hold NUL bytes (Archive::Tar's "%06o\0") */
+    long long fmtLen = 0;
+    char *fmt = perl_to_string_dup_len(fmt_pv, &fmtLen);
+    const char *fmtEnd = fmt + fmtLen;
     const char *wop = s_spf.op, *wfile = s_spf.file;
     int wline = s_spf.line, wflags = s_spf.flags, wfatal = s_spf.fatal;
     s_spf.flags = 0;
@@ -13304,7 +13572,7 @@ PerlValue *perl_sprintf(PerlValue *fmt_pv, PerlArray *args) {
 
     long long seqidx = 0; /* sequential arg cursor; positional %N$ does not advance it (D82) */
 
-    for (const char *p = fmt; *p; ) {
+    for (const char *p = fmt; p < fmtEnd; ) {
         if (*p != '%') { OUT_PUTS(p, 1); p++; continue; }
         p++;
         if (*p == '%') { OUT_PUTS("%", 1); p++; continue; }
@@ -13425,6 +13693,13 @@ PerlValue *perl_sprintf(PerlValue *fmt_pv, PerlArray *args) {
             continue;
         }
         case 's': {
+            if (si == 1) {   /* #11: plain %s keeps NUL bytes */
+                long long sl = 0;
+                char *sv = perl_to_string_dup_len(arg, &sl);
+                OUT_PUTS(sv, (size_t)sl);
+                free(sv);
+                continue;
+            }
             char *s = perl_to_string_dup(arg);
             size_t needed = strlen(s) + (size_t)(si + 16);
             char *tbuf = needed <= sizeof(tmp) ? tmp : malloc(needed);
@@ -13738,13 +14013,42 @@ PerlArray *perl_unpack_to_array(PerlValue *fmt_pv, PerlValue *str_pv) {
     size_t strpos = 0;
 
     PerlArray *result = perl_array_new();
+    /* #11: `%BITS` — the next item's values become one checksum, their sum
+       modulo 2**BITS (default 16): Archive::Tar's unpack("%16C*", $hdr) */
+    int sumBits = 0, sumPending = 0, sumArmed = 0;
+    long long sumMark = 0;
+#define UNPACK_SUM_COLLAPSE() do { \
+        unsigned long long tot = 0; double ftot = 0; int isf = 0; \
+        for (long long si = sumMark; si < result->len; si++) { \
+            PerlValue *ev = result->elems[si]; \
+            if (ev->tag == PERL_FLOAT) { isf = 1; ftot += ev->fval; } \
+            else { tot += (unsigned long long)perl_to_int(ev); ftot += (double)perl_to_int(ev); } \
+            perl_free(ev); \
+        } \
+        result->len = sumMark; \
+        if (isf) { double m = sumBits < 64 ? ldexp(1.0, sumBits) : 0; \
+                   perl_array_push_nc(result, perl_alloc_float(m ? fmod(ftot, m) : ftot)); } \
+        else { if (sumBits < 64) tot &= ((1ULL << sumBits) - 1); \
+               perl_array_push_nc(result, perl_alloc_int((long long)tot)); } \
+    } while (0)
 
     for (const char *p = fmt; *p; ) {
+        if (sumArmed) { UNPACK_SUM_COLLAPSE(); sumArmed = 0; }
         if (*p == '\\') { p++; if (!*p) break; continue; }
+        if (*p == '%') {
+            p++;
+            sumBits = 0;
+            while (*p >= '0' && *p <= '9') sumBits = sumBits * 10 + (*p++ - '0');
+            if (!sumBits) sumBits = 16;
+            sumPending = 1;
+            sumMark = result->len;
+            continue;
+        }
 
         /* read type char first */
         char type = *p++;
         if (!type) break;
+        if (sumPending && !isspace((unsigned char)type)) { sumPending = 0; sumArmed = 1; }
 
         /* read count multiplier: a plain digit string, or '*' meaning "all
            remaining bytes" (a/A/h/H/b/B: as one field) or "as many whole
@@ -13893,6 +14197,8 @@ PerlArray *perl_unpack_to_array(PerlValue *fmt_pv, PerlValue *str_pv) {
             strpos += size_bytes;
         }
     }
+    if (sumArmed) UNPACK_SUM_COLLAPSE();
+#undef UNPACK_SUM_COLLAPSE
 
     free(fmt);
     free(str);
@@ -15660,6 +15966,7 @@ static void warn_display(const PerlValue *v, char *out, size_t cap) {
 /* "Argument "STR" isn't numeric in OP" for a string operand of a numeric op */
 void perl_warn_numeric(PerlValue *v, const char *op, const char *file, int line) {
     if (!v || v->tag != PERL_STRING) return;
+    if (PV_IS_DUAL(v)) return;                  /* #11: $! is also a number */
     if (v->flags & PV_FLAG_NUMWARNED) return;   /* perl warns once per value */
     if (warn_looks_like_number(v->sval ? v->sval : "", v->slen)) return;
     if (v->slen == 10 && v->sval && !memcmp(v->sval, "0 but true", 10)) return;
@@ -15740,10 +16047,105 @@ void perl_warn_msg(const char *msg, const char *file, int line) {
     warn_emit(buf);
 }
 
+/* #11: system / exec as perl runs them. A LIST (or a { PROG } form) is
+   execvp'd directly; one string is split into words and execvp'd unless
+   it has shell metacharacters (then /bin/sh -c). A program that cannot be
+   started makes system return -1 with $? = -1 and $! = errno (the child
+   reports exec's errno through a close-on-exec pipe), and both warn
+   `Can't exec "PROG": ERR at FILE line N.` under `use warnings` (exec).
+   Codegen records the call site first (perl_exec_site). */
+static __thread const char *s_exec_file;
+static __thread int s_exec_line, s_exec_warn;
+void perl_exec_site(const char *file, int line, int warn) {
+    s_exec_file = file; s_exec_line = line; s_exec_warn = warn;
+}
+static void exec_fail_warn(const char *prog, int err) {
+    int w = s_exec_warn;
+    s_exec_warn = 0;
+    if (!w) return;
+    char buf[1024];
+    snprintf(buf, sizeof buf, "Can't exec \"%s\": %s at %s line %d.\n",
+             prog, strerror(err), s_exec_file ? s_exec_file : "-", s_exec_line);
+    if (w == 2) s_warn_fatal_next = 1;
+    warn_emit(buf);
+}
+static int has_shell_meta(const char *s) {
+    for (; *s; s++)
+        if (strchr("$&*(){}[]'\";\\|?<>~`\n", *s)) return 1;
+    return 0;
+}
+static char **split_words(const char *s) {
+    size_t cap = 8, n = 0;
+    char **v = calloc(cap, sizeof(char *));
+    while (*s) {
+        while (*s && isspace((unsigned char)*s)) s++;
+        if (!*s) break;
+        const char *b = s;
+        while (*s && !isspace((unsigned char)*s)) s++;
+        if (n + 2 > cap) { cap *= 2; v = realloc(v, cap * sizeof(char *)); }
+        v[n++] = strndup(b, (size_t)(s - b));
+    }
+    v[n] = NULL;
+    return v;
+}
+static void free_words(char **v) {
+    for (size_t i = 0; v && v[i]; i++) free(v[i]);
+    free(v);
+}
+/* fork + execvp(prog, argv); the wait status, or -1 with errno set when
+   the program could not be started */
+static int spawn_wait(const char *prog, char **argv) {
+    int pfd[2];
+    if (pipe(pfd) < 0) return -1;
+    fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+    fflush(stdout); fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) { int e = errno; close(pfd[0]); close(pfd[1]); errno = e; return -1; }
+    if (pid == 0) {
+        close(pfd[0]);
+        execvp(prog, argv);
+        int e = errno;
+        if (write(pfd[1], &e, sizeof e) < 0) {}
+        _exit(127);
+    }
+    close(pfd[1]);
+    int e = 0;
+    ssize_t got = read(pfd[0], &e, sizeof e);
+    close(pfd[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (got == (ssize_t)sizeof e) { errno = e; return -1; }
+    return status;
+}
+static PerlValue *system_result(int status, const char *prog) {
+    if (status == -1) {
+        int e = errno;
+        exec_fail_warn(prog, e);
+        perl_set_dollar_question(-1);
+        errno = e;
+        return perl_alloc_int(-1);
+    }
+    s_exec_warn = 0;
+    perl_set_dollar_question(status);
+    perl_sig_poll();
+    return perl_alloc_int(status);
+}
+
 PerlValue *perl_system(PerlValue *cmd) {
     char *s = perl_to_string_dup(cmd);
+    if (!has_shell_meta(s)) {
+        char **w = split_words(s);
+        PerlValue *r;
+        if (!w[0]) { s_exec_warn = 0; perl_set_dollar_question(-1); r = perl_alloc_int(-1); }
+        else r = system_result(spawn_wait(w[0], w), w[0]);
+        free_words(w);
+        free(s);
+        return r;
+    }
+    fflush(stdout); fflush(stderr);
     int ret = system(s);
     free(s);
+    s_exec_warn = 0;
     /* Real Perl's system() returns the raw wait(2) status word. */
     if (ret == -1) {
         perl_set_dollar_question(-1);
@@ -15755,34 +16157,19 @@ PerlValue *perl_system(PerlValue *cmd) {
 
 PerlValue *perl_system_list(PerlArray *args) {
     if (!args || args->len < 1) {
+        s_exec_warn = 0;
         perl_set_dollar_question(-1);
         return perl_alloc_int(-1);
     }
     if (args->len == 1)
         return perl_system(args->elems[0]);
-    fflush(stdout);
-    fflush(stderr);
-    pid_t pid = fork();
-    if (pid < 0) {
-        perl_set_dollar_question(-1);
-        return perl_alloc_int(-1);
-    }
-    if (pid == 0) {
-        char **argv = (char **)calloc((size_t)args->len + 1, sizeof(char *));
-        if (!argv) _exit(127);
-        for (long long i = 0; i < args->len; i++)
-            argv[i] = perl_to_string_dup(args->elems[i]);
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    int status = 0;
-    if (waitpid(pid, &status, 0) < 0) {
-        perl_set_dollar_question(-1);
-        return perl_alloc_int(-1);
-    }
-    perl_set_dollar_question(status);
-    perl_sig_poll();
-    return perl_alloc_int(status);
+    char **argv = (char **)calloc((size_t)args->len + 1, sizeof(char *));
+    for (long long i = 0; i < args->len; i++)
+        argv[i] = perl_to_string_dup(args->elems[i]);
+    PerlValue *r = system_result(spawn_wait(argv[0], argv), argv[0]);
+    for (long long i = 0; i < args->len; i++) free(argv[i]);
+    free(argv);
+    return r;
 }
 
 PerlValue *perl_quotemeta_str(PerlValue *v) {
@@ -16365,48 +16752,55 @@ static char **prog_argv(PerlArray *args) {
     for (long long i = 0; argv && i < n; i++) argv[i] = perl_to_string_dup(args->elems[i]);
     return argv;
 }
+static PerlValue *exec_failed(const char *prog) {
+    int e = errno;
+    exec_fail_warn(prog, e);
+    errno = e;
+    return perl_alloc_bool(0);
+}
 PerlValue *perl_exec_prog(PerlValue *prog, PerlArray *args) {
     char *p = perl_to_string_dup(prog);
     char **argv = prog_argv(args);
     fflush(stdout); fflush(stderr);
     if (argv && argv[0]) execvp(p, argv);
-    for (long long i = 0; argv && args && i < args->len; i++) free(argv[i]);
-    free(argv); free(p);
-    return perl_alloc_bool(0);
+    else errno = ENOENT;
+    PerlValue *r = exec_failed(p);
+    free_words(argv); free(p);
+    return r;
 }
 PerlValue *perl_system_prog(PerlValue *prog, PerlArray *args) {
-    fflush(stdout); fflush(stderr);
-    pid_t pid = fork();
-    if (pid < 0) { perl_set_dollar_question(-1); return perl_alloc_int(-1); }
-    if (pid == 0) {
-        char *p = perl_to_string_dup(prog);
-        char **argv = prog_argv(args);
-        if (argv && argv[0]) execvp(p, argv);
-        _exit(127);
-    }
-    int status = 0;
-    if (waitpid(pid, &status, 0) < 0) { perl_set_dollar_question(-1); return perl_alloc_int(-1); }
-    perl_set_dollar_question(status);
-    perl_sig_poll();
-    return perl_alloc_int(status);
+    char *p = perl_to_string_dup(prog);
+    char **argv = prog_argv(args);
+    PerlValue *r;
+    if (!argv || !argv[0]) { s_exec_warn = 0; perl_set_dollar_question(-1); r = perl_alloc_int(-1); }
+    else r = system_result(spawn_wait(p, argv), p);
+    free_words(argv); free(p);
+    return r;
 }
 
 PerlValue *perl_exec(PerlArray *args) {
-    if (!args || args->len < 1) return perl_alloc_undef();
+    if (!args || args->len < 1) { s_exec_warn = 0; return perl_alloc_bool(0); }
+    fflush(stdout); fflush(stderr);
     if (args->len == 1) {
         char *cmd = perl_to_string_dup(args->elems[0]);
-        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
-        free(cmd);
-        return perl_alloc_undef();
+        if (has_shell_meta(cmd)) {
+            execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+            PerlValue *r = exec_failed("/bin/sh");
+            free(cmd);
+            return r;
+        }
+        char **w = split_words(cmd);
+        if (w[0]) execvp(w[0], w);
+        else errno = ENOENT;
+        PerlValue *r = exec_failed(w[0] ? w[0] : cmd);
+        free_words(w); free(cmd);
+        return r;
     }
-    char **argv = (char **)calloc((size_t)args->len + 1, sizeof(char *));
-    if (!argv) return perl_alloc_undef();
-    for (long long i = 0; i < args->len; i++)
-        argv[i] = perl_to_string_dup(args->elems[i]);
+    char **argv = prog_argv(args);
     execvp(argv[0], argv);
-    for (long long i = 0; i < args->len; i++) free(argv[i]);
-    free(argv);
-    return perl_alloc_undef();
+    PerlValue *r = exec_failed(argv[0]);
+    free_words(argv);
+    return r;
 }
 
 void perl_exit_n(PerlValue *code) {
@@ -16929,9 +17323,9 @@ static const char *fmt_handle_name(FILE *fp) {
     if (fp == stderr) return "STDERR";
     if (fp == stdin) return "STDIN";
     for (int i = 0; i < s_glob_count; i++) {
-        PerlValue *c = s_glob_table[i].scalar;
-        if (c && c->tag == PERL_FILEHANDLE && c->pval == fp && s_glob_table[i].name) {
-            const char *n = s_glob_table[i].name, *col;
+        PerlValue *c = s_glob_table[i]->scalar;
+        if (c && c->tag == PERL_FILEHANDLE && c->pval == fp && s_glob_table[i]->name) {
+            const char *n = s_glob_table[i]->name, *col;
             while ((col = strstr(n, "::")) != NULL) n = col + 2;
             return n;
         }
@@ -17577,8 +17971,10 @@ static void perl_stdio_match_perl(void) {
 }
 
 static void glp_register(void);
+static void iozlib_register(void);
 PerlArray *perl_init_argv(int argc, char **argv) {
     glp_register();   /* D299h */
+    iozlib_register();   /* #11 */
     perl_stdio_match_perl();
     /* Prevent glibc from returning heap pages to OS between frees (reduces page
        faults from re-allocation in tight loops with many short-lived objects). */
@@ -17596,6 +17992,9 @@ PerlArray *perl_init_argv(int argc, char **argv) {
     }
     return perl_argv_arr;
 }
+
+/* #11: $! starts clear (an uncaught die exits with it) */
+void perl_errno_clear(void) { errno = 0; }
 
 PerlValue *perl_get_dollar0(void) {
     return &perl_dollar0_val;
@@ -17898,42 +18297,124 @@ void perl_set_dollar0(const char *path) {
 
 /* ── file test operators ─────────────────────────────────────────────────── */
 
-PerlValue *perl_filetest(int op, PerlValue *path_pv) {
-    char *path = perl_to_string_dup(path_pv);
-    struct stat st;
-    PerlValue *result;
-    switch (op) {
-        /* real Perl: boolean filetests stringify as 1 / "" (false-bool),
-           not 1 / 0 */
-        case 'e': result = perl_alloc_bool(access(path, F_OK) == 0); break;
-        case 'f': result = perl_alloc_bool(stat(path, &st) == 0 && S_ISREG(st.st_mode)); break;
-        case 'd': result = perl_alloc_bool(stat(path, &st) == 0 && S_ISDIR(st.st_mode)); break;
-        case 'r': result = perl_alloc_bool(access(path, R_OK) == 0); break;
-        case 'w': result = perl_alloc_bool(access(path, W_OK) == 0); break;
-        case 'x': result = perl_alloc_bool(access(path, X_OK) == 0); break;
-        case 'z': result = perl_alloc_bool(stat(path, &st) == 0 && st.st_size == 0); break;
-        case 's': result = (stat(path, &st) == 0) ? perl_alloc_int(st.st_size) : perl_alloc_undef(); break;
-        case 'l': result = perl_alloc_bool(lstat(path, &st) == 0 && S_ISLNK(st.st_mode)); break;
-        case 'p': result = perl_alloc_bool(stat(path, &st) == 0 && S_ISFIFO(st.st_mode)); break;
-        /* D165: -t FILEHANDLE (isatty test) — found missing via a real
-           dpkg-preconfigure script (`-t STDERR` inside a larger boolean
-           expression). Real Perl's -t only makes sense on a filehandle
-           (not a path string); path_pv here is whatever expression was
-           given, which for -t is always a filehandle value (codegen's
-           bare-`-t` case passes STDIN specifically, not $_, matching
-           real Perl's own bare-`-t` default). A non-filehandle operand
-           (shouldn't occur in practice) is simply not a tty. */
-        case 't': {
-            if (path_pv && path_pv->tag == PERL_FILEHANDLE && path_pv->pval) {
-                int fd = fileno((FILE *)path_pv->pval);
-                result = perl_alloc_bool(fd >= 0 && isatty(fd));
-            } else {
-                result = perl_alloc_bool(0);
-            }
-            break;
+/* #11: the last stat buffer, for `-X _` and `stat _`: every stat, lstat
+   and stat-based file test fills it (perl's PL_statcache) */
+static __thread struct stat s_last_st;
+static __thread int s_last_st_ok;
+static __thread char s_last_st_path[4096];
+int perl_stat_remember(const char *path, int link, struct stat *out) {
+    int ok = (link ? lstat(path, &s_last_st) : stat(path, &s_last_st)) == 0;
+    s_last_st_ok = ok;
+    snprintf(s_last_st_path, sizeof s_last_st_path, "%s", path);
+    if (ok && out) *out = s_last_st;
+    return ok;
+}
+/* #11: -T / -B — perl's heuristic on the first block: empty is both; a
+   NUL byte is binary; valid UTF-8 is text; else binary when more than a
+   third of the bytes are control bytes (other than \n\r\t\b\f\e) or
+   high bytes. Returns 1 text, 0 binary, -1 cannot read. */
+static int ft_is_text(const char *path, int *empty) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    unsigned char buf[512];
+    size_t n = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    *empty = n == 0;
+    if (n == 0) return 1;
+    for (size_t i = 0; i < n; i++) if (buf[i] == 0) return 0;
+    /* valid UTF-8 (a sequence cut at the end of the block counts) */
+    int utf8 = 1, high = 0;
+    for (size_t i = 0; i < n && utf8; ) {
+        unsigned char c = buf[i];
+        if (c < 0x80) { i++; continue; }
+        high = 1;
+        int len = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+        if (!len) { utf8 = 0; break; }
+        for (int k = 1; k < len; k++) {
+            if (i + k >= n) break;
+            if ((buf[i + k] & 0xC0) != 0x80) { utf8 = 0; break; }
         }
-        default:  result = perl_alloc_bool(0); break;
+        i += len;
     }
+    size_t odd = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = buf[i];
+        if (c >= 128) { if (!(utf8 && high)) odd++; }
+        else if (c < 32 && !strchr("\n\r\b\t\f\033", c)) odd++;
+    }
+    return odd * 3 > n ? 0 : 1;
+}
+
+static PerlValue *ft_from_stat(int op, const struct stat *st, const char *path) {
+    double now = (double)time(NULL);   /* perl ages from $^T; the start time */
+    switch (op) {
+        case 'T': case 'B': {
+            const char *p = path ? path : s_last_st_path;
+            if (S_ISDIR(st->st_mode)) return perl_alloc_bool(op == 'B');   /* perl: a directory is -B */
+            int empty = 0, t = ft_is_text(p, &empty);
+            if (t < 0) return perl_alloc_undef();
+            if (empty) return perl_alloc_bool(1);
+            return perl_alloc_bool(op == 'T' ? t == 1 : t == 0);
+        }
+        case 'e': return perl_alloc_bool(1);
+        case 'f': return perl_alloc_bool(S_ISREG(st->st_mode));
+        case 'd': return perl_alloc_bool(S_ISDIR(st->st_mode));
+        case 'l': return perl_alloc_bool(S_ISLNK(st->st_mode));
+        case 'p': return perl_alloc_bool(S_ISFIFO(st->st_mode));
+        case 'S': return perl_alloc_bool(S_ISSOCK(st->st_mode));
+        case 'b': return perl_alloc_bool(S_ISBLK(st->st_mode));
+        case 'c': return perl_alloc_bool(S_ISCHR(st->st_mode));
+        case 'u': return perl_alloc_bool((st->st_mode & S_ISUID) != 0);
+        case 'g': return perl_alloc_bool((st->st_mode & S_ISGID) != 0);
+        case 'k': return perl_alloc_bool((st->st_mode & S_ISVTX) != 0);
+        case 'z': return perl_alloc_bool(st->st_size == 0);
+        case 's': return perl_alloc_int((long long)st->st_size);   /* 0 too, as perl 5.44 */
+        case 'o': return perl_alloc_bool(st->st_uid == geteuid());
+        case 'O': return perl_alloc_bool(st->st_uid == getuid());
+        case 'M': return perl_alloc_float((now - (double)st->st_mtime) / 86400.0);
+        case 'A': return perl_alloc_float((now - (double)st->st_atime) / 86400.0);
+        case 'C': return perl_alloc_float((now - (double)st->st_ctime) / 86400.0);
+        case 'r': case 'w': case 'x': case 'R': case 'W': case 'X': {
+            int m = (op == 'r' || op == 'R') ? R_OK : (op == 'w' || op == 'W') ? W_OK : X_OK;
+            if (path) return perl_alloc_bool((op >= 'a' ? eaccess(path, m) : access(path, m)) == 0);
+            uid_t u = op >= 'a' ? geteuid() : getuid();
+            if (u == 0) return perl_alloc_bool(m != X_OK || (st->st_mode & 0111) || S_ISDIR(st->st_mode));
+            int bit = m == R_OK ? 4 : m == W_OK ? 2 : 1;
+            if (st->st_uid == u) return perl_alloc_bool((st->st_mode >> 6) & bit);
+            if (st->st_gid == (op >= 'a' ? getegid() : getgid())) return perl_alloc_bool((st->st_mode >> 3) & bit);
+            return perl_alloc_bool(st->st_mode & bit);
+        }
+        default:  return perl_alloc_bool(0);
+    }
+}
+/* `-X _` — the last stat buffer; false (undef) when that stat failed */
+PerlValue *perl_filetest_last(int op) {
+    if (!s_last_st_ok) return perl_alloc_undef();
+    return ft_from_stat(op, &s_last_st, NULL);
+}
+
+PerlValue *perl_filetest(int op, PerlValue *path_pv) {
+    /* D165: -t FILEHANDLE (isatty); bare -t is STDIN (codegen). */
+    if (op == 't') {
+        if (path_pv && path_pv->tag == PERL_FILEHANDLE && path_pv->pval) {
+            int fd = fileno((FILE *)path_pv->pval);
+            return perl_alloc_bool(fd >= 0 && isatty(fd));
+        }
+        return perl_alloc_bool(0);
+    }
+    struct stat st;
+    int ok;
+    char *path = NULL;
+    if (path_pv && path_pv->tag == PERL_FILEHANDLE && path_pv->pval) {   /* -X FH */
+        ok = fstat(fileno((FILE *)path_pv->pval), &s_last_st) == 0;
+        s_last_st_ok = ok;
+        if (ok) st = s_last_st;
+    } else {
+        path = perl_to_string_dup(path_pv);
+        ok = perl_stat_remember(path, op == 'l', &st);
+    }
+    /* a failed stat is undef for every test; a false test is "" */
+    PerlValue *result = ok ? ft_from_stat(op, &st, path) : perl_alloc_undef();
     free(path);
     return result;
 }
@@ -18833,6 +19314,166 @@ static PerlValue *glp_getoptions(PerlArray *args, int ctx) {
     s_go_permute = spm; s_go_auto_abbrev = sa;
     return r;
 }
+/* #11: IO::Zlib, natively on the system zlib (the real module sits on
+   the XS Compress::Raw::Zlib). Archive::Tar reads every archive through
+   it (gzread passes plain data through) and writes .tgz with it. The
+   object is a blessed hash; "_gz" holds the gzFile. */
+#include <zlib.h>
+static gzFile iozlib_gz(PerlValue *self) {
+    if (!self || self->tag != PERL_REF_HASH) return NULL;
+    PerlValue *g = perl_hash_get_str_ref((PerlHash *)self->pval, "_gz");
+    return (g && g->tag == PERL_INT && g->ival) ? (gzFile)(uintptr_t)g->ival : NULL;
+}
+static void iozlib_set(PerlValue *self, gzFile gz) {
+    PerlValue *v = perl_alloc_int((long long)(uintptr_t)gz);
+    perl_hash_set_str((PerlHash *)self->pval, "_gz", v);
+    perl_free(v);
+}
+static PerlValue *iozlib_open_impl(PerlValue *self, PerlValue *file, PerlValue *mode) {
+    if (!self || self->tag != PERL_REF_HASH) return perl_alloc_undef();
+    gzFile old = iozlib_gz(self);
+    if (old) { gzclose(old); iozlib_set(self, NULL); }
+    char *f = perl_to_string_dup(file);
+    char *m = mode ? perl_to_string_dup(mode) : strdup("rb");
+    errno = 0;
+    gzFile gz = gzopen(f, m);
+    free(f); free(m);
+    if (!gz) { if (!errno) errno = ENOENT; return perl_alloc_undef(); }
+    iozlib_set(self, gz);
+    return perl_alloc_int(1);
+}
+static PerlValue *iozlib_new(PerlArray *args, int ctx) {
+    (void)ctx;
+    PerlValue *ref = perl_ref_hash(perl_hash_new());
+    PerlValue *cls = (args && args->len) ? args->elems[0] : NULL;
+    PerlValue *obj = perl_bless(ref, cls ? cls : perl_ro_undef());
+    if (obj != ref) perl_free(ref);
+    if (args && args->len >= 3) {
+        PerlValue *ok = iozlib_open_impl(obj, args->elems[1], args->elems[2]);
+        int good = ok->tag != PERL_UNDEF;
+        perl_free(ok);
+        if (!good) { perl_free(obj); return perl_alloc_undef(); }
+    }
+    return obj;
+}
+static PerlValue *iozlib_open(PerlArray *args, int ctx) {
+    (void)ctx;
+    if (!args || args->len < 2) return perl_alloc_undef();
+    return iozlib_open_impl(args->elems[0], args->elems[1], args->len > 2 ? args->elems[2] : NULL);
+}
+/* read(BUF, LEN [, OFFSET]) — bytes read, 0 at end, undef on error */
+static PerlValue *iozlib_read(PerlArray *args, int ctx) {
+    (void)ctx;
+    gzFile gz = args && args->len ? iozlib_gz(args->elems[0]) : NULL;
+    if (!gz || args->len < 3) return perl_alloc_undef();
+    PerlValue *buf = args->elems[1];
+    long long len = perl_to_int(args->elems[2]);
+    long long off = args->len > 3 ? perl_to_int(args->elems[3]) : 0;
+    if (len < 0) return perl_alloc_undef();
+    char *tmp = malloc((size_t)len + 1);
+    int n = gzread(gz, tmp, (unsigned)len);
+    if (n < 0) { free(tmp); return perl_alloc_undef(); }
+    const char *old = (buf->tag == PERL_UNDEF) ? "" : perl_to_string(buf);
+    long long oldlen = (buf->tag == PERL_STRING) ? buf->slen : (long long)strlen(old);
+    if (off > oldlen) off = oldlen;
+    char *out = malloc((size_t)(off + n) + 1);
+    memcpy(out, old, (size_t)off);
+    memcpy(out + off, tmp, (size_t)n);
+    PerlValue *nv = perl_alloc_string_len(out, off + n);
+    perl_assign(buf, nv);
+    perl_free(nv);
+    free(out); free(tmp);
+    return perl_alloc_int(n);
+}
+static PerlValue *iozlib_print(PerlArray *args, int ctx) {
+    (void)ctx;
+    gzFile gz = args && args->len ? iozlib_gz(args->elems[0]) : NULL;
+    if (!gz) return perl_alloc_undef();
+    for (long long i = 1; i < args->len; i++) {
+        PerlValue *v = args->elems[i];
+        const char *p = perl_to_string(v);
+        long long n = v->tag == PERL_STRING ? v->slen : (long long)strlen(p);
+        if (n > 0 && gzwrite(gz, p, (unsigned)n) != (int)n) return perl_alloc_undef();
+    }
+    return perl_alloc_int(1);
+}
+/* write(BUF, LEN [, OFFSET]) */
+static PerlValue *iozlib_write(PerlArray *args, int ctx) {
+    (void)ctx;
+    gzFile gz = args && args->len ? iozlib_gz(args->elems[0]) : NULL;
+    if (!gz || args->len < 2) return perl_alloc_undef();
+    PerlValue *v = args->elems[1];
+    const char *p = perl_to_string(v);
+    long long n = v->tag == PERL_STRING ? v->slen : (long long)strlen(p);
+    long long len = args->len > 2 ? perl_to_int(args->elems[2]) : n;
+    long long off = args->len > 3 ? perl_to_int(args->elems[3]) : 0;
+    if (off > n) off = n;
+    if (len > n - off) len = n - off;
+    if (len > 0 && gzwrite(gz, p + off, (unsigned)len) != (int)len) return perl_alloc_undef();
+    return perl_alloc_int(len);
+}
+static PerlValue *iozlib_getline(PerlArray *args, int ctx) {
+    (void)ctx;
+    gzFile gz = args && args->len ? iozlib_gz(args->elems[0]) : NULL;
+    if (!gz) return perl_alloc_undef();
+    size_t cap = 256, len = 0;
+    char *b = malloc(cap);
+    int c;
+    while ((c = gzgetc(gz)) != -1) {
+        if (len + 2 > cap) { cap *= 2; b = realloc(b, cap); }
+        b[len++] = (char)c;
+        if (c == '\n') break;
+    }
+    PerlValue *r = len ? perl_alloc_string_len(b, (long long)len) : perl_alloc_undef();
+    free(b);
+    return r;
+}
+static PerlValue *iozlib_getlines(PerlArray *args, int ctx) {
+    PerlArray *out = perl_array_new();
+    for (;;) {
+        PerlValue *l = iozlib_getline(args, 0);
+        if (l->tag == PERL_UNDEF) { perl_free(l); break; }
+        perl_array_push_nc(out, l);
+    }
+    if (ctx == 1) return perl_array_to_list_return(out);
+    PerlValue *n = perl_alloc_int(out->len);
+    perl_array_free(out);
+    return n;
+}
+static PerlValue *iozlib_close(PerlArray *args, int ctx) {
+    (void)ctx;
+    gzFile gz = args && args->len ? iozlib_gz(args->elems[0]) : NULL;
+    if (!gz) return perl_alloc_undef();
+    iozlib_set(args->elems[0], NULL);
+    return gzclose(gz) == Z_OK ? perl_alloc_int(1) : perl_alloc_undef();
+}
+static PerlValue *iozlib_eof(PerlArray *args, int ctx) {
+    (void)ctx;
+    gzFile gz = args && args->len ? iozlib_gz(args->elems[0]) : NULL;
+    return perl_alloc_bool(!gz || gzeof(gz));
+}
+static PerlValue *iozlib_opened(PerlArray *args, int ctx) {
+    (void)ctx;
+    return perl_alloc_bool(args && args->len && iozlib_gz(args->elems[0]) != NULL);
+}
+static PerlValue *iozlib_binmode(PerlArray *args, int ctx) {
+    (void)args; (void)ctx;
+    return perl_alloc_int(1);
+}
+static void iozlib_register(void) {
+    perl_register_method("IO::Zlib::new", iozlib_new);
+    perl_register_method("IO::Zlib::open", iozlib_open);
+    perl_register_method("IO::Zlib::read", iozlib_read);
+    perl_register_method("IO::Zlib::print", iozlib_print);
+    perl_register_method("IO::Zlib::write", iozlib_write);
+    perl_register_method("IO::Zlib::getline", iozlib_getline);
+    perl_register_method("IO::Zlib::getlines", iozlib_getlines);
+    perl_register_method("IO::Zlib::close", iozlib_close);
+    perl_register_method("IO::Zlib::eof", iozlib_eof);
+    perl_register_method("IO::Zlib::opened", iozlib_opened);
+    perl_register_method("IO::Zlib::binmode", iozlib_binmode);
+}
+
 static void glp_register(void) {
     perl_register_method("Getopt::Long::Parser::new", glp_new);
     perl_register_method("Getopt::Long::Parser::configure", glp_configure);
@@ -23674,19 +24315,31 @@ static PerlArray *_stat_to_array(struct stat *st) {
     perl_array_push_nc(a, perl_alloc_int((long long)st->st_gid));
     perl_array_push_nc(a, perl_alloc_int((long long)st->st_rdev));
     perl_array_push_nc(a, perl_alloc_int((long long)st->st_size));
-    perl_array_push_nc(a, perl_alloc_int((long long)st->st_blksize));
-    perl_array_push_nc(a, perl_alloc_int((long long)st->st_blocks));
+    /* #11: perl's order is atime mtime ctime blksize blocks ((stat)[9] is
+       the mtime; perlc gave the block count) */
     perl_array_push_nc(a, perl_alloc_int((long long)st->st_atime));
     perl_array_push_nc(a, perl_alloc_int((long long)st->st_mtime));
     perl_array_push_nc(a, perl_alloc_int((long long)st->st_ctime));
+    perl_array_push_nc(a, perl_alloc_int((long long)st->st_blksize));
+    perl_array_push_nc(a, perl_alloc_int((long long)st->st_blocks));
     return a;
 }
 
+/* #11: `stat _` — the last stat buffer; `stat $fh` — fstat */
+PerlArray *perl_stat_last(void) {
+    return s_last_st_ok ? _stat_to_array(&s_last_st) : perl_array_new();
+}
+
 PerlArray *perl_stat_path(PerlValue *v) {
+    if (v && v->tag == PERL_FILEHANDLE && v->pval) {
+        int ok = fstat(fileno((FILE *)v->pval), &s_last_st) == 0;
+        s_last_st_ok = ok;
+        return ok ? _stat_to_array(&s_last_st) : perl_array_new();
+    }
     char *path = perl_to_string_dup(v);
     struct stat st;
     PerlArray *a;
-    if (stat(path, &st) == 0) {
+    if (perl_stat_remember(path, 0, &st)) {
         a = _stat_to_array(&st);
     } else {
         a = perl_array_new();
@@ -23699,7 +24352,7 @@ PerlArray *perl_lstat_path(PerlValue *v) {
     char *path = perl_to_string_dup(v);
     struct stat st;
     PerlArray *a;
-    if (lstat(path, &st) == 0) {
+    if (perl_stat_remember(path, 1, &st)) {
         a = _stat_to_array(&st);
     } else {
         a = perl_array_new();
@@ -23837,6 +24490,64 @@ static int perl_isa_dfs_match(const char *class_name, const char *want, int dept
     for (int i = 0; i < np; i++)
         if (perl_isa_dfs_match(parents[i], want, depth + 1)) return 1;
     return 0;
+}
+
+/* #11: Carp. The location is the first call frame whose calling package
+   is not the package that called carp (nor related to it by @ISA, Carp's
+   "trust"); with none (top level, or every caller trusted) it is the carp
+   call itself. kind: 0 carp/croak/shortmess, 1 cluck/confess/longmess
+   (always the call site; perl adds a stack trace perlc does not print). */
+static PerlValue *carp_message(PerlArray *args, const char *pkg, const char *file, int line, int kind) {
+    const char *f = file; int l = line;
+    if (!pkg || !*pkg) pkg = "main";
+    if (kind == 0) {
+        for (int i = s_call_depth - 1; i >= 0; i--) {
+            const char *cp = s_call_stack[i].package && *s_call_stack[i].package
+                                 ? s_call_stack[i].package : "main";
+            if (strcmp(cp, pkg) && !perl_isa_dfs_match(cp, pkg, 0) && !perl_isa_dfs_match(pkg, cp, 0)) {
+                f = s_call_stack[i].file; l = s_call_stack[i].line;
+                break;
+            }
+        }
+    }
+    size_t cap = 256, len = 0;
+    char *buf = malloc(cap);
+    buf[0] = 0;
+    for (long long i = 0; args && i < args->len; i++) {
+        PerlValue *v = args->elems[i];
+        const char *p = perl_to_string(v);
+        size_t n = v->tag == PERL_STRING ? (size_t)v->slen : strlen(p);
+        if (len + n + 1 > cap) { cap = (len + n + 1) * 2; buf = realloc(buf, cap); }
+        memcpy(buf + len, p, n);
+        len += n;
+        buf[len] = 0;
+    }
+    if (!args || args->len == 0) { free(buf); buf = strdup(kind ? "Died" : "Warning: something's wrong"); len = strlen(buf); }
+    char tail[1200];
+    int tn = snprintf(tail, sizeof tail, " at %s line %d.\n", f ? f : "-", l);
+    buf = realloc(buf, len + (size_t)tn + 1);
+    memcpy(buf + len, tail, (size_t)tn + 1);
+    PerlValue *r = perl_alloc_string_len(buf, (long long)(len + (size_t)tn));
+    free(buf);
+    return r;
+}
+PerlValue *perl_carp_mess(PerlArray *args, const char *pkg, const char *file, int line, int kind) {
+    return carp_message(args, pkg, file, line, kind);
+}
+void perl_carp_die(PerlArray *args, const char *pkg, const char *file, int line, int kind) {
+    if (args && args->len == 1 && args->elems[0] &&
+        (args->elems[0]->tag == PERL_REF_HASH || args->elems[0]->tag == PERL_REF_ARRAY ||
+         args->elems[0]->tag == PERL_REF_SCALAR || args->elems[0]->tag == PERL_CODE_REF)) {
+        perl_die(args->elems[0], NULL, 0);   /* croak $obj dies with the object */
+        return;
+    }
+    PerlValue *m = carp_message(args, pkg, file, line, kind);
+    perl_die(m, NULL, 0);
+}
+void perl_carp_warn(PerlArray *args, const char *pkg, const char *file, int line, int kind) {
+    PerlValue *m = carp_message(args, pkg, file, line, kind);
+    warn_emit(perl_to_string(m));
+    perl_free(m);
 }
 
 PerlValue *perl_isa_check(PerlValue *obj, PerlValue *class_pv) {
@@ -24633,6 +25344,167 @@ static void *dl_libref_handle(long long libref) {
  * an unknown name dies like the real AUTOLOAD would. */
 #include "native_constants.h"
 
+/* #11: times — (user, system, child user, child system) CPU seconds */
+#include <sys/times.h>
+PerlArray *perl_times_list(void) {
+    struct tms t;
+    times(&t);
+    double hz = (double)sysconf(_SC_CLK_TCK);
+    PerlArray *r = perl_array_new();
+    perl_array_push_nc(r, perl_alloc_float((double)t.tms_utime / hz));
+    perl_array_push_nc(r, perl_alloc_float((double)t.tms_stime / hz));
+    perl_array_push_nc(r, perl_alloc_float((double)t.tms_cutime / hz));
+    perl_array_push_nc(r, perl_alloc_float((double)t.tms_cstime / hz));
+    return r;
+}
+
+/* #11: readlink / symlink / link / chown / utime / getpw* / getgr* */
+#include <pwd.h>
+#include <grp.h>
+#include <shadow.h>
+#include <utime.h>
+PerlValue *perl_readlink_val(PerlValue *p) {
+    char *path = perl_to_string_dup(p);
+    char buf[4096];
+    ssize_t n = readlink(path, buf, sizeof buf - 1);
+    free(path);
+    if (n < 0) return perl_alloc_undef();
+    return perl_alloc_string_len(buf, (long long)n);
+}
+PerlValue *perl_symlink_val(PerlValue *a, PerlValue *b) {
+    char *x = perl_to_string_dup(a), *y = perl_to_string_dup(b);
+    int ok = symlink(x, y) == 0;
+    free(x); free(y);
+    return perl_alloc_int(ok);
+}
+PerlValue *perl_link_val(PerlValue *a, PerlValue *b) {
+    char *x = perl_to_string_dup(a), *y = perl_to_string_dup(b);
+    int ok = link(x, y) == 0;
+    free(x); free(y);
+    return perl_alloc_int(ok);
+}
+/* chown(UID, GID, FILES) — the number changed */
+PerlValue *perl_chown_list(PerlArray *a) {
+    if (!a || a->len < 2) return perl_alloc_int(0);
+    long long uid = perl_to_int(a->elems[0]), gid = perl_to_int(a->elems[1]), n = 0;
+    for (long long i = 2; i < a->len; i++) {
+        char *f = perl_to_string_dup(a->elems[i]);
+        if (chown(f, (uid_t)uid, (gid_t)gid) == 0) n++;
+        free(f);
+    }
+    return perl_alloc_int(n);
+}
+/* utime(ATIME, MTIME, FILES) — undef, undef is now */
+PerlValue *perl_utime_list(PerlArray *a) {
+    if (!a || a->len < 2) return perl_alloc_int(0);
+    int now = a->elems[0]->tag == PERL_UNDEF && a->elems[1]->tag == PERL_UNDEF;
+    struct utimbuf ub;
+    ub.actime = (time_t)perl_to_int(a->elems[0]);
+    ub.modtime = (time_t)perl_to_int(a->elems[1]);
+    long long n = 0;
+    for (long long i = 2; i < a->len; i++) {
+        char *f = perl_to_string_dup(a->elems[i]);
+        if (utime(f, now ? NULL : &ub) == 0) n++;
+        free(f);
+    }
+    return perl_alloc_int(n);
+}
+/* getpwuid / getpwnam: list (name passwd uid gid quota comment gcos dir
+   shell), scalar the name (by uid) or the uid (by name) */
+PerlArray *perl_getpw_list(PerlValue *key, int byname) {
+    PerlArray *r = perl_array_new();
+    struct passwd *pw;
+    if (byname) { char *k = perl_to_string_dup(key); pw = getpwnam(k); free(k); }
+    else pw = getpwuid((uid_t)perl_to_int(key));
+    if (!pw) return r;
+    const char *pass = pw->pw_passwd;
+    struct spwd *sp = getspnam(pw->pw_name);
+    if (sp && sp->sp_pwdp) pass = sp->sp_pwdp;
+    perl_array_push_nc(r, perl_alloc_string(pw->pw_name));
+    perl_array_push_nc(r, perl_alloc_string(pass ? pass : ""));
+    perl_array_push_nc(r, perl_alloc_int((long long)pw->pw_uid));
+    perl_array_push_nc(r, perl_alloc_int((long long)pw->pw_gid));
+    perl_array_push_nc(r, perl_alloc_string(""));
+    perl_array_push_nc(r, perl_alloc_string(""));
+    perl_array_push_nc(r, perl_alloc_string(pw->pw_gecos ? pw->pw_gecos : ""));
+    perl_array_push_nc(r, perl_alloc_string(pw->pw_dir ? pw->pw_dir : ""));
+    perl_array_push_nc(r, perl_alloc_string(pw->pw_shell ? pw->pw_shell : ""));
+    return r;
+}
+PerlValue *perl_getpw_scalar(PerlValue *key, int byname) {
+    struct passwd *pw;
+    if (byname) { char *k = perl_to_string_dup(key); pw = getpwnam(k); free(k); }
+    else pw = getpwuid((uid_t)perl_to_int(key));
+    if (!pw) return perl_alloc_undef();
+    return byname ? perl_alloc_int((long long)pw->pw_uid) : perl_alloc_string(pw->pw_name);
+}
+/* getgrgid / getgrnam: list (name passwd gid members), scalar name / gid */
+PerlArray *perl_getgr_list(PerlValue *key, int byname) {
+    PerlArray *r = perl_array_new();
+    struct group *gr;
+    if (byname) { char *k = perl_to_string_dup(key); gr = getgrnam(k); free(k); }
+    else gr = getgrgid((gid_t)perl_to_int(key));
+    if (!gr) return r;
+    perl_array_push_nc(r, perl_alloc_string(gr->gr_name));
+    perl_array_push_nc(r, perl_alloc_string(gr->gr_passwd ? gr->gr_passwd : ""));
+    perl_array_push_nc(r, perl_alloc_int((long long)gr->gr_gid));
+    size_t len = 0, cap = 64;
+    char *m = malloc(cap); m[0] = 0;
+    for (char **p = gr->gr_mem; p && *p; p++) {
+        size_t l = strlen(*p);
+        if (len + l + 2 > cap) { cap = (len + l + 2) * 2; m = realloc(m, cap); }
+        if (len) m[len++] = ' ';
+        memcpy(m + len, *p, l + 1);
+        len += l;
+    }
+    perl_array_push_nc(r, perl_alloc_string(m));
+    free(m);
+    return r;
+}
+PerlValue *perl_getgr_scalar(PerlValue *key, int byname) {
+    struct group *gr;
+    if (byname) { char *k = perl_to_string_dup(key); gr = getgrnam(k); free(k); }
+    else gr = getgrgid((gid_t)perl_to_int(key));
+    if (!gr) return perl_alloc_undef();
+    return byname ? perl_alloc_int((long long)gr->gr_gid) : perl_alloc_string(gr->gr_name);
+}
+
+/* #11: $^X — a compiled program has no interpreter of its own; it names
+   the build machine's perl (Config's perlpath), so `system $^X, $script`
+   (TAP::Harness, test runners) still runs perl */
+PerlValue *perl_get_dollar_caret_x(void) {
+    const char *p = perl_config_lookup("perlpath");
+    return perl_alloc_string(p && *p ? p : "perl");
+}
+
+/* #11: $) / $( — the effective (or real) gid, then getgroups(), as perl */
+PerlValue *perl_get_dollar_gid(int effective) {
+    gid_t groups[256];
+    int n = getgroups(256, groups);
+    char buf[4096];
+    int len = snprintf(buf, sizeof buf, "%ld", (long)(effective ? getegid() : getgid()));
+    for (int i = 0; i < n && len < (int)sizeof buf - 24; i++)
+        len += snprintf(buf + len, sizeof buf - (size_t)len, " %ld", (long)groups[i]);
+    return perl_alloc_string(buf);
+}
+
+/* #11: $!{NAME} — Errno's FETCH: the code when $! is that error, 0 when
+   it is another, "" for a name this system does not have */
+PerlValue *perl_errno_hash_get(PerlValue *key) {
+    int saved = errno;
+    const char *k = perl_to_string(key);
+    for (int i = 0; i < perlc_native_consts_n; i++) {
+        const char *nm = perlc_native_consts[i].name;
+        if (nm[0] != 'E' || strcmp(nm, k) != 0) continue;
+        if (!strncmp(nm, "EAI_", 4) || !strcmp(nm, "EOF") || !strncmp(nm, "EXIT_", 5)) break;
+        long long v = perlc_native_consts[i].value;
+        errno = saved;
+        return perl_alloc_int(v == saved ? v : 0);
+    }
+    errno = saved;
+    return perl_alloc_string("");
+}
+
 PerlValue *perl_native_constant(const char *qualifiedName) {
     const char *name = strrchr(qualifiedName, ':');
     name = (name && name[1]) ? name + 1 : qualifiedName;
@@ -25049,8 +25921,10 @@ void perl_cleanup(void) {
     perl_do_lib_cleanup();
 
     /* 3c. typeglob table (names only — cells belong to lexicals/package). */
-    for (int i = 0; i < s_glob_count; i++)
-        free(s_glob_table[i].name);
+    for (int i = 0; i < s_glob_count; i++) {
+        free(s_glob_table[i]->name);
+        s_glob_table[i]->name = NULL;
+    }
     s_glob_count = 0;
 
     /* 4. PV slabs: free all allocated slabs so valgrind reports zero leaks.

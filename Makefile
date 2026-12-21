@@ -31,7 +31,7 @@ CXXFLAGS := -std=c++17 -g -Wall -Wno-unused-function -Wno-atomic-alignment -fexc
 TSAN_CXXFLAGS := $(CXXFLAGS) -fsanitize=thread -fno-omit-frame-pointer
 TSAN_CFLAGS := $(CFLAGS) -fsanitize=thread -fno-omit-frame-pointer
 
-LDFLAGS  := $(shell $(LLVM_CFG) --ldflags) $(shell $(LLVM_CFG) --libs core native) -lpthread -ldl -lpcre2-8 -lsqlite3 -latomic -lcrypto
+LDFLAGS  := $(shell $(LLVM_CFG) --ldflags) $(shell $(LLVM_CFG) --libs core native) -lpthread -ldl -lpcre2-8 -lsqlite3 -latomic -lcrypto -lz
 
 CC       := clang-18
 CFLAGS   := -g -O2 -mcx16 -Wno-atomic-alignment $(TRACE_DEFINE)

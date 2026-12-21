@@ -103,6 +103,7 @@ public:
                                       const std::string &pkg = "main");
     static NodeList parseExprListFromTokens(std::vector<Token> tokens);  /* comma-separated list, e.g. slice indices/keys */
     NodePtr parseProgram();   /* returns a Block */
+    void setPackage(const std::string &pkg) { currentPackage_ = pkg; }   /* #11: eval STRING's package */
     /* D56: warnings state accessors for codegen */
     bool getWarningsEnabled() const      { return warningsEnabled_; }
     bool getWarningsUninitialized() const { return warningsUninitialized_; }
@@ -130,6 +131,7 @@ private:
     std::set<std::string> canNames_;      /* D301: literal `->can('NAME')` names */
     std::set<std::string> beginGlobSubs_; /* #11: "Pkg::NAME" from BEGIN { *NAME = sub ... } */
     std::set<std::string> beginGlobConsts_; /* #11: the `sub () {...}` ones (take no args) */
+    std::set<std::string> declaredSubs_;  /* #11: "Pkg::NAME" of every `sub NAME` (and constant) */
     void noteNativeRef(const std::string &name);
     void appendNativeWrappers(NodeList &stmts);
     std::map<std::string,NodePtr>     constMap_;   /* constant name → parsed AST */

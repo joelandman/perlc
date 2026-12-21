@@ -207,6 +207,11 @@ PerlValue *perl_open3(PerlValue *to_chld, PerlValue *from_chld, PerlValue *err_c
     int pin[2] = {-1,-1}, pout[2] = {-1,-1}, perr[2] = {-1,-1};
     pid_t pid;
     int need_in = 1, need_out = 1, need_err = with_err;
+    /* #11: a false CHLD_ERR ('' or undef) puts the child's stderr on its
+       stdout (prove --merge) */
+    int merge_err = with_err && err_chld && err_chld->tag != PERL_FILEHANDLE &&
+                    !perl_is_true(err_chld);
+    if (merge_err) need_err = 0;
     if (nst_fp(to_chld)) need_in = 0;
     if (nst_fp(from_chld)) need_out = 0;
     if (with_err && nst_fp(err_chld)) need_err = 0;
@@ -224,7 +229,9 @@ PerlValue *perl_open3(PerlValue *to_chld, PerlValue *from_chld, PerlValue *err_c
             dup2(pout[1], STDOUT_FILENO);
             close(pout[0]); close(pout[1]);
         }
-        if (need_err) {
+        if (merge_err) {
+            dup2(STDOUT_FILENO, STDERR_FILENO);
+        } else if (need_err) {
             dup2(perr[1], STDERR_FILENO);
             close(perr[0]); close(perr[1]);
         } else if (with_err && nst_fp(err_chld)) {
@@ -2536,7 +2543,29 @@ PerlValue *perl_stdlib_method(PerlValue *obj, const char *method, PerlArray *arg
                     if (hs) perl_array_push(hs, args->elems[i]);
                 return perl_alloc_int(1);
             }
-            if (strcmp(method, "remove") == 0) return obj;
+            if (strcmp(method, "remove") == 0) {
+                /* #11: drop the handles (matched by descriptor) and return
+                   the count removed — returning obj itself let a void-context
+                   call free the object */
+                long long removed = 0, i, j;
+                for (i = 0; args && hs && i < args->len; i++) {
+                    FILE *want = nst_fp(args->elems[i]);
+                    int wfd = want ? fileno(want) : -1;
+                    for (j = 0; j < hs->len; j++) {
+                        FILE *fp = nst_fp(hs->elems[j]);
+                        if (fp && wfd >= 0 && fileno(fp) == wfd) {
+                            PerlValue *gone = hs->elems[j];
+                            memmove(hs->elems + j, hs->elems + j + 1,
+                                    (size_t)(hs->len - j - 1) * sizeof(PerlValue *));
+                            hs->len--;
+                            perl_free(gone);
+                            removed++;
+                            break;
+                        }
+                    }
+                }
+                return perl_alloc_int(removed);
+            }
             if (strcmp(method, "count") == 0)
                 return perl_alloc_int(hs ? hs->len : 0);
             if (strcmp(method, "handles") == 0)
@@ -2548,6 +2577,9 @@ PerlValue *perl_stdlib_method(PerlValue *obj, const char *method, PerlArray *arg
                 long long i;
                 struct timeval tv, *tvp = NULL;
                 PerlArray *ready = perl_anon_array_new();
+                /* #11: no handles is an empty list at once (select with no
+                   descriptors and no timeout would block forever) */
+                if (!hs || hs->len == 0) return perl_array_to_list_return(ready);
                 FD_ZERO(&fds);
                 for (i = 0; hs && i < hs->len; i++) {
                     FILE *fp = nst_fp(hs->elems[i]);

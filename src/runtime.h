@@ -111,6 +111,14 @@ typedef struct PerlCplxRow {
    read refreshes the cell from FETCH; perl_assign writes the cell and
    then calls STORE. perl_clone drops the bit, so copies are untied. */
 #define PV_FLAG_TIED              (1u << 31)
+/* #11: a dualvar string ($!, Scalar::Util::dualvar): an untied PERL_STRING
+   whose _pad_reserved carries PV_DUAL_MARK in its top 16 bits and the
+   number (a 32-bit int) in its low bits. Plain strings keep 0 there. */
+#define PV_DUAL_MARK  0x7D0A000000000000LL
+#define PV_DUAL_MASK  0xFFFF000000000000LL
+#define PV_IS_DUAL(v) ((v)->tag == PERL_STRING && !((v)->flags & PV_FLAG_TIED) && \
+                       ((v)->_pad_reserved & PV_DUAL_MASK) == PV_DUAL_MARK)
+#define PV_DUAL_NUM(v) ((long long)(int)((v)->_pad_reserved & 0xFFFFFFFFLL))
 
 typedef struct PerlValue {
     PerlTag      tag;
@@ -739,6 +747,7 @@ PerlValue *perl_dup2_fd(PerlValue *oldfd, PerlValue *newfd);
 void       perl_sig_poll(void);
 
 /* ── command-line arguments ─────────────────────────────────────────────── */
+void perl_errno_clear(void);
 PerlArray *perl_init_argv(int argc, char **argv); /* call at program start; sets $0, returns @ARGV */
 PerlValue *perl_get_dollar0(void);               /* returns stable $0 PerlValue* */
 void perl_set_dollar0(const char *path);         /* $0 = script path (byte-parity with perl) */

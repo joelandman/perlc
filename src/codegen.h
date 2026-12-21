@@ -540,7 +540,14 @@ private:
     llvm::BasicBlock *evalEndBB_ = nullptr;
     /* caller() support: current package name and source file */
     std::string currentPackage_ = "main";
+    llvm::Value *readlineFhArg(const Node &n);
+    bool anonRtChecked_ = false;   /* #11: AnonArray scalar elements checked numeric */
+    bool anonForceBoxed_ = false;  /* #11: AnonArray built boxed (a non-number element) */
     std::string sourceFile_;
+    /* #11: the file a die/warn/caller location names — an inlined
+       module's own path (warnFile_, set per file marker and per sub), else
+       the main script */
+    const std::string &curFile() const { return warnFile_.empty() ? sourceFile_ : warnFile_; }
 
     /* Sub-task 2 (named-sub closure capture): the AST nodes of every
        top-level named sub.  Populated in `compile()` (and the
@@ -703,11 +710,11 @@ private:
     /* D299d: lexical `use warnings` state (categories perlc emits) */
     struct WarnState { bool uninit = false, numeric = false, misc = false, untie = false,
                        substr = false, io = false, recursion = false, printf_ = false,
-                       void_ = false, redefine = false;
+                       void_ = false, redefine = false, exec_ = false;
                        /* FATAL => ... (bit per category, same order) */
                        bool fUninit = false, fNumeric = false, fMisc = false, fUntie = false,
                             fSubstr = false, fIo = false, fRecursion = false, fPrintf = false,
-                            fVoid = false, fRedefine = false; };
+                            fVoid = false, fRedefine = false, fExec = false; };
     /* D299f: compile-time warnings, printed when main starts */
     struct CtWarn { std::string msg, file; int line; bool fatal; const Node *endBlock = nullptr; };
     /* D299f: an END block registers at program start (perl compiles it), at
@@ -719,6 +726,8 @@ private:
     llvm::Value *defaultUnderscore();
     void emitIncWarn(llvm::Value *pv, const char *op, int line);
     void emitFatalNext(bool fatal);
+    void emitExecSite(int line);   /* #11: system/exec failure warning site */
+    llvm::Value *emitStatArray(const Node &n);   /* #11 */
     void instrumentRecursion(llvm::Function *fn, const Node &sub);
     std::unordered_map<std::string, llvm::GlobalVariable *> recursionDepth_;
     void emitSprintfWarnCtx(const char *op, int line);
@@ -853,7 +862,8 @@ private:
         chains with at least one array-index level.  Uses _from_scalar helpers
         that safely handle FLAT_ARRAY/FLOAT_PAIR.  `targetIsHash` says whether
         the final ArrowDeref is a hash-key (true) or array-index (false). */
-     llvm::Value *emitScalarRootedAutovivAssign(const Node &chain, bool targetIsHash, llvm::Value *rhs);
+     llvm::Value *emitScalarRootedAutovivAssign(const Node &chain, bool targetIsHash, llvm::Value *rhs,
+                                                 llvm::Value *finalIdx = nullptr);
      void   emitSub(const Node &n);
 
     llvm::Value *callRT(const std::string &name,
@@ -898,7 +908,7 @@ private:
     llvm::Value *emitFlooredMod(const Node &n, llvm::Value *lv, llvm::Value *rv); /* Perl % semantics, not C's truncating SRem; D199 tail: zero-divisor die carries the source line */
     void emitDivZeroGuard(const Node &n, llvm::Value *rv); /* unboxed `/`: branch to a catchable zero-divisor die */
     llvm::Function *getDivZeroDieFn();   /* shared per-module cold die helper for the guard */
-    llvm::Function *divZeroDieFn_ = nullptr;
+    std::map<std::string, llvm::Function *> divZeroDieFns_;
     llvm::Value *srcFileGV();            /* D199 tail: cached source-file path global for boxed / % dies */
     llvm::Value *sourceFileGv_ = nullptr;
     llvm::Value *tryEmitI1Cond(const Node &n);  /* i1 for int comparisons / boolean =~, else nullptr */

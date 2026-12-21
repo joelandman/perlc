@@ -72,6 +72,18 @@ Parser::Parser(std::vector<Token> tokens) : toks_(std::move(tokens)) {
                k == TK::KW_ANY || k == TK::KW_ALL || k == TK::KW_NONE || k == TK::KW_UNIQ ||
                k == TK::KW_REDUCE;
     };
+    /* #11: every named sub (constants are injected as `sub NAME {...}`),
+       so `NAME->(...)` calls NAME and then the code ref it returns */
+    {
+        std::string dpkg = "main";
+        for (size_t i = 0; i + 1 < toks_.size(); i++) {
+            if (toks_[i].kind == TK::KW_PACKAGE) { dpkg = toks_[i + 1].text; continue; }
+            if (toks_[i].kind == TK::KW_SUB && toks_[i + 1].kind == TK::IDENT) {
+                const std::string &nm = toks_[i + 1].text;
+                declaredSubs_.insert(nm.find("::") != std::string::npos ? nm : dpkg + "::" + nm);
+            }
+        }
+    }
     /* #11: a sub installed by a glob assignment in BEGIN (Pod::Simple's
        `BEGIN { *DEBUG = sub () {0} unless defined &DEBUG }`) exists before
        the rest of the file compiles, so a later bare `DEBUG` is a call. */
@@ -933,6 +945,31 @@ NodePtr Parser::parseStmtInner() {
             n->left = parseLowNot();
         return parseModifier(std::move(n), line);
     }
+    /* #11: `local our $x = 1;` / `local our ($a, @b);` (File::Find,
+       Type::Tiny) is `our` (the declaration) and then `local` of the same
+       variables: rewrite the tokens to `our VARS; local VARS ...`. */
+    if (check(TK::KW_LOCAL) && peek(1).kind == TK::KW_OUR) {
+        size_t b = pos_ + 2, e = b;
+        if (e < toks_.size() && toks_[e].kind == TK::LPAREN) {
+            int d = 0;
+            for (; e < toks_.size(); e++) {
+                if (toks_[e].kind == TK::LPAREN) d++;
+                else if (toks_[e].kind == TK::RPAREN && --d == 0) { e++; break; }
+            }
+        } else if (e < toks_.size()) {
+            std::string sig = toks_[e].text;
+            e++;
+            if ((sig == "$" || sig == "@" || sig == "%") && e < toks_.size()) e++;
+        }
+        std::vector<Token> decl;
+        decl.push_back(toks_[pos_ + 1]);                    /* our */
+        decl.insert(decl.end(), toks_.begin() + b, toks_.begin() + e);
+        Token semi = toks_[pos_]; semi.kind = TK::SEMI; semi.text = ";";
+        decl.push_back(semi);
+        toks_.erase(toks_.begin() + pos_ + 1);             /* local VARS ... */
+        toks_.insert(toks_.begin() + pos_, decl.begin(), decl.end());
+        return parseStmt();
+    }
     if (check(TK::KW_LOCAL)) {
         advance(); /* consume 'local' */
         /* D129: local(VAR, VAR, ...) = EXPR — parenthesized list-form
@@ -945,6 +982,26 @@ NodePtr Parser::parseStmtInner() {
            variables — reusing the same, already-tested list-assignment
            codegen path `my (...)` uses (including D100's fix), so no
            codegen changes are needed here at all. */
+        /* #11: `local($self->{cwd}) = cwd()` / `local($h{k})` — one element
+           in the parens: the element form (D41/D169) without them */
+        if (check(TK::LPAREN) && pos_ + 3 < toks_.size() && toks_[pos_ + 1].kind == TK::SCALAR &&
+            toks_[pos_ + 1].text == "$" && toks_[pos_ + 2].kind == TK::IDENT &&
+            (toks_[pos_ + 3].kind == TK::ARROW || toks_[pos_ + 3].kind == TK::LBRACE ||
+             toks_[pos_ + 3].kind == TK::LBRACKET)) {
+            int d = 0;
+            size_t e = pos_;
+            bool single = true;
+            for (; e < toks_.size(); e++) {
+                TK k = toks_[e].kind;
+                if (k == TK::LPAREN || k == TK::LBRACE || k == TK::LBRACKET) d++;
+                else if (k == TK::RPAREN || k == TK::RBRACE || k == TK::RBRACKET) { if (--d == 0) break; }
+                else if (k == TK::COMMA && d == 1) single = false;
+            }
+            if (single && e < toks_.size() && toks_[e].kind == TK::RPAREN) {
+                toks_.erase(toks_.begin() + e);
+                toks_.erase(toks_.begin() + pos_);
+            }
+        }
         if (check(TK::LPAREN)) {
             advance();
             struct LocalVarDecl { std::string sigil; std::string name; };
@@ -1097,6 +1154,25 @@ NodePtr Parser::parseStmtInner() {
                 n->cond = std::move(base);
                 n->right = parseHashKeySingle();
                 consume(TK::RBRACE, "}");
+            }
+        }
+        /* #11: `local $Carp::CarpLevel += 1` — local makes the value
+           undef, then the operator applies: `local $x; $x += 1;`. The
+           tokens `; $ NAME` go in front of the operator. */
+        {
+            TK k = cur().kind;
+            bool compound = k == TK::PLUS_ASSIGN || k == TK::MINUS_ASSIGN ||
+                            k == TK::STAR_ASSIGN || k == TK::SLASH_ASSIGN ||
+                            k == TK::DOT_ASSIGN || k == TK::OR_ASSIGN ||
+                            k == TK::AND_ASSIGN || k == TK::DEFINED_OR_ASSIGN ||
+                            k == TK::PERCENT_ASSIGN || k == TK::POW_ASSIGN;
+            bool plainName = n->sval.empty() && !varName.empty() &&
+                             (isalpha((unsigned char)varName[0]) || varName[0] == '_');
+            if (compound && plainName) {
+                Token semi = cur(); semi.kind = TK::SEMI; semi.text = ";";
+                Token sig = cur();  sig.kind = TK::SCALAR; sig.text = "$";
+                Token nm = cur();   nm.kind = TK::IDENT; nm.text = varName;
+                toks_.insert(toks_.begin() + pos_, {semi, sig, nm});
             }
         }
         if (match(TK::ASSIGN))
@@ -1379,7 +1455,8 @@ NodePtr Parser::parseWhile() {
     int line = cur().line;
     consume(TK::KW_WHILE);
     consume(TK::LPAREN, "(");
-    auto cond = parseExpr();
+    /* #11: `while () { ... }` loops forever (Benchmark.pm) */
+    auto cond = check(TK::RPAREN) ? makeInt(1, line) : parseExpr();
     /* while (<FH>) without explicit assignment → while ($_ = <FH>) */
     if (cond->kind == NK::Readline) {
         auto assign = std::make_unique<Node>(); assign->kind = NK::Assign;
@@ -1860,6 +1937,14 @@ NodePtr Parser::parseSub() {
     auto n = std::make_unique<Node>(); n->kind = NK::SubDef; n->name = name; n->line = line;
     if (hasProto) n->sval = proto;
     n->body = makeBlock(std::move(stmts), line);
+    /* #11: `sub Other::name { }` is compiled in the current package (its
+       bare calls and SUPER:: resolve there); recorded when they differ */
+    {
+        auto sc = name.rfind("::");
+        std::string namePkg = sc != std::string::npos ? name.substr(0, sc) : "main";
+        if (namePkg != currentPackage_ && !currentPackage_.empty())
+            n->init = makeStr(currentPackage_, line);
+    }
     return n;
 }
 
@@ -2281,7 +2366,7 @@ NodePtr Parser::parsePush() {
     } else {
         arrName = cur().text; advance();
     }
-    match(TK::COMMA);
+    if (!match(TK::COMMA)) match(TK::FATARROW);   /* #11: `push @argv => <STDIN>` */
     /* D190: `push @x, sprintf(...), }` — the comma is consumed, then `}`
        ends the block. Real Perl accepts a trailing comma as the last
        statement of a block (no semicolon required). Do not treat `}` as
@@ -2323,7 +2408,7 @@ NodePtr Parser::parseUnshift() {
     } else {
         arrName = cur().text; advance();
     }
-    match(TK::COMMA);
+    if (!match(TK::COMMA)) match(TK::FATARROW);   /* #11 */
     NodeList vals;
     while (!check(TK::SEMI) && !check(TK::EOF_TOK) && !isModifier()) {
         if (hasParen && check(TK::RPAREN)) break;
@@ -2534,6 +2619,22 @@ NodePtr Parser::finishDeclLowOr(NodePtr decl, NodePtr var, int line) {
         /* D191: tolerate a trailing comma after the RHS (e.g. `my $x = 5,`
            or `my $v = pop @a,` before `;`/`}`). */
         consumeTrailingComma();
+        /* #11: the comma operator after a declaration —
+           `my $end = $p->end_time, my $test = $self->test($n);` */
+        if (check(TK::COMMA)) {
+            auto fb = std::make_unique<Node>();
+            fb->kind = NK::FlatBlock; fb->line = line;
+            fb->args.push_back(std::move(decl));
+            while (match(TK::COMMA)) {
+                if (check(TK::SEMI) || check(TK::EOF_TOK) || check(TK::RBRACE) || isModifier()) break;
+                auto es = std::make_unique<Node>();
+                es->kind = NK::ExprStmt; es->line = line;
+                es->left = parseLowNot();
+                fb->args.push_back(std::move(es));
+            }
+            match(TK::SEMI);
+            return fb;
+        }
         /* D224: `our $NL = $/ unless defined $NL` — the declaration is
            in scope for the whole block; only the initializer is
            conditional. A bare `my $x if $c` still declares, and the
@@ -2646,10 +2747,21 @@ NodePtr Parser::parseModifier(NodePtr stmt, int line) {
            already handles parenthesised subexpressions. */
         auto cond = parseExpr();
         if (neg) cond = makeUnary("!", std::move(cond), line);
+        /* #11: a statement modifier is not a scope: `local X = V if C`
+           lasts to the end of the enclosing block, so a local's body is an
+           unscoped FlatBlock, not a Block (which restores on exit). */
+        NK sk = stmt ? stmt->kind : NK::Block;
+        bool isLocal = sk == NK::LocalStmt || sk == NK::LocalArray ||
+                       sk == NK::LocalHash || sk == NK::LocalGlob;
         NodeList body; body.push_back(std::move(stmt));
         auto n = std::make_unique<Node>(); n->kind = NK::If; n->line = line;
         if (neg) n->sval = "unless"; /* D215: see parseIf */
-        n->branches.push_back({std::move(cond), makeBlock(std::move(body), line)});
+        NodePtr bodyBlock;
+        if (isLocal) {
+            bodyBlock = std::make_unique<Node>(); bodyBlock->kind = NK::FlatBlock;
+            bodyBlock->args = std::move(body); bodyBlock->line = line;
+        } else bodyBlock = makeBlock(std::move(body), line);
+        n->branches.push_back({std::move(cond), std::move(bodyBlock)});
         match(TK::SEMI);
         return n;
     }
@@ -2837,7 +2949,18 @@ NodePtr Parser::parseOrRhs() {
         stmt = parsePrintfBody(line);
     }
     else {
-        return parseLowNot();
+        /* #11: `or` binds looser than the comma: `A or B, C` is
+           `A or (B, C)` (Archive::Tar's `... or $self->_error(...), return;`) */
+        NodePtr first = parseLowNot();
+        if (!check(TK::COMMA)) return first;
+        auto list = std::make_unique<Node>(); list->kind = NK::ArrayLit; list->line = line;
+        list->args.push_back(std::move(first));
+        while (match(TK::COMMA)) {
+            if (check(TK::SEMI) || check(TK::EOF_TOK) || check(TK::RPAREN) ||
+                check(TK::RBRACE) || check(TK::RBRACKET) || isModifier()) break;
+            list->args.push_back(parseLowNot());
+        }
+        return list;
     }
     bool isPrint = (stmt->kind == NK::PrintStmt || stmt->kind == NK::SayStmt ||
                     stmt->kind == NK::PrintfStmt);
@@ -3374,6 +3497,7 @@ NodePtr Parser::parseSubscript(NodePtr base, int line) {
                 auto n = std::make_unique<Node>(); n->kind = NK::ArrowDeref;
                 n->sval = "array"; n->left = std::move(base);
                 n->right = std::move(idx); n->line = line;
+                n->name = "->";   /* #11: explicit arrow: `f()->[0]` derefs the result */
                 base = std::move(n);
                 continue;
             }
@@ -3568,6 +3692,22 @@ NodePtr Parser::parseSubscript(NodePtr base, int line) {
            is a genuinely different, correctly-already-working double
            deref — untouched, since it goes through the `->` branch above,
            never through this adjacent-subscript one. */
+        /* #11: the arrow is optional between subscripts, a call included:
+           `$self->{bail_summary}()` is `$self->{bail_summary}->()` */
+        if (check(TK::LPAREN) &&
+            ((base->kind == NK::ArrowDeref && (base->sval == "hash" || base->sval == "array")) ||
+             base->kind == NK::HashElem || base->kind == NK::ArrayElem)) {
+            advance();
+            auto n = std::make_unique<Node>(); n->kind = NK::CallCodeRef;
+            n->left = std::move(base); n->line = line;
+            while (!check(TK::RPAREN) && !check(TK::EOF_TOK)) {
+                n->args.push_back(parseExpr());
+                if (!match(TK::COMMA) && !match(TK::FATARROW)) break;
+            }
+            consume(TK::RPAREN, ")");
+            base = std::move(n);
+            continue;
+        }
         if (base->kind == NK::DerefScalar && check(TK::LBRACKET)) {
             advance();
             auto idx = parseExpr();
@@ -3707,7 +3847,9 @@ NodePtr Parser::parsePostfix() {
        the full inner expression (the element read) and refs the element
        PV — exactly `\( $ar->[1] )`. */
     if (check(TK::ARROW) ||
-        (isSubscriptable(expr->kind) && (check(TK::LBRACKET) || check(TK::LBRACE)))) {
+        (isSubscriptable(expr->kind) && (check(TK::LBRACKET) || check(TK::LBRACE))) ||
+        /* #11: `$h{code}()` / `$a[0]()` */
+        ((expr->kind == NK::HashElem || expr->kind == NK::ArrayElem) && check(TK::LPAREN))) {
         expr = parseSubscript(std::move(expr), ln);
     }
     /* post++ / post-- */
@@ -4645,6 +4787,11 @@ NodePtr Parser::parsePrimary() {
             advance();
             return makeScalar("|", line);
         }
+        if (cur().text == ")" || cur().text == "(" || cur().text == "<" || cur().text == ">") {   /* #11: $) $( $< $> */
+            std::string v = cur().text;
+            advance();
+            return makeScalar(v, line);
+        }
         if (cur().text.size() == 1 && strchr("~^%=-:", cur().text[0])) {   /* D299h */
             std::string v = cur().text;
             advance();
@@ -4855,8 +5002,9 @@ NodePtr Parser::parsePrimary() {
                 }
             }
         }
-        /* scalar EXPR — evaluate EXPR in scalar context; just parse it */
-        auto inner = parsePrimary();
+        /* scalar EXPR — evaluate EXPR in scalar context. #11: the operand
+           includes its `->method` / subscript chain (`scalar $p->failed`) */
+        auto inner = parsePostfix();
         /* scalar(f()) parses as a one-element paren list around the call */
         while (inner && inner->kind == NK::ArrayLit && inner->args.size() == 1 &&
                inner->args[0] &&
@@ -5070,7 +5218,7 @@ NodePtr Parser::parsePrimary() {
         bool hp = match(TK::LPAREN);
         NodePtr ref = parseExpr();
         NodePtr cls;
-        if (match(TK::COMMA)) cls = parseExpr();
+        if (match(TK::COMMA) || match(TK::FATARROW)) cls = parseExpr();   /* #11: `bless \%h => $class` */
         if (hp) consume(TK::RPAREN, ")");
         if (!cls) cls = makeStr(currentPackage_, line);
         auto n = std::make_unique<Node>(); n->kind = NK::BlessFunc; n->line = line;
@@ -5687,7 +5835,14 @@ NodePtr Parser::parsePrimary() {
         bool isMy = match(TK::KW_MY);
         std::string fhname;
         std::string tag;
-        if (check(TK::SCALAR)) {
+        NodePtr fhExpr;
+        if (!isMy && check(TK::SCALAR) && peek(1).kind == TK::IDENT &&
+            (peek(2).kind == TK::ARROW || peek(2).kind == TK::LBRACE ||
+             peek(2).kind == TK::LBRACKET)) {
+            /* #11: open($self->{out}, ...), open($h{fh}, ...) — an element */
+            fhExpr = parseListOpArg(hasParen);
+            tag = "expr";
+        } else if (check(TK::SCALAR)) {
             advance();
             fhname = consume(TK::IDENT, "filehandle name").text;
             tag = isMy ? "my" : "";
@@ -5710,6 +5865,7 @@ NodePtr Parser::parsePrimary() {
         if (hasParen) consume(TK::RPAREN, ")");
         auto n = std::make_unique<Node>(); n->kind = NK::OpenFunc; n->line = line;
         n->name = fhname; n->sval = tag; n->args = std::move(args);
+        n->left = std::move(fhExpr);
         return n;
     }
 
@@ -5780,6 +5936,38 @@ NodePtr Parser::parsePrimary() {
        own) — the AST node it returns is identical either way. */
     if (check(TK::KW_LAST))  { advance(); return parseLastNextRedoBody(NK::Last, line); }
     if (check(TK::KW_NEXT))  { advance(); return parseLastNextRedoBody(NK::Next, line); }
+    if (check(TK::KW_RETURN) && !inKeyContext_) return parseReturn();   /* #11: `X or f(), return` */
+    /* #11: `readline FH` — a bareword handle operand */
+    if (!inKeyContext_ && check(TK::IDENT) && cur().text == "readline" &&
+        peek(1).kind == TK::IDENT && peek(2).kind != TK::FATARROW &&
+        peek(2).kind != TK::LPAREN && peek(2).kind != TK::ARROW && !resolveImport("readline")) {
+        advance();
+        auto fh = makeStr(cur().text, line); fh->name = "bareword"; advance();
+        auto n = std::make_unique<Node>(); n->kind = NK::Call;
+        n->name = "readline"; n->line = line;
+        n->args.push_back(std::move(fh));
+        return n;
+    }
+    /* #11: `times` takes no operand: always the builtin call (unless a
+       hash key / fat-comma name) — `(mytime, times, ...)` in Benchmark */
+    if (!inKeyContext_ && check(TK::IDENT) && cur().text == "times" &&
+        peek(1).kind != TK::FATARROW && peek(1).kind != TK::ARROW && !resolveImport("times")) {
+        advance();
+        if (check(TK::LPAREN) && peek(1).kind == TK::RPAREN) { advance(); advance(); }
+        auto n = std::make_unique<Node>(); n->kind = NK::Call;
+        n->name = "times"; n->args = NodeList{}; n->line = line;
+        return n;
+    }
+    /* #11: push / unshift as a value: `-f && /re/ && push @tests => $n` */
+    if (!inKeyContext_ && check(TK::KW_PUSH) && peek(1).kind != TK::FATARROW) return parsePush();
+    if (!inKeyContext_ && check(TK::KW_UNSHIFT) && peek(1).kind != TK::FATARROW) return parseUnshift();
+    /* #11: print / say / printf as a value: `unless (print $fh $data)` */
+    if (!inKeyContext_ && (check(TK::KW_PRINT) || check(TK::KW_SAY)) && peek(1).kind != TK::FATARROW)
+        return parsePrint(check(TK::KW_SAY));
+    if (!inKeyContext_ && check(TK::KW_PRINTF) && peek(1).kind != TK::FATARROW) {
+        advance();
+        return parsePrintfBody(line);
+    }
     if (check(TK::KW_REDO))  { advance(); return parseLastNextRedoBody(NK::Redo, line); }
 
     /* 'my $var [= expr]' / 'our $var [= expr]' in expression context (e.g.
@@ -5835,6 +6023,13 @@ NodePtr Parser::parsePrimary() {
             if (!match(TK::COMMA)) break;
         }
         consume(TK::RPAREN, ")");
+        /* #11: no `=` — the declaration itself (`read $fh, my ($buf), N`):
+           the variable, or the list of them */
+        if (!check(TK::ASSIGN)) {
+            if (vars.size() == 1 && vars[0]->kind == NK::My) return std::move(vars[0]);
+            auto l = std::make_unique<Node>(); l->kind = NK::ArrayLit; l->args = std::move(vars); l->line = line;
+            return l;
+        }
         /* build a list assignment node */
         auto lhs = std::make_unique<Node>(); lhs->kind = NK::ArrayLit; lhs->args = std::move(vars); lhs->line = line;
         auto asgn = std::make_unique<Node>(); asgn->kind = NK::Assign; asgn->line = line;
@@ -6062,8 +6257,19 @@ NodePtr Parser::parsePrimary() {
         auto n = std::make_unique<Node>();
         n->kind = isGm ? NK::GmtimeFunc : NK::LocaltimeFunc; n->line = line;
         bool hp = match(TK::LPAREN);
-        if (!check(TK::RPAREN) && !check(TK::SEMI) && !check(TK::EOF_TOK) && !isModifier())
-            n->left = parseExpr();
+        /* #11: a named unary — `strftime "%H", localtime }` (no operand
+           before `}`), `localtime $t == ...` */
+        if (hp) { if (!check(TK::RPAREN)) n->left = parseExpr(); }
+        else {
+            TK k = cur().kind;
+            bool none = k == TK::RPAREN || k == TK::RBRACE || k == TK::RBRACKET ||
+                        k == TK::SEMI || k == TK::COMMA || k == TK::FATARROW ||
+                        k == TK::EOF_TOK || k == TK::QUESTION || k == TK::COLON ||
+                        k == TK::KW_OR || k == TK::KW_AND || k == TK::AND2 || k == TK::OR2 ||
+                        k == TK::DEFINED_OR || (k == TK::IDENT && isCmpOpWord(cur().text)) ||
+                        isModifier();
+            if (!none) n->left = parseShift();
+        }
         if (hp) consume(TK::RPAREN, ")");
         /* Time::Piece: unlike Time::HiRes's time()/sleep() override
            (opt-in per explicit import), real Time::Piece's @EXPORT
@@ -6492,7 +6698,9 @@ NodePtr Parser::parsePrimary() {
     /* stat(EXPR) — File::stat overrides CORE::stat after `use File::stat` */
     if (check(TK::KW_STAT)) {
         advance(); bool hp = match(TK::LPAREN);
-        auto path = parseExpr();
+        /* #11: a named unary; no operand is $_ (`my @d = stat;`) */
+        NodePtr path = hp ? (check(TK::RPAREN) ? makeScalar("_", line) : parseExpr())
+                          : parseNamedUnaryArg(false, line);
         if (hp) consume(TK::RPAREN, ")");
         const std::string *itSt = resolveImport("stat");
         if (itSt && *itSt == "File::stat::stat") {
@@ -6508,7 +6716,9 @@ NodePtr Parser::parsePrimary() {
     /* lstat(EXPR) */
     if (check(TK::KW_LSTAT)) {
         advance(); bool hp = match(TK::LPAREN);
-        auto path = parseExpr();
+        /* #11: a named unary; no operand is $_ (`my @d = stat;`) */
+        NodePtr path = hp ? (check(TK::RPAREN) ? makeScalar("_", line) : parseExpr())
+                          : parseNamedUnaryArg(false, line);
         if (hp) consume(TK::RPAREN, ")");
         const std::string *itLs = resolveImport("lstat");
         if (itLs && *itLs == "File::stat::lstat") {
@@ -6606,7 +6816,10 @@ NodePtr Parser::parsePrimary() {
     if (check(TK::KW_POS)) {
         advance(); bool hp = match(TK::LPAREN);
         NodePtr arg;
-        if (!hp || !check(TK::RPAREN)) arg = parseExpr();
+        /* #11: a named unary — `pos $glob == length $glob` is
+           pos($glob) == length($glob) (TAP::Parser::Scheduler looped) */
+        if (hp) { if (!check(TK::RPAREN)) arg = parseExpr(); }
+        else arg = parseNamedUnaryArg(false, line);
         if (hp) consume(TK::RPAREN, ")");
         auto n = std::make_unique<Node>(); n->kind = NK::PosFunc; n->line = line;
         if (arg) n->left = std::move(arg); return n;
@@ -6731,6 +6944,21 @@ NodePtr Parser::parsePrimary() {
             auto n = std::make_unique<Node>(); n->kind = NK::Call;
             n->name = nm; n->line = line;
             return n;
+        }
+        /* #11: `BLOCK_SIZE->($n)` — a known sub before `->(` is called
+           first, then its result is called (perl's rule for a sub that
+           exists when the code is compiled); `Class->method` stays a
+           class name */
+        if (check(TK::ARROW) && (peek(1).kind == TK::LPAREN || peek(1).kind == TK::LBRACE ||
+                                 peek(1).kind == TK::LBRACKET)) {   /* also `CONST->{k}` / `->[i]` */
+            const std::string *imp = resolveImport(nm);
+            std::string q = imp ? *imp : nm.find("::") != std::string::npos ? nm
+                                       : currentPackage_ + "::" + nm;
+            if (declaredSubs_.count(q) || (!imp && declaredSubs_.count("main::" + nm))) {
+                auto n = std::make_unique<Node>(); n->kind = NK::Call;
+                n->name = imp ? *imp : nm; n->args = NodeList{}; n->line = line;
+                return n;
+            }
         }
         if (check(TK::ARROW)) return makeStr(nm, line);
         /* Prototype-aware call: () constant-like, &@ block form. */
@@ -6882,7 +7110,10 @@ NodePtr Parser::parsePrimary() {
                        sub). Unqualified `print S_IRUSR, ","` stays a string
                        below. #11: so is a BEGIN glob-installed sub. */
                     if (nm.find("::") != std::string::npos ||
-                        beginGlobSubs_.count(currentPackage_ + "::" + nm)) {
+                        beginGlobSubs_.count(currentPackage_ + "::" + nm) ||
+                        /* #11: a native module's imported function
+                           (`print getcwd, "\n"` after `use Cwd`) */
+                        (nativeDefined_ && nativeDefined_->count(currentPackage_ + "::" + nm))) {
                         auto n = std::make_unique<Node>(); n->kind = NK::Call;
                         n->name = nm; n->args = NodeList{}; n->line = line;
                         n->ival = 1;
@@ -6945,7 +7176,9 @@ NodePtr Parser::parsePrimary() {
            actually installed, and otherwise keeps the bare word. */
         if (cur().kind == TK::KW_AND || cur().kind == TK::KW_OR ||
             beginGlobSubs_.count(nm.find("::") != std::string::npos ? nm
-                                 : currentPackage_ + "::" + nm)) {   /* #11 */
+                                 : currentPackage_ + "::" + nm) ||   /* #11 */
+            (nativeDefined_ && nm.find("::") == std::string::npos &&
+             nativeDefined_->count(currentPackage_ + "::" + nm))) {   /* #11: `getcwd eq $x` */
             auto n = std::make_unique<Node>(); n->kind = NK::Call;
             const std::string *iit = resolveImport(nm);
             n->name = (iit ? *iit : nm);
@@ -7278,6 +7511,36 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line) {
             i += 2;
             continue;
         }
+        /* #11: "$@->{code}" / "$@->[0]" — an exception object's fields:
+           parse `$@` plus its subscript chain as an expression */
+        if (raw[i] == '$' && i + 3 < raw.size() && raw[i+1] == '@' && raw[i+2] == '-' &&
+            raw[i+3] == '>' && i + 4 < raw.size() && (raw[i+4] == '{' || raw[i+4] == '[')) {
+            size_t j = i + 2;
+            std::string text = "$@";
+            for (;;) {
+                size_t k = j;
+                if (k + 1 < raw.size() && raw[k] == '-' && raw[k+1] == '>') k += 2;
+                else if (k == i + 2) break;
+                if (k >= raw.size() || (raw[k] != '{' && raw[k] != '[')) break;
+                char open = raw[k], close = open == '{' ? '}' : ']';
+                int depth = 0;
+                size_t e = k;
+                for (; e < raw.size(); e++) {
+                    if (raw[e] == open) depth++;
+                    else if (raw[e] == close && --depth == 0) break;
+                }
+                if (e >= raw.size()) break;
+                text += raw.substr(j, e + 1 - j);
+                j = e + 1;
+            }
+            if (j > i + 2) {
+                flush();
+                Lexer lx(text);
+                parts.push_back(Parser::parseExprFromTokens(lx.tokenize()));
+                i = j;
+                continue;
+            }
+        }
         /* $@ — eval error */
         if (raw[i] == '$' && i + 1 < raw.size() && raw[i+1] == '@') {
             flush();
@@ -7292,7 +7555,7 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line) {
         if (raw[i] == '$' && i + 1 < raw.size()) {
             char nc = raw[i+1];
             if (nc == '.' || nc == ',' || nc == '!' || nc == '/' || nc == ']' || nc == '|' ||
-                nc == '?') {   /* D299h: "$?" */
+                nc == '?' || nc == ')' || nc == '(' || nc == '<' || nc == '>') {   /* D299h: "$?"; #11: "$)" "$(" "$<" "$>" */
                 flush();
                 std::string vn(1, nc);
                 parts.push_back(makeScalar(vn, line));
@@ -7301,7 +7564,7 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line) {
             /* D299h: the format variables $~ $% $= $- $: $^ $^A $^L */
             {
                 char n2 = i + 2 < raw.size() ? raw[i + 2] : 0;
-                if (nc == '^' && (n2 == 'A' || n2 == 'L')) {
+                if (nc == '^' && (n2 == 'A' || n2 == 'L' || n2 == 'X' || n2 == 'O' || n2 == 'T' || n2 == 'W')) {   /* #11: also $^X $^O $^T $^W */
                     flush();
                     parts.push_back(makeScalar(std::string("^") + n2, line));
                     i += 3; continue;

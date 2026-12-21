@@ -13,7 +13,7 @@ mkdir -p "$out"
 clang-22 -g -O1 -fsanitize=address -fno-omit-frame-pointer -DPERLC_NO_POOL \
     -Wno-override-module -Wno-atomic-alignment -rdynamic -march=native \
     "$out/prog.ll" "$here/src/runtime.c" "$here/src/mini-gmp.c" "$here/src/native_stdlib.c" \
-    -o "$out/prog" -lm -lpcre2-8 -lsqlite3 -latomic -ldl -lcrypto 2>"$out/build.log" ||
+    -o "$out/prog" -lm -lpcre2-8 -lsqlite3 -latomic -ldl -lcrypto -lz 2>"$out/build.log" ||
     { cat "$out/build.log"; exit 1; }
 ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=1:abort_on_error=0:fast_unwind_on_malloc=0} \
     setarch -R "$out/prog" "$@"
