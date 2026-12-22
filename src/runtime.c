@@ -24687,16 +24687,25 @@ PerlArray *perl_each_hash(PerlHash *h) {
         perl_array_push_nc(out, v);
         return out;
     }
-    static struct { PerlHash *h; int bucket; int chain; } iters[256];
+    static struct { PerlHash *h; int rc; int bucket; int chain; } iters[256];
     static int niters = 0;
     int idx = -1;
+    /* D311: the table is keyed by the hash POINTER, so a freed anonymous
+       hash whose address is later reclaimed by a NEW hash (%many reusing the
+       pointer of a short-lived {key} literal) would otherwise collide with a
+       stale iterator entry and report EMPTY forever. perl keeps ONE iterator
+       per live hash and a freshly (re)allocated hash starts with none, so we
+       also match on refcount: a named hash is refcount 0, an anonymous one is
+       > 0, and a reused address always has a different refcount than the dead
+       occupant it replaced. */
     for (int i = 0; i < niters; i++) {
-        if (iters[i].h == h) { idx = i; break; }
+        if (iters[i].h == h && iters[i].rc == h->refcount) { idx = i; break; }
     }
     if (idx < 0) {
         if (niters < 256) idx = niters++;
         else idx = 0;
         iters[idx].h = h;
+        iters[idx].rc = h->refcount;
         iters[idx].bucket = 0;
         iters[idx].chain = 0;
     }
