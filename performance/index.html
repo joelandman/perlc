@@ -1,0 +1,749 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="perlc — an AOT Perl-to-native compiler that lowers a Perl 5 subset to LLVM IR and links a C runtime, byte-for-byte vs real perl.">
+      
+      
+      
+        <link rel="canonical" href="https://joelandman.github.io/perlc/performance/">
+      
+      
+        <link rel="prev" href="..">
+      
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>Performance - perlc</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#performance" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="perlc" class="md-header__button md-logo" aria-label="perlc" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            perlc
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Performance
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Dark mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m17.75 4.09-2.53 1.94.91 3.06-2.63-1.81-2.63 1.81.91-3.06-2.53-1.94L12.44 4l1.06-3 1.06 3zm3.5 6.91-1.64 1.25.59 1.98-1.7-1.17-1.7 1.17.59-1.98L15.75 11l2.06-.05L18.5 9l.69 1.95zm-2.28 4.95c.83-.08 1.72 1.1 1.19 1.85-.32.45-.66.87-1.08 1.27C15.17 23 8.84 23 4.94 19.07c-3.91-3.9-3.91-10.24 0-14.14.4-.4.82-.76 1.27-1.08.75-.53 1.93.36 1.85 1.19-.27 2.86.69 5.83 2.89 8.02a9.96 9.96 0 0 0 8.02 2.89m-1.64 2.02a12.08 12.08 0 0 1-7.8-3.47c-2.17-2.19-3.33-5-3.49-7.82-2.81 3.14-2.7 7.96.31 10.98 3.02 3.01 7.84 3.12 10.98.31"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/joelandman/perlc" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    joelandman/perlc
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="perlc" class="md-nav__button md-logo" aria-label="perlc" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    perlc
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/joelandman/perlc" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    joelandman/perlc
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#optimize-sweep-perl-vs-perlc-across-o0-o3" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Optimize sweep — perl vs perlc across -O0..-O3¶
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#how-the-table-is-measured" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How the table is measured¶
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-workloads" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The workloads¶
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#sizing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Sizing¶
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#options-and-links" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Options and links¶
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#optimize-sweep-perl-vs-perlc-across-o0-o3" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Optimize sweep — perl vs perlc across -O0..-O3¶
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#how-the-table-is-measured" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How the table is measured¶
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-workloads" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The workloads¶
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#sizing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Sizing¶
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#options-and-links" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Options and links¶
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+
+<h1 id="performance">Performance<a href="#performance" title="Permanent link">¶</a><a class="headerlink" href="#performance" title="Permanent link">&para;</a></h1>
+<p>Native Perl, matching perl: the question this page answers is <em>how much faster</em>.
+The table below is the answer, measured side by side — perlc against the same
+program under real perl, run on the same machine.</p>
+<p>There is one honesty clause in how the number is produced, and it is the whole
+point. <strong>The oracle is real perl.</strong> Every cell is a wall-clock measurement taken
+on one machine, not a prediction, and not a comparison against a stored
+baseline or a hand-written expectation. A cell that reads slower than perl is a
+slower cell, reported as one — the optimize sweep measures where perlc wins,
+where it is flat, and where it loses, and all three are shown.</p>
+<hr />
+<h3 id="optimize-sweep-perl-vs-perlc-across-o0-o3">Optimize sweep — perl vs perlc across <code>-O0</code>..<code>-O3</code><a href="#optimize-sweep-perl-vs-perlc-across-o0-o3" title="Permanent link">¶</a><a class="headerlink" href="#optimize-sweep-perl-vs-perlc-across-o0-o3" title="Permanent link">&para;</a></h3>
+<p>This is the table. Rows are workloads; the <strong>perl (s)</strong> column is the reference
+(the oracle is the <em>same</em> program each level, so its time is the number the
+ratio divides by); each <code>-O&lt;n&gt;</code> column shows perlc's wall-clock and its speedup
+over perl on that level.</p>
+<table>
+<thead>
+<tr>
+<th>workload</th>
+<th>class</th>
+<th style="text-align: right;">perl (s)</th>
+<th>O0</th>
+<th>O2</th>
+<th>O3</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>fibn</strong></td>
+<td>recursive</td>
+<td style="text-align: right;">80.3</td>
+<td>10.15s · 7.91×</td>
+<td>6.84s · 11.72×</td>
+<td>6.87s · 11.68×</td>
+</tr>
+<tr>
+<td><strong>nb</strong></td>
+<td>numeric (N-body)</td>
+<td style="text-align: right;">791.4</td>
+<td>35.08s · 22.56×</td>
+<td>8.36s · 94.64×</td>
+<td>8.26s · 95.79×</td>
+</tr>
+<tr>
+<td><strong>regex_heavy</strong></td>
+<td>regex (PCRE2)</td>
+<td style="text-align: right;">50.3</td>
+<td>14.46s · 3.48×</td>
+<td>13.61s · 3.69×</td>
+<td>12.81s · 3.93×</td>
+</tr>
+<tr>
+<td><strong>mbs</strong></td>
+<td>numeric (Mandelbrot)</td>
+<td style="text-align: right;">57.7</td>
+<td>0.62s · 93.22×</td>
+<td>0.24s · 236.48×</td>
+<td>0.24s · 241.43×</td>
+</tr>
+</tbody>
+</table>
+<p>[PERF_TABLE:END]</p>
+<hr />
+<h3 id="how-the-table-is-measured">How the table is measured<a href="#how-the-table-is-measured" title="Permanent link">¶</a><a class="headerlink" href="#how-the-table-is-measured" title="Permanent link">&para;</a></h3>
+<p>Every number in the table is the <strong>average of a few timed runs</strong> per side, with
+one warm-up run discarded. Each side is a whole-process wall clock — startup
+included, on <strong>both</strong> sides, so it is a fair apples-to-apples. perlc is
+compiled once per optimization level; the level's flags enter the
+measurement, so the <code>-O0</code> column really was built with <code>-O0</code> and the <code>-O3</code>
+column with <code>-O3</code>.</p>
+<p>Three things make the column-to-column comparison sound:</p>
+<ol>
+<li>
+<p><strong>Same machine, both sides.</strong> perlc and perl run on the same box, back to
+   back. The speedup ratio is what the table publishes — a machine-invariant
+   quantity — not an absolute time that depends on which CPU happened to be
+   warm.</p>
+</li>
+<li>
+<p><strong>Same oracle, both sides.</strong> The oracle is the perl on <code>PATH</code>, pinned to ≥
+   5.44.0 (<code>tools/envcheck.sh</code> fails loudly below the floor), never whatever
+   <code>perl</code> happens to be. Compiling against one perl and comparing to another
+   measures two different installations.</p>
+</li>
+<li>
+<p><strong>Same program, both sides.</strong> Each side runs the identical program with the
+   identical sizes; a speedup over a <em>different</em> result is not a speedup.</p>
+</li>
+</ol>
+<h3 id="the-workloads">The workloads<a href="#the-workloads" title="Permanent link">¶</a><a class="headerlink" href="#the-workloads" title="Permanent link">&para;</a></h3>
+<p>Four deterministic programs, one per performance class the sweep distinguishes:</p>
+<table>
+<thead>
+<tr>
+<th>Workload</th>
+<th>Class</th>
+<th>What it exercises</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>fibn</code></td>
+<td>recursive</td>
+<td>Recursive Fibonacci; call-dense, the over-head-bound case</td>
+</tr>
+<tr>
+<td><code>nb</code></td>
+<td>numeric (N-body)</td>
+<td>Long numeric loop; the cost-dominating inner loop where unboxing pays</td>
+</tr>
+<tr>
+<td><code>regex_heavy</code></td>
+<td>regex (PCRE2)</td>
+<td><code>grep { /pattern/ }</code> in a tight loop; the PCRE2 pattern-cache win</td>
+</tr>
+<tr>
+<td><code>mbs</code></td>
+<td>numeric (Mandelbrot)</td>
+<td>Mandelbrot grid; flat-row / float-pair unboxing of a hot numeric loop</td>
+</tr>
+</tbody>
+</table>
+<p>A workload is a real program with a <strong>pinned, deterministic size</strong> — fixed
+constants or a fixed iteration count in the source. No workload reads the clock
+or uses unseeded randomness: a nondeterministic program is a coin flip in a
+trend line.</p>
+<h3 id="sizing">Sizing<a href="#sizing" title="Permanent link">¶</a><a class="headerlink" href="#sizing" title="Permanent link">&para;</a></h3>
+<p>Each workload is sized so that <strong>a single perl run lands in the ~50–65 s band</strong>
+(for <code>nb</code>, ~790 s — it is the long pole). That is large enough that process
+startup is a small fraction of the measurement, and the per-level difference
+between perlc and perl is well above the run-to-run noise floor.</p>
+<h3 id="options-and-links">Options and links<a href="#options-and-links" title="Permanent link">¶</a><a class="headerlink" href="#options-and-links" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>What</th>
+<th>Where</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Benchmark runner (per-level sweep + perl)</td>
+<td><a href="https://github.com/joelandman/perlc/blob/main/bench/measure_site.sh"><code>bench/measure_site.sh</code></a></td>
+</tr>
+<tr>
+<td>Fast regression suite</td>
+<td><a href="https://github.com/joelandman/perlc/blob/main/bench/regress.sh"><code>bench/regress.sh</code></a></td>
+</tr>
+<tr>
+<td>Workload set</td>
+<td><a href="https://github.com/joelandman/perlc/tree/main/bench"><code>bench/</code></a></td>
+</tr>
+<tr>
+<td>Makefile targets</td>
+<td><code>make bench</code> / <code>make bench-regress</code> (see <a href="https://github.com/joelandman/perlc/blob/main/Makefile"><code>Makefile</code></a>)</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Compile options.</strong> The sweep sweeps perlc's optimization level, <code>-O0</code>, <code>-O2</code>,
+<code>-O3</code> (levels the compiler supports). The level is passed to perlc as its own
+flag, exactly as a user would invoke the compiler; the column is the build that
+flag produced.</p>
+<p>perlc emits <strong>byte-identical IR at every optimization level</strong>; the <code>-O&lt;n&gt;</code> flag
+sets the <code>clang-22 -O&lt;n&gt; -march=native</code> level on the link line (link-time
+optimization only). <code>-O0</code> ships a prebuilt <code>-O2</code> runtime, so <code>-O0</code> binaries run
+at or near <code>-O2</code> speeds. That is why the columns are close — the honest story
+is that perlc's win is at every level, not a particular one.</p>
+<p>Measured against perl 5.44 on this machine. Re-run
+<code>./bench/measure_site.sh</code> for the current numbers — the table here is the
+human-readable slice of that run's <code>bench/site_bench.csv</code>.</p>
+<p>Copyright (c) 2026 Joseph Landman. No warranty, express or implied.</p>
+<p>Made with <a href="https://squidfunk.github.io/mkdocs-material/">Material for MkDocs</a></p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+        
+<div class="md-social">
+  
+    
+    
+    
+    
+      
+      
+    
+    <a href="https://github.com/joelandman/perlc" target="_blank" rel="noopener" title="github.com" class="md-social__link">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 2A10 10 0 0 0 2 12c0 4.42 2.87 8.17 6.84 9.5.5.08.66-.23.66-.5v-1.69c-2.77.6-3.36-1.34-3.36-1.34-.46-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.87 1.52 2.34 1.07 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.55-1.11-4.55-4.92 0-1.11.38-2 1.03-2.71-.1-.25-.45-1.29.1-2.64 0 0 .84-.27 2.75 1.02.79-.22 1.65-.33 2.5-.33s1.71.11 2.5.33c1.91-1.29 2.75-1.02 2.75-1.02.55 1.35.2 2.39.1 2.64.65.71 1.03 1.6 1.03 2.71 0 3.82-2.34 4.66-4.57 4.91.36.31.69.92.69 1.85V21c0 .27.16.59.67.5C19.14 20.16 22 16.42 22 12A10 10 0 0 0 12 2"/></svg>
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.sections", "navigation.top", "content.code.copy", "content.code.annotate"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
