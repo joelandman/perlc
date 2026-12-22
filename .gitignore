@@ -46,4 +46,6 @@ test_working
 
 # Built site (output of `mkdocs build`); the site *source* is site/mkdocs.yml
 # and site/docs/, committed. The table data record is bench/site_bench.csv.
+# Stray perlc binaries written by bench/measure_site.sh while measuring.
 site/dist/
+bench/.site_bin_*
