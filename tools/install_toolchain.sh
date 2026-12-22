@@ -1,16 +1,25 @@
 #!/usr/bin/env bash
 #
 # install_toolchain.sh -- install clang-22 + llvm-22 into a user-specified
-# prefix (no sudo needed, if the OS apt repos are reachable) and emit a
+# prefix (no sudo needed, if the packages are reachable) and emit a
 # sourceable env file that puts the extracted tools on PATH so perlc's
 # portable-toolchain gate (tools/envcheck.sh + the Makefile pins) resolves
 # them.
 #
 # perlc pins the C-runtime compiler to clang-22 and LLVM to major 22
-# (see Makefile, tools/envcheck.sh, docs/environment.md).  On a machine that
-# already ships those system-wide this is a no-op for the gate; on a fresh
-# box (or one where you want an isolated, user-owned copy) this builds a
-# self-contained prefix you can `source` in any shell:
+# (see Makefile, tools/envcheck.sh, docs/environment.md).  Two ways to get
+# those packages without touching the system:
+#
+#   * apt  -- `apt-get download` when the packages are already in your
+#            configured repos (e.g. Ubuntu universe on 26.04, or any box
+#            where you have already added https://apt.llvm.org).
+#   * pool -- download the exact .debs straight from
+#            https://apt.llvm.org/<codename>/pool/main/l/llvm-toolchain-22/
+#            via curl.  This is the fallback for a stock 24.04 / Linux Mint
+#            box, where clang-22 is not in the default repos (noble ships
+#            clang-18).  No sudo, no change to your apt configuration.
+#
+# Self-contained prefix you can `source` in any shell:
 #
 #     tools/install_toolchain.sh ~/llvm-toolchain-22
 #     source ~/llvm-toolchain-22/llvm22-env.sh
@@ -28,17 +37,13 @@
 # --ldflags --libs) from llvm-config-22, so once the extracted llvm-config-22
 # is first on PATH the whole build follows the local prefix automatically.
 #
-# Method: download the .debs with `apt-get download` (works without sudo as
-# long as apt has the package lists) and extract each with `dpkg -x` into the
-# prefix.  On a non-Ubuntu/Debian distro the package names may differ; see the
-# PKG list below.  The self-contained prebuilt tarball from release.llvm.org
-# is an alternative for environments where the apt route is unavailable.
-#
-# Usage:
-#   tools/install_toolchain.sh [TARGET_DIR] [--force]
-#
-#   TARGET_DIR   where to install (default: ./llvm-toolchain-22)
-#   --force      re-download / re-extract even if a valid prefix already exists
+# Method:
+#   --method auto  try apt, fall back to the apt.llvm.org pool   (default)
+#   --method apt   apt-get download only (needs the packages in your repos)
+#   --method pool  download the .debs from apt.llvm.org pool only
+#                  (supports base codenames: focal, jammy, noble)
+#   --codename N   force the pool codename (override detection; mainly for
+#                  testing or non-standard derivatives)
 #
 set -euo pipefail
 
@@ -46,50 +51,58 @@ PROG="$(basename "$0")"
 
 # ---- curated package set -------------------------------------------------
 # These are exactly the packages that carry the clang-22 / llvm-22 artifacts
-# perlc needs (verified: an extracted prefix with just these compiles, links
-# and runs a C program against the system libc/linker):
-#
-#   llvm-22              llvm-config-22, opt, llc and friends
-#   llvm-22-runtime      clang runtime support (compiler-rt)
-#   llvm-22-dev          the LLVM C++ headers (perlc's --includedir)
-#   libllvm22            libLLVM-22.so   (perlc links -lLLVM-22)
-#   clang-22             the clang driver + /usr/lib/clang/22 runtime
-#   libclang-cpp22       libclang C++ API (clang driver runtime dep)
-#   libclang1-22         libclang.so     (clang driver runtime dep)
-#   libclang-common-22-dev shared clang headers
-#
-# binutils (ld/ar/nm) is intentionally OMITTED: it is a host dependency and
-# clang links the runtime against the system linker.  Keep this list in sync
-# with the current clang/llvm-22 packaging; the verify step below will fail
-# loudly if a needed file goes missing.
-PKG=(llvm-22 clang-22 llvm-22-dev llvm-22-runtime \
-     libllvm22 libclang-cpp22 libclang1-22 libclang-common-22-dev)
+# perlc needs. Their runtime .so dependencies (libedit2, libffi8, libxml2,
+# libz3-4, libzstd1, zlib1g, libstdc++, libgcc_s, libc) are base-distro libs
+# present on any Ubuntu 24.04 / Linux Mint -- verified against the noble .debs
+# (binutils is a host dependency; clang links the runtime against the system
+# linker, so it is intentionally omitted).
+PKG_BASENAMES=(clang-22 llvm-22 llvm-22-dev llvm-22-runtime \
+               libllvm22 libclang-cpp22 libclang1-22 libclang-common-22-dev)
 
-# ---- llvm version pins (match Makefile / envcheck.sh) -------------------
+# apt.llvm.org keeps a fetchable pool for these base codenames.
+SUPPORTED_POOL_CODENAMES=(focal jammy noble)
+
 LLVM_VERSION="22"
 CLANG_BIN="clang-${LLVM_VERSION}"
 LLVM_CFG_BIN="llvm-config-${LLVM_VERSION}"
+POOL_BASE="https://apt.llvm.org"
+POOL_REL="pool/main/l/llvm-toolchain-${LLVM_VERSION}"
+
+METHOD="auto"
+TARGET="./llvm-toolchain-22"
+FORCE=0
+CODENAME_OVERRIDE=""
 
 usage() {
-    sed -n '3,40p' "$0" | sed 's/^# \{0,1\}//; s/^#$//'
+    sed -n '3,41p' "$0" | sed 's/^# \{0,1\}//; s/^#$//'
     exit "${1:-0}"
 }
 
-FORCE=0
-TARGET="./llvm-toolchain-22"
-for arg in "$@"; do
-    case "$arg" in
-        -h|--help) usage 0 ;;
-        --force)   FORCE=1 ;;
-        *)         TARGET="$arg" ;;
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help)      usage 0 ;;
+        --force)        FORCE=1; shift ;;
+        --method)       shift; METHOD="${1:?--method needs a value (apt|pool|auto)}"; shift ;;
+        --codename)     shift; CODENAME_OVERRIDE="${1:?--codename needs a value}"; shift ;;
+        --method=*)     METHOD="${1#*=}"; shift ;;
+        --codename=*)   CODENAME_OVERRIDE="${1#*=}"; shift ;;
+        *)              TARGET="$1"; shift ;;
     esac
 done
 
 err()  { printf '%s: %s\n' "$PROG" "$*" >&2; }
 die()  { err "$*"; exit 1; }
 
-command -v apt-get >/dev/null 2>&1 || die "apt-get not found -- this script installs from the Debian/Ubuntu apt repository."
+command -v apt-get >/dev/null 2>&1 || die "apt-get not found -- need apt to use --method apt."
 command -v dpkg    >/dev/null 2>&1 || die "dpkg not found -- needed to extract the .debs into the prefix."
+
+# ---- detect the Ubuntu base codename (Mint sets UBUNTU_BASE) -------------
+detect_base_codename() {
+    local base codename
+    base="$(sed -n 's/^UBUNTU_BASE=//p' /etc/os-release 2>/dev/null)"
+    codename="$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release 2>/dev/null)"
+    printf '%s' "${base:-$codename}"
+}
 
 # ---- resolve architecture -> multiarch lib dir --------------------------
 case "$(uname -m)" in
@@ -108,7 +121,6 @@ printf 'install prefix: %s\n' "$PREFIX"
 probe_prefix() {
     local bin="$1"
     [ -x "$bin" ] || return 1
-    # needs to actually run and report the expected major
     "$bin" --version >/dev/null 2>&1 || return 1
 }
 if [ "$FORCE" -eq 0 ] \
@@ -120,28 +132,78 @@ if [ "$FORCE" -eq 0 ] \
     exit 0
 fi
 
-# ---- download the .debs (best-effort apt-get update, no sudo) -----------
+# ---- fetch the .debs, into $TMP ------------------------------------------
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-printf '\ndownloading %d package(s) into %s ...\n' "${#PKG[@]}" "$TMP"
-# apt-get download writes into the current directory, and the cached lists
-# may already be current -- so run the update+download in a subshell pinned
-# to $TMP and tolerate an update that fails for lack of sudo.
-(
-    cd "$TMP"
-    apt-get update >/dev/null 2>&1 || true
-    for p in "${PKG[@]}"; do
-        printf '  %-26s ' "$p"
-        if apt-get download "$p" >/dev/null 2>&1; then
+
+# install_apt: apt-get download the curated set. Returns 0 if all present.
+install_apt() {
+    printf '\ndownloading %d package(s) via apt-get (into %s) ...\n' "${#PKG_BASENAMES[@]}" "$TMP"
+    (
+        cd "$TMP"
+        # cached lists may already be current; tolerate an update that fails
+        # for lack of sudo.
+        apt-get update >/dev/null 2>&1 || true
+        local ok=0
+        local p
+        for p in "${PKG_BASENAMES[@]}"; do
+            if apt-get download "$p" >/dev/null 2>&1; then
+                printf '  %-26s ok\n' "$p"
+            else
+                echo "  ${p} NOT AVAILABLE in your configured repos" >&2
+                exit 3
+            fi
+        done
+    )
+}
+
+# install_pool: download the exact .debs from apt.llvm.org's pool via curl.
+# No sudo, no change to the user's apt configuration. Uses the base
+# codename so the .debs are ABI-matched to the host (e.g. noble on 24.04 /
+# Linux Mint 22; jammy on 22.04 / Mint 21).
+install_pool() {
+    local codename="$1"
+    [ -n "$codename" ] || codename="$(detect_base_codename)"
+    [ -n "$codename" ] || die "could not determine the Ubuntu base codename (need UBUNTU_BASE or VERSION_CODENAME in /etc/os-release)."
+    local base="$POOL_BASE/$codename/$POOL_REL"
+    # start clean: in auto mode apt may have partially populated $TMP
+    rm -f "$TMP"/*.deb 2>/dev/null || true
+    printf '\nDownloading %d .deb(s) from %s (via curl) ...\n' "${#PKG_BASENAMES[@]}" "$base"
+    curl -fsS --max-time 60 "$base/" -o "$TMP/listing.html" \
+        || die "could not read the pool listing at $base/
+  The apt.llvm.org pool exists for base codenames: ${SUPPORTED_POOL_CODENAMES[*]}.
+  If your codename differs, pass --codename <base> or use --method apt."
+    local name fn
+    local -a found=()
+    for name in "${PKG_BASENAMES[@]}"; do
+        fn="$(grep -oE 'href="[^"]+"' "$TMP/listing.html" | sed 's/href="//;s/"$//' \
+              | grep -E "^${name}_[^/]*_amd64\.deb$" | tail -1)"
+        if [ -z "$fn" ]; then
+            die "package '$name' not found in $base/ (codename '$codename' may not have a clang-${LLVM_VERSION} pool)."
+        fi
+        printf '  %-26s ' "$name"
+        if curl -fsS --max-time 300 -o "$TMP/$fn" "$base/$fn"; then
             echo "ok"
         else
-            rm -f ./*.deb 2>/dev/null || true
-            exit 3
+            die "failed to download $base/$fn"
         fi
+        found+=("$fn")
     done
-) || die "failed to download the .debs from the apt repository.
-  If the package lists are stale, run:   sudo apt-get update
-  Otherwise the packages may not be in your configured repos."
+}
+
+case "$METHOD" in
+    apt)   install_apt || die "apt download failed; the clang-${LLVM_VERSION} packages are not in your repos. Try --method pool (downloads from the apt.llvm.org pool) or add https://apt.llvm.org to your apt sources." ;;
+    pool)  install_pool "$CODENAME_OVERRIDE" ;;
+    auto)
+        if install_apt; then
+            :
+        else
+            printf '\napt lacks the clang-%s packages; falling back to the apt.llvm.org pool ...\n' "$LLVM_VERSION"
+            install_pool "$CODENAME_OVERRIDE"
+        fi
+        ;;
+    *)     die "unknown --method '$METHOD' (expected apt|pool|auto)" ;;
+esac
 
 # ---- extract each .deb into the prefix (files land under /usr/...) ------
 printf '\nextracting into %s ...\n' "$PREFIX"
@@ -157,9 +219,9 @@ LIBPATH="$PREFIX/usr/lib/llvm-${LLVM_VERSION}/lib:$PREFIX/usr/lib/$ARCH_LIB"
 export LD_LIBRARY_PATH="$LIBPATH:${LD_LIBRARY_PATH:-}"
 
 "$PREFIX/usr/bin/$LLVM_CFG_BIN" --version >/dev/null 2>&1 \
-    || die "llvm-config-$LLVM_VERSION extracted but does not run"
+    || die "llvm-config-$LLVM_VERSION extracted but does not run (check LD_LIBRARY_PATH / the host's base libraries)."
 "$PREFIX/usr/bin/$CLANG_BIN" --version >/dev/null 2>&1 \
-    || die "clang-$LLVM_VERSION extracted but does not run"
+    || die "clang-$LLVM_VERSION extracted but does not run (check LD_LIBRARY_PATH / the host's base libraries)."
 
 INCDIR="$("$PREFIX/usr/bin/$LLVM_CFG_BIN" --includedir)"
 LIBDIR="$("$PREFIX/usr/bin/$LLVM_CFG_BIN" --libdir)"
@@ -212,6 +274,9 @@ cat <<DONE
 
 Installed clang-${LLVM_VERSION} / llvm-${LLVM_VERSION} at:
   $PREFIX
+
+Method used: $METHOD
+Base codename: $(detect_base_codename)
 
 To use it in this shell:
   source $ENVFILE

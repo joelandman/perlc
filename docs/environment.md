@@ -220,8 +220,7 @@ PERLC_FLAGS='-O2 -g' OPT_LEVEL=2 make test-all
 The gate (and the build) pin clang **22** and LLVM **22**. If your machine does
 not already ship those system-wide, or you want an isolated, user-owned copy,
 `tools/install_toolchain.sh` downloads the `.debs` and extracts them into a
-directory of your choice — **no sudo, no apt repo configuration needed** as
-long as the OS apt repository is reachable and has the packages in its lists.
+directory of your choice — **no sudo, no change to your apt configuration**.
 
 ```bash
 # 1. install into a directory you choose (default: ./llvm-toolchain-22)
@@ -246,9 +245,23 @@ make clean && make
   `--force` to rebuild.
 - The install is per-machine/per-user; each machine gets its own prefix —
   source the relevant one in each shell.
-- Method: `apt-get download` (works without sudo) + `dpkg -x` into the prefix.
-  `binutils` is intentionally omitted — clang links the runtime against the
-  system linker. If a download fails, the package lists are probably stale —
-  run `sudo apt-get update`. On non-Ubuntu/Debian distros the package names may
-  differ; the self-contained prebuilt tarball from `release.llvm.org` is an
-  alternative for those environments.
+- The script picks a fetch method automatically (`--method auto`, default):
+  - **`apt`** — `apt-get download` when clang-22 is already in your configured
+    repos (e.g. Ubuntu universe, or any box where you have already added
+    https://apt.llvm.org). This is what runs on a box that ships clang-22.
+  - **`pool`** — download the exact `.debs` straight from
+    `https://apt.llvm.org/<codename>/pool/main/l/llvm-toolchain-22/` via curl
+    when clang-22 is **not** in your repos. This is the path for a stock
+    **Ubuntu 24.04** and **Linux Mint** box, where clang-22 is absent from the
+    default repos (noble ships clang-18). No sudo, no apt config. The `.debs`
+    are ABI-matched to the host's base codename (see below), so the extracted
+    tools resolve their base libraries (`libxml2`, `libz3`, `libzstd`,
+    `libcurl`, `libffi`, `libstdc++`, `binutils` omitted — clang links against
+    the system linker).
+- `--method {auto|apt|pool}` selects the method; `--codename <base>` overrides
+  the detected base codename (used only by `--method pool`).
+- Base-codename detection: Ubuntu uses `VERSION_CODENAME` from
+  `/etc/os-release`; **Linux Mint** sets `UBUNTU_BASE` (its Ubuntu base), which
+  the installer prefers — so Mint 22 installs the `noble` pool and Mint 21 the
+  `jammy` pool. apt.llvm.org keeps a fetchable pool for the base codenames
+  `focal`, `jammy`, `noble`.

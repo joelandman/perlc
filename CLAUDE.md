@@ -1707,9 +1707,11 @@ modules that are not installed SKIP (never FAIL). See
 
 A machine that does not ship clang-22 / llvm-22 system-wide can install a
 self-contained, user-owned prefix with `tools/install_toolchain.sh <dir>` and
-then `source <dir>/llvm22-env.sh` before building (no sudo, no apt repo
-configuration needed when the OS repo is reachable); `make` then links against
-that prefix. A system-wide install short-circuits the installer.
+then `source <dir>/llvm22-env.sh` before building (no sudo, no change to apt
+config; `--method {auto|apt|pool}` selects apt-download vs. the apt.llvm.org
+pool fallback, and Linux Mint's `UBUNTU_BASE` is detected automatically);
+`make` then links against that prefix. A system-wide install short-circuits
+the installer.
 
 `./*perlc* foo.pl -o out` - no `-O` means level 0, bare `-O` means 1 -
 `--emit-ir` · `--emit-bc` · `-g` · `-pm` · `-I` · `-v`
