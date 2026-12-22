@@ -99,4 +99,10 @@ Release readiness is six measurable gates, all green:
 
 Copyright (c) 2026 Joseph Landman. No warranty, express or implied.
 
+**License.** perlc is a derivative of Perl and is licensed under the same
+dual-license as Perl itself: you may copy, modify, and distribute it under the
+terms of either the GNU General Public License version 2 (or, at your option,
+any later version) **or** the Artistic License version 1.0 (or, at your option,
+any later version). See [LICENSE.txt](https://github.com/joelandman/perlc/blob/main/LICENSE.txt).
+
 Made with [Material for MkDocs](https://squidfunk.github.io/mkdocs-material/)
