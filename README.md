@@ -4,10 +4,79 @@ A Perl compiler that translates Perl source to LLVM IR and links a C runtime to 
 
 ## Requirements
 
-- `g++` (any recent version; verified with 15.2.0) and `clang-22` (used to link generated programs)
-- `llvm-config-22`
-- `libpcre2-8` (`apt install libpcre2-dev`)
-- `libsqlite3-dev` (for DBI/SQLite integration, `apt install libsqlite3-dev`)
+perlc needs a C++ compiler to build the front end, clang 22 + LLVM 22 to
+compile and link the generated runtime, oracle perl ≥ 5.44.0 (the gate diffs
+against real perl), and a handful of system libraries. The full list and the
+steps to install them — including how to get clang-22 / llvm-22 when your box
+does not ship it — are in **"Setting up the development environment"** below.
+
+| Program | Version | Purpose |
+|---|---|---|
+| Host C++ compiler | g++ (any recent; verified with 15.2.0) | compiles the perlc front end (`*.cpp`) |
+| C-runtime compiler | clang major 22 (`clang-22`) | compiles `src/runtime.c`, `mini-gmp.c`, `native_stdlib.c` |
+| LLVM | major 22 (`llvm-config-22`) | LLVM IR emission + link (`-lLLVM-22`, `<llvm/...>` from `llvm-22/include`) |
+| Oracle perl | ≥ 5.44.0 (pinned floor) | reference interpreter the gate diffs against |
+| Link libraries | `libpcre2-8`, `libsqlite3`, `libcrypto` (OpenSSL), `libz`, `libatomic` | linked into `./perlc`; `pthread`/`dl` come from glibc |
+
+## Setting up the development environment
+
+### 1. Install the dependencies
+
+The full toolchain list is in the Requirements table above. On Debian/Ubuntu
+the essentials are:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y g++ clang-22 llvm-22 libllvm22 libsqlite3-dev \
+    libpcre2-dev libssl-dev
+```
+
+- The C-runtime compiler is **clang 22**; the front end is an ordinary `g++`
+  build (a normal system toolchain is all that needs to be right).
+- The oracle perl is whatever `perl` is on your `PATH`; the gate requires
+  **≥ 5.44.0** (`tools/envcheck.sh` fails loudly below 5.44.0).
+
+### 2. Install clang-22 / llvm-22 into a local prefix (if your box lacks them)
+
+perlc pins clang 22 and LLVM 22. On many boxes — in particular a stock
+**Ubuntu 24.04** and **Linux Mint**, where clang-22 is not in the default repos
+(noble ships clang-18) — you need to pull those packages into a user-owned
+prefix: no sudo, no change to your apt configuration.
+
+```bash
+# download the .debs and extract them into the directory you choose (no sudo)
+tools/install_toolchain.sh ~/llvm-toolchain-22
+
+# put clang-22 / llvm-config-22 on PATH and set the perlc gate pins (idempotent)
+source ~/llvm-toolchain-22/llvm22-env.sh
+```
+
+- The script picks a fetch method automatically (`--method {auto|apt|pool}`).
+  `apt` is used when clang-22 is already in your configured repos; `pool`
+  downloads the exact `.debs` from `https://apt.llvm.org/<codename>/pool/...`
+  when it is not. Linux Mint's Ubuntu base (`UBUNTU_BASE` in
+  `/etc/os-release`) is detected automatically — so Mint 22 installs the
+  `noble` pool and Mint 21 the `jammy` pool. `--codename <base>` overrides the
+  detected base codename.
+- On a box that already ships clang-22 / llvm-22 the script is a no-op
+  ("valid prefix already present"); add `--force` to rebuild.
+- Sourcing `llvm22-env.sh` only affects the current shell. Re-source it in each
+  new shell.
+
+### 3. Build and run the gate
+
+```bash
+make clean && make          # builds ./perlc; aborts loudly on a bad toolchain
+make test-all               # 963/963 PASS vs perl, 0 FAIL — the pre-commit gate
+```
+
+`make clean && make` after any pull — object files have been left stale
+before. The toolchain gate (`make preflight`, a prereq of `make`) runs on every
+build, so a toolchain changed between builds is caught immediately.
+
+See **`docs/environment.md`** for the full minimum-viable-environment
+reference — how perl and the toolchain are resolved, the `tools/envcheck.sh`
+rails, the module SKIP policy, and the known (benign) flakiness.
 
 ## Build and test
 
