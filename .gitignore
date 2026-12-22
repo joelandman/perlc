@@ -43,3 +43,7 @@ test_working
 
 # Claude Code agent worktrees
 .claude/worktrees/
+
+# Built site (output of `mkdocs build`); the site *source* is site/mkdocs.yml
+# and site/docs/, committed. The table data record is bench/site_bench.csv.
+site/dist/

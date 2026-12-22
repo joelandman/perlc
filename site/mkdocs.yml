@@ -1,0 +1,46 @@
+site_name: perlc
+site_description: >-
+  perlc — an AOT Perl-to-native compiler that lowers a Perl 5 subset to LLVM IR
+  and links a C runtime, byte-for-byte vs real perl.
+site_url: https://joelandman.github.io/perlc/
+repo_url: https://github.com/joelandman/perlc
+repo_name: joelandman/perlc
+edit_uri: ""
+
+extra:
+  social:
+    - icon: material/github
+      link: https://github.com/joelandman/perlc
+
+theme:
+  name: material
+  language: en
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - content.code.annotate
+  palette:
+    - scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+
+markdown_extensions:
+  - toc:
+      permalink: true
+  - attr_list
+  - md_in_html
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.highlight
+  - tables
+
+nav:
+  - Home: index.md
+  - Performance: performance.md
+
+plugins:
+  - search
