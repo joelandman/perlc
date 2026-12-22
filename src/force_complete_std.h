@@ -1,6 +1,6 @@
 /* Force complete definitions of libstdc++ containers and iterators
-   before any other header.  This defeats the LLVM 18 Orc/ADT incomplete
-   iterator problem on this clang-18 + gcc-16 libstdc++ host.
+   before any other header.  This defeats the LLVM 22 Orc/ADT incomplete
+   iterator problem on this clang-22 + gcc-15 libstdc++ host.
 */
 #ifndef PERLC_FORCE_COMPLETE_STD_H
 #define PERLC_FORCE_COMPLETE_STD_H

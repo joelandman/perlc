@@ -41,6 +41,18 @@ if [[ -n "${OPT_LEVEL:-}" ]]; then
 fi
 PERLC_FLAGS=$(echo "$PERLC_FLAGS" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')  # trim
 
+# ---- environment gate: fail loudly on a wrong toolchain ----
+# The whole gate is calibrated against a specific environment (perl >= 5.44.0,
+# pinned clang/LLVM). A moving machine can otherwise make the oracle silently
+# wrong (e.g. /usr/bin/perl is 5.40 here) and turn this into a false FAIL.
+# tools/envcheck.sh prints the problem and exits nonzero, which aborts here.
+if [ -f "$SCRIPT_DIR/../tools/envcheck.sh" ]; then
+    if ! "$SCRIPT_DIR/../tools/envcheck.sh" --perl; then
+        echo "harness aborted: environment check failed (see messages above)" >&2
+        exit 1
+    fi
+fi
+
 # Tests that require an argument (N or similar). Value is the default arg.
 declare -A ARGV_DEFAULTS=(
     [nb.pl]="1"

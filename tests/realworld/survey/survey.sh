@@ -10,8 +10,17 @@ PERLC="${PERLC:-$(cd "$SV/../../.." && pwd)/perlc}"
 WORK="${SURVEY_WORK:-$(mktemp -d /tmp/perlc-survey.XXXXXX)}"
 BIN="$WORK/bin"; OUT="$WORK/out"; mkdir -p "$BIN" "$OUT"
 ONLY="${1:-}"
+PERL_CMD="${PERL:-perl}"
 export PERL5LIB=/usr/share/perl5
 export HOME="$WORK/home"; mkdir -p "$HOME"
+
+# environment gate: the #11 runtime survey is a byte-for-byte perl-vs-perlc
+# comparison; a wrong oracle perl (or toolchain) would turn that into a false
+# result. Fail loudly below the floor.
+if ! "$SV/../../../tools/envcheck.sh" --all; then
+    echo "survey aborted: environment check failed (see messages above)" >&2
+    exit 1
+fi
 export LC_ALL=C.UTF-8 TZ=UTC COLUMNS=80 TERM=dumb
 : > "$WORK/results.txt"
 
@@ -39,7 +48,7 @@ c() {
     if [ -z "$b" ]; then echo "compile-fail	$name	$script" >> "$WORK/results.txt"; return; fi
     local w="$WORK/work/$name"; rm -rf "$w"; mkdir -p "$w/p" "$w/c"
     for d in p c; do ( cd "$w/$d" && eval "$setup" ) >/dev/null 2>&1; done
-    { runone "$w/p" "$stdin" "$args" perl "$script"; ( cd "$w/p" && eval "$post" ) 2>&1; } > "$OUT/$name.perl"
+    { runone "$w/p" "$stdin" "$args" "$PERL_CMD" "$script"; ( cd "$w/p" && eval "$post" ) 2>&1; } > "$OUT/$name.perl"
     { runone "$w/c" "$stdin" "$args" "$b"; ( cd "$w/c" && eval "$post" ) 2>&1; } > "$OUT/$name.perlc"
     if cmp -s "$OUT/$name.perl" "$OUT/$name.perlc"; then echo "pass	$name" >> "$WORK/results.txt"
     else echo "DIFF	$name" >> "$WORK/results.txt"; fi

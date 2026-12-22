@@ -11,11 +11,24 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
                                        runtime.c
 ```
 
-## Open (2026-12-05)
+## Open (2026-12-21)
 
 `make test-all` is 963/963 (and `make test-opt2` 963/963), then `D271_OK`, `D276_OK`, `D259_OK`, and `USE_IF_WARN_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
-"Open". Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
+"Open". Fixed 2026-12-21: `each %{...}` returned from a sub lost its
+iterator to anonymous-hash pointer reuse (D311) — the `while (my @kv =
+nx(\%m))` loop reported EMPTY after a prior scalar-context call on a
+short-lived `{key}` literal whose address a later named hash reclaimed;
+`perl_each_hash` (`src/runtime.c`) now keys the per-hash iterator table
+by pointer **and** refcount. Fixed 2026-12-22: portable-toolchain rails —
+`tools/envcheck.sh` + `make preflight` abort loudly (build first, before
+compiling) if the oracle perl is below 5.44.0 or the clang/LLVM majors drift
+from their pins; `$PERL` selects the oracle, LLVM `-I` is derived from
+`llvm-config-22`, optional perl modules SKIP instead of FAIL, and
+`docs/environment.md` documents the minimum viable environment. Also
+confirmed `binary_trees.pl` flakes under the parallel pool (benign float
+rounding / scheduling, not a perlc regression).
+ Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
 `return @arr` corrupting `@arr` plus the list-context temporaries leak
 (D280), call context / sub lookup by name (D281), and a stale
@@ -1679,7 +1692,18 @@ make test-opt-matrix # full diff gate at -O0, -O2, -O3
 make bench           # bench/bench.sh; BENCH_ARGS='-n 3 bench/nb.pl'
 make bench-regress   # the perf gate: regress.sh vs bench/baseline.csv (>10% slower = FAIL)
 make clean
+make preflight       # fail loudly (before compiling) if clang/LLVM majors drift from their pins
 ```
+
+**Environment gate.** `tools/envcheck.sh` pins the oracle perl (`≥ 5.44.0`,
+matched by `$]`) and the clang/LLVM majors, and is called by every test entry
+point and as an order-only prereq of the build (`make preflight`) — a wrong
+toolchain aborts loudly instead of producing a silent wrong gate. The LLVM
+`-I` path is derived from `llvm-config-22 --includedir`, not hardcoded. Perl is
+`$PERL` (default `perl`); the toolchain majors are `CLANG`/`CLANG_MAJOR`
+(`clang-22`)/`LLVM_EXPECT`/`LLVM_CONFIG` (`llvm-config-22`). Optional perl
+modules that are not installed SKIP (never FAIL). See
+`docs/environment.md` for the full minimum-viable-environment spec.
 
 `./*perlc* foo.pl -o out` - no `-O` means level 0, bare `-O` means 1 -
 `--emit-ir` · `--emit-bc` · `-g` · `-pm` · `-I` · `-v`

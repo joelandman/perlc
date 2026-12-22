@@ -40,6 +40,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 PERLC_BIN="${PERLC:-$PROJECT_DIR/perlc}"
 PERL_CMD="${PERL_CMD:-perl}"
+# envcheck (below) reads $PERL; surface the same override so PERL_CMD wins.
+PERL="${PERL:-$PERL_CMD}"
 MANIFEST="${REALWORLD_MANIFEST:-$SCRIPT_DIR/manifest.txt}"
 REPORT="$SCRIPT_DIR/last-compare-report.txt"
 BASELINE="$SCRIPT_DIR/baseline-compare.txt"
@@ -52,6 +54,13 @@ if [[ ! -x "$PERLC_BIN" ]]; then
 fi
 if [[ ! -f "$MANIFEST" ]]; then
     echo "manifest not found: $MANIFEST" >&2
+    exit 1
+fi
+
+# environment gate: this is the RUNTIME survey gate — fail loudly on a wrong
+# oracle perl or toolchain rather than producing a false byte-diff below.
+if ! "$SCRIPT_DIR/../tools/envcheck.sh" --perl; then
+    echo "run_compare aborted: environment check failed (see messages above)" >&2
     exit 1
 fi
 

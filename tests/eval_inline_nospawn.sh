@@ -18,6 +18,13 @@ cd "$(dirname "$0")/.."
 
 PERLC="${PERLC:-./perlc}"
 PERL="${PERL:-perl}"
+
+# environment gate: abort loudly if the oracle perl is below the floor.
+if ! ./tools/envcheck.sh --perl; then
+    echo "eval_inline_nospawn aborted: environment check failed (see messages above)" >&2
+    exit 1
+fi
+
 ROOT="/tmp/pt/eval_inline"
 rm -rf "$ROOT"; mkdir -p "$ROOT"
 

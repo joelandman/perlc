@@ -17,6 +17,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+# environment gate: perf ratios are only meaningful against the same oracle.
+if ! "$SCRIPT_DIR/../tools/envcheck.sh" --perl; then
+    echo "bench aborted: environment check failed (see messages above)" >&2
+    exit 1
+fi
 BENCH_DIR="$SCRIPT_DIR"
 RESULTS="$BENCH_DIR/results.csv"
 PERLC="$PROJECT_DIR/perlc"

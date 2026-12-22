@@ -2,9 +2,19 @@ CXX      := g++
 LLVM_CFG := llvm-config-22
 LLVM_CXXFLAGS := $(shell $(LLVM_CFG) --cxxflags)
 
+# clang for the C runtime is pinned (and verified by `make preflight` /
+# tools/envcheck.sh --toolchain): the build links -lLLVM-<LLVM_EXPECT> and
+# includes from llvm-<LLVM_EXPECT>/, so clang must match. CLANG /
+# CLANG_MAJOR / LLVM_EXPECT / LLVM_CONFIG are all overridable on the make
+# command line or in the environment.
+CLANG       ?= clang-22
+CLANG_MAJOR ?= 22
+LLVM_EXPECT ?= 22
+CC          := $(CLANG)
+
 # Force complete libstdc++ containers before any LLVM header in every TU.
 # This is the key workaround for the incomplete __gnu_cxx::__normal_iterator
-# problem with LLVM 18 + clang-18 + gcc-16 libstdc++ on this host.
+# problem with LLVM 22 + clang-22 + gcc-15 libstdc++ on this host.
 FORCE_STD := -include src/force_complete_std.h
 
 # Phase-0 runtime gap detector (see tools/gap_report.py). The default build
@@ -26,14 +36,13 @@ FORCE:
 $(TRACE_FLAG): FORCE
 	@if [ ! -f $@ ] || [ "$$(cat $@ 2>/dev/null)" != "$(TRACE)" ]; then printf '%s' "$(TRACE)" > $@; fi
 
-CXXFLAGS := -std=c++17 -g -Wall -Wno-unused-function -Wno-atomic-alignment -fexceptions -mcx16 -I/usr/lib/llvm-22/include -include src/force_complete_std.h $(TRACE_DEFINE)
+CXXFLAGS := -std=c++17 -g -Wall -Wno-unused-function -Wno-atomic-alignment -fexceptions -mcx16 -I$(shell $(LLVM_CFG) --includedir) -include src/force_complete_std.h $(TRACE_DEFINE)
 
 TSAN_CXXFLAGS := $(CXXFLAGS) -fsanitize=thread -fno-omit-frame-pointer
 TSAN_CFLAGS := $(CFLAGS) -fsanitize=thread -fno-omit-frame-pointer
 
 LDFLAGS  := $(shell $(LLVM_CFG) --ldflags) $(shell $(LLVM_CFG) --libs core native) -lpthread -ldl -lpcre2-8 -lsqlite3 -latomic -lcrypto -lz
 
-CC       := clang-18
 CFLAGS   := -g -O2 -mcx16 -Wno-atomic-alignment $(TRACE_DEFINE)
 
 SRCDIR   := src
@@ -62,6 +71,7 @@ help:
 	@echo "make            Build ./perlc (the default; same as make all)"
 	@echo "make all        Build ./perlc"
 	@echo "make clean      Remove ./perlc, ./perlc_tsan, and src/*.o"
+	@echo "make preflight  Fail loudly if the toolchain (clang/LLVM majors) does not match the pins"
 	@echo "make test       Run the 4 assertion programs (do, require, DBI, XS)"
 	@echo "make test-all   Diff every tests/*.pl against real perl (the gate)"
 	@echo "make test-smoke Diff only tests/*_smoke.pl against real perl"
@@ -89,10 +99,19 @@ help:
 	@echo "                Gate: perlc runtime vs bench/baseline.csv (fails on regression)"
 	@echo "Workflows, success lines, and skips: README.md, section Build and test."
 
-$(TARGET): $(OBJS) $(RT_OBJ)
+# Toolchain gate: fail loudly (before compiling) if the pinned clang/LLVM
+# majors don't match the expected toolchain. Run automatically as a prereq of
+# every build, or explicitly with `make preflight`. See tools/envcheck.sh and
+# docs/environment.md. CLANG / CLANG_MAJOR / LLVM_EXPECT / LLVM_CONFIG override
+# the pins.
+.PHONY: preflight
+preflight:
+	@./tools/envcheck.sh --toolchain
+
+$(TARGET): $(OBJS) $(RT_OBJ) | preflight
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS)
 
-$(TSAN_TARGET): $(TSAN_OBJS) $(TSAN_RT_OBJ)
+$(TSAN_TARGET): $(TSAN_OBJS) $(TSAN_RT_OBJ) | preflight
 	$(CXX) $(TSAN_CXXFLAGS) -o $@ $^ $(LDFLAGS)
 
 # -MMD writes a .d next to each object so a new #include rebuilds that
