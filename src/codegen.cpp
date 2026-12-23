@@ -1790,6 +1790,7 @@ RT("perl_clear_named_captures", voidTy);
     RT("perl_b64_encode_url",   pv, pv);
     RT("perl_b64_decode_url",   pv, pv);
     RT("perl_digest_call",      pv, i8p, av);
+    RT("perl_util_call",        pv, i8p, av);
     RT("perl_autodie_enable",   voidTy, i64);
     RT("perl_getopt_std",       pv, pv, pv, av, pv, i32);
     RT("perl_parsewords",       av, pv, pv, av);
@@ -26296,6 +26297,47 @@ Value *CodeGen::emitCall(const Node &n) {
                 pushExprValue(av, *a);
             return callRT("perl_digest_call",
                 {builder_.CreateGlobalStringPtr(digBare), av});
+        }
+    }
+    {
+        /* ── Mojo::Util ──
+           Deterministic utility functions. A call matches when it is
+           fully qualified (`Mojo::Util::trim`) or when the bare name is a
+           Mojo::Util function imported into the current package (gated on
+           nativeDefined_, matching perl's `use`-scoped imports). Distinctive
+           names (`camelize`, `url_escape`, …) are claimed unconditionally
+           like Digest's; commoner names (`trim`, `quote`, …) only when
+           actually imported, to avoid shadowing user subs. */
+        std::string bare = n.name;
+        auto sc = bare.rfind("::");
+        bool mojoQual = false;
+        if (sc != std::string::npos) {
+            std::string pkg = bare.substr(0, sc);
+            if (pkg == "Mojo::Util") { bare = bare.substr(sc + 2); mojoQual = true; }
+        }
+        static const std::unordered_set<std::string> mojoDistinct = {
+            "camelize","decamelize","slugify","humanize_bytes","secure_compare",
+            "url_escape","url_unescape","xml_escape","sha1_sum","sha1_bytes",
+            "sha1_hex","md5_sum","md5_bytes","md5_hex","hmac_sha1_sum",
+            "hmac_sha1_hex","b64_encode","b64_decode",
+        };
+        bool isMojo = mojoQual;
+        if (!isMojo) {
+            auto it = nativeTarget_.find(currentPackage_ + "::" + bare);
+            /* A bare name imported from Mojo::Util (precise: nativeTarget
+               records the source module per import). Distinctive names are
+               claimed unconditionally, like Digest's bare names. */
+            isMojo = mojoDistinct.count(bare) != 0 ||
+                (it != nativeTarget_.end() && it->second == "Mojo::Util::" + bare);
+        }
+        if (isMojo) {
+            Value *av = callRT("perl_array_new", {});
+            for (auto &a : n.args)
+                pushExprValue(av, *a);
+            Value *r = callRT("perl_util_call",
+                {builder_.CreateGlobalStringPtr(bare), av});
+            callRT("perl_array_free", {av});
+            return r;
         }
     }
     if (n.name == "getopts" || n.name == "Getopt::Std::getopts" ||

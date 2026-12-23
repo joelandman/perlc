@@ -198,5 +198,9 @@ static const PerlcNativeSubs perlc_native_subs[] = {
       "prototype set_prototype set_subname subname",
       "",
       "" },
+    { "Mojo::Util",
+      "AF_INET AF_INET6 CRYPTX GetOptions GetOptionsFromArray MONOTONIC PC_BASE PC_DAMP PC_INITIAL_BIAS PC_INITIAL_N PC_SKEW PC_TMAX PC_TMIN POLLIN POLLPRI WIN32_API _adapt _encoding _entity _header _html _options _readable _round _stash _teardown b64_decode b64_encode camelize carp class_to_file class_to_path croak decamelize decode decode_base64 decrypt_cookie delete_package deprecated dirname dumper encode encode_base64 encode_base64url encrypt_cookie extract_usage find_encoding generate_secret getopt gunzip gzip header_params hmac_sha1_hex hmac_sha1_sum html_attr_unescape html_unescape humanize_bytes import inet_pton md5 md5_bytes md5_hex md5_sum min monkey_patch network_contains pod2usage punycode_decode punycode_encode quote random_bytes scope_guard secure_compare sha1 sha1_bytes sha1_hex sha1_sum slugify split_cookie_header split_header steady_time tablify term_escape trim unindent unquote url_escape url_unescape xml_escape xor_encode",
+      "",
+      "" },
 };
 #endif

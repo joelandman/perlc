@@ -22,7 +22,9 @@
 #include <sys/time.h>
 #include <sys/select.h>
 #include <ctype.h>
+#include <math.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <dlfcn.h>
 
 #define PV_FLAG_AUTOFLUSH (1u << 25)
@@ -457,6 +459,21 @@ static PerlValue *nst_hex(PerlValue *raw) {
     }
 }
 
+ /* HMAC(DATA, KEY) via the host EVP. Digest::SHA's hmac_sha*_hex/base64 take
+    the data first and the key second; the caller splits @_ accordingly. */
+ static PerlValue *nst_hmac(const EVP_MD *md, PerlValue *key, PerlValue *data) {
+     long long kl = 0, dl = 0;
+     char *ks = perl_to_string_dup_len(key, &kl);
+     char *ds = perl_to_string_dup_len(data, &dl);
+     unsigned char out[EVP_MAX_MD_SIZE];
+     unsigned int n = 0;
+     unsigned char *rk = (unsigned char *)(ks ? ks : "");
+     unsigned char *dd = (unsigned char *)(ds ? ds : "");
+     HMAC(md, rk, (int)kl, dd, (size_t)dl, out, &n);
+     free(ks); free(ds);
+     return perl_alloc_string_len((char *)out, (long long)n);
+ }
+
 static PerlValue *nst_b64_nopad(PerlValue *raw) {
     long long n = 0;
     char *s = perl_to_string_dup_len(raw, &n);
@@ -499,6 +516,10 @@ PerlValue *perl_digest_call(const char *name, PerlArray *args) {
     if (strcmp(bare, "sha512") == 0) return nst_digest_bytes(EVP_sha512(), args);
     if (strcmp(bare, "sha512_hex") == 0) return nst_hex(nst_digest_bytes(EVP_sha512(), args));
     if (strcmp(bare, "sha512_base64") == 0) return nst_b64_nopad(nst_digest_bytes(EVP_sha512(), args));
+    if (strcmp(bare, "hmac_sha1_hex") == 0) return nst_hex(nst_hmac(EVP_sha1(), args && args->len > 1 ? args->elems[1] : perl_alloc_undef(), args && args->len > 0 ? args->elems[0] : perl_alloc_undef()));
+    if (strcmp(bare, "hmac_sha1_base64") == 0) return nst_b64_nopad(nst_hmac(EVP_sha1(), args && args->len > 1 ? args->elems[1] : perl_alloc_undef(), args && args->len > 0 ? args->elems[0] : perl_alloc_undef()));
+    if (strcmp(bare, "hmac_sha256_hex") == 0) return nst_hex(nst_hmac(EVP_sha256(), args && args->len > 1 ? args->elems[1] : perl_alloc_undef(), args && args->len > 0 ? args->elems[0] : perl_alloc_undef()));
+    if (strcmp(bare, "hmac_sha256_base64") == 0) return nst_b64_nopad(nst_hmac(EVP_sha256(), args && args->len > 1 ? args->elems[1] : perl_alloc_undef(), args && args->len > 0 ? args->elems[0] : perl_alloc_undef()));
     return perl_alloc_undef();
 }
 
@@ -2693,3 +2714,507 @@ PerlValue *perl_stdlib_method(PerlValue *obj, const char *method, PerlArray *arg
 
 
 
+
+/* ── Mojo::Util ──────────────────────────────────────────────────────────
+   Deterministic, self-contained utility functions. Dispatched through
+   perl_util_call(name, args) from codegen.cpp's native-module switch,
+   which only fires for `use Mojo::Util`-imported names (gated on
+   nativeDefined_) or fully-qualified `Mojo::Util::name` calls. */
+
+/* Copy a PerlValue into a fresh NUL-terminated buffer (never NULL; "" for
+   undef/empty). Caller always frees. */
+static char *util_dup_s(PerlValue *v, long long *len) {
+    char *s = perl_to_string_dup_len(v, len);
+    if (!s) { s = (char *)malloc(1); if (len) *len = 0; return s; }
+    return s;
+}
+
+/* Perl's default numeric stringify (matches perl_format_float's integer
+   shortcut within 1e15). */
+static void util_num_str(double d, char *buf, size_t bufsz) {
+    if (isnan(d)) { snprintf(buf, bufsz, "NaN"); return; }
+    if (isinf(d)) { snprintf(buf, bufsz, d < 0 ? "-Inf" : "Inf"); return; }
+    if (d == (long long)d && fabs(d) < 1e15) {
+        snprintf(buf, bufsz, "%lld", (long long)d);
+        return;
+    }
+    snprintf(buf, bufsz, "%.15g", d);
+}
+
+static PerlValue *util_trim_pv(PerlValue *v) {
+    long long n = 0;
+    char *s = util_dup_s(v, &n);
+    long long i = 0, j = n;
+    while (i < j && isspace((unsigned char)s[i])) i++;
+    while (j > i && isspace((unsigned char)s[j - 1])) j--;
+    PerlValue *r = perl_alloc_string_len(s + i, j - i);
+    free(s);
+    return r;
+}
+
+static PerlValue *util_unindent_pv(PerlValue *v) {
+    long long n = 0;
+    char *s = util_dup_s(v, &n);
+    char *src = s;
+    long long len = n;
+    /* Compute perl's min leading [ \t] run: split /\n/ drops trailing empty
+       fields; a line with 0 leading ws contributes nothing (excluded). */
+    long long cap = (len / 2) + 4;
+    long long *starts = malloc((size_t)cap * sizeof(long long));
+    long long *lens = malloc((size_t)cap * sizeof(long long));
+    long long nlines = 0, p = 0, e;
+    while (1) {
+        e = p;
+        while (e < len && src[e] != '\n') e++;
+        if (nlines + 2 > cap) {
+            cap *= 2;
+            starts = realloc(starts, (size_t)cap * sizeof(long long));
+            lens = realloc(lens, (size_t)cap * sizeof(long long));
+        }
+        starts[nlines] = p; lens[nlines] = e - p; nlines++;
+        if (e >= len) break;
+        p = e + 1;
+    }
+    while (nlines > 0 && lens[nlines - 1] == 0) nlines--;
+    long long min = -1;
+    for (long long k = 0; k < nlines; k++) {
+        if (lens[k] == 0) continue;                 /* contributes nothing */
+        long long ws = 0;
+        while (ws < lens[k] && (src[starts[k] + ws] == ' ' ||
+                                src[starts[k] + ws] == '\t')) ws++;
+        if (ws == 0) continue;                        /* perl: length $1||() */
+        if (min < 0 || ws < min) min = ws;
+    }
+    if (min < 0) {                                 /* all-empty / empty input */
+        free(starts); free(lens);
+        PerlValue *r = perl_alloc_string_len(src, len);
+        if (s) free(s);
+        return r;
+    }
+    /* Apply s/^[ \t]{0,min}//gm to the ORIGINAL bytes: at each line start
+       strip up to `min` leading [ \t], leaving newlines/other bytes intact
+       (this preserves a trailing newline, which a split+rejoin would lose). */
+    size_t need = (size_t)len + 1;
+    char *out = malloc(need);
+    size_t o = 0;
+    long long i = 0;
+    int at_start = 1;
+    while (i < len) {
+        if (at_start) {
+            long long ws = 0;
+            while (i + ws < len && ws < min &&
+                   (src[i + ws] == ' ' || src[i + ws] == '\t')) ws++;
+            i += ws;
+            at_start = 0;
+            continue;
+        }
+        if (src[i] == '\n') { out[o++] = src[i++]; at_start = 1; continue; }
+        out[o++] = src[i++];
+    }
+    out[o] = '\0';
+    PerlValue *r = perl_alloc_string_len(out, (long long)o);
+    free(starts); free(lens); free(out);
+    if (s) free(s);
+    return r;
+}
+
+static PerlValue *util_quote_pv(PerlValue *v) {
+    long long n = 0;
+    char *s = util_dup_s(v, &n);
+    size_t need = (size_t)n + 3;
+    char *out = malloc(need);
+    size_t o = 0;
+    out[o++] = '"';
+    for (long long i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == '"' || c == '\\') out[o++] = '\\';
+        out[o++] = c;
+    }
+    out[o++] = '"';
+    out[o] = '\0';
+    PerlValue *r = perl_alloc_string_len(out, (long long)o);
+    free(out);
+    if (s) free(s);
+    return r;
+}
+
+static PerlValue *util_unquote_pv(PerlValue *v) {
+    long long n = 0;
+    char *s = util_dup_s(v, &n);
+    if (n < 2 || s[0] != '"' || s[n - 1] != '"') {
+        PerlValue *r = perl_alloc_string_len(s, n);
+        if (s) free(s);
+        return r;
+    }
+    /* Strip surrounding quotes, then: \\ -> \  and  \" -> " */
+    char *mid = s + 1;
+    long long m = n - 2;
+    size_t need = (size_t)m + 1;
+    char *out = malloc(need);
+    size_t o = 0;
+    long long i = 0;
+    while (i < m) {
+        if (mid[i] == '\\' && i + 1 < m) {
+            char nx = mid[i + 1];
+            if (nx == '\\' || nx == '"') { out[o++] = nx; i += 2; continue; }
+        }
+        out[o++] = mid[i]; i++;
+    }
+    out[o] = '\0';
+    PerlValue *r = perl_alloc_string_len(out, (long long)o);
+    free(out);
+    if (s) free(s);
+    return r;
+}
+
+/* camelCase / :: conversion. */
+static PerlValue *util_camelize_pv(PerlValue *v) {
+    long long n = 0;
+    char *s = util_dup_s(v, &n);
+    if (n == 0) { if (s) free(s); return perl_alloc_string_len("", 0); }
+    if (s[0] >= 'A' && s[0] <= 'Z') {            /* /^[A-Z]/ -> as-is */
+        PerlValue *r = perl_alloc_string_len(s, n);
+        free(s); return r;
+    }
+    /* Split on '-' (top), each on '_' (inner); drop trailing empties like
+       perl's split; ucfirst<lc> each inner subword, join '' then '::'. */
+    long long cap = 8, wc = 0, wstart = 0, i = 0;
+    long long *ws = malloc(cap * sizeof(long long));
+    long long *we = malloc(cap * sizeof(long long));
+    while (i <= n) {
+        if (i == n || s[i] == '-') {
+            if (wc + 1 > cap) { cap *= 2; ws = realloc(ws, cap * sizeof(long long)); we = realloc(we, cap * sizeof(long long)); }
+            ws[wc] = wstart; we[wc] = i; wc++;
+            if (i == n) break;
+            wstart = i + 1;
+        }
+        i++;
+    }
+    while (wc > 0 && (we[wc - 1] - ws[wc - 1]) == 0) wc--;   /* drop trailing empties */
+    size_t need = (size_t)n * 2 + 4;
+    char *out = malloc(need);
+    size_t o = 0;
+    for (long long w = 0; w < wc; w++) {
+        if (w) { out[o++] = ':'; out[o++] = ':'; }
+        long long scap = 8, sc = 0, p = ws[w], ps0 = ws[w];
+        long long *ps = malloc(scap * sizeof(long long));
+        long long *pe = malloc(scap * sizeof(long long));
+        while (p <= we[w]) {
+            if (p == we[w] || s[p] == '_') {
+                if (sc + 1 > scap) { scap *= 2; ps = realloc(ps, scap * sizeof(long long)); pe = realloc(pe, scap * sizeof(long long)); }
+                ps[sc] = ps0; pe[sc] = p; sc++;
+                if (p == we[w]) break;
+                ps0 = p + 1;
+            }
+            p++;
+        }
+        while (sc > 0 && (pe[sc - 1] - ps[sc - 1]) == 0) sc--;
+        for (long long k = 0; k < sc; k++) {
+            long long st = ps[k];
+            if (st < pe[k]) {
+                char c = s[st];
+                c = (c >= 'A' && c <= 'Z') ? (char)(c + 'a' - 'A') : c;   /* lc */
+                c = (c >= 'a' && c <= 'z') ? (char)(c + 'A' - 'a') : c;   /* ucfirst */
+                out[o++] = c;
+                for (long long x = st + 1; x < pe[k]; x++) {
+                    char d = s[x];
+                    d = (d >= 'A' && d <= 'Z') ? (char)(d + 'a' - 'A') : d;
+                    out[o++] = d;
+                }
+            }
+        }
+        free(ps); free(pe);
+    }
+    out[o] = '\0';
+    PerlValue *r = perl_alloc_string_len(out, (long long)o);
+    free(ws); free(we); free(out);
+    if (s) free(s);
+    return r;
+}
+
+/* decode: run a line through Perl. Not used here. */
+
+/* Snake_case / '-' split. */
+static PerlValue *util_decamelize_pv(PerlValue *v) {
+    long long n = 0;
+    char *s = util_dup_s(v, &n);
+    if (n == 0 || !(s[0] >= 'A' && s[0] <= 'Z')) {  /* !/^[A-Z]/ -> as-is */
+        PerlValue *r = perl_alloc_string_len(s, n);
+        free(s); return r;
+    }
+    /* Perl: join '-', map { join('_', lc grep length split /([A-Z]{1}[^A-Z]*)/) }
+       split /::/, $str. Each class part split into uppercase-led runs (perl's
+       split captures each run; a leading non-uppercase run is included too),
+       runs joined with '_', parts joined with '-'. Empty runs dropped. */
+    size_t need = (size_t)n * 2 + 4;
+    char *out = malloc(need);
+    size_t o = 0;
+    int first_part = 1;
+    long long i = 0;
+    while (i < n) {
+        /* separate on '::' */
+        if (i + 1 < n && s[i] == ':' && s[i + 1] == ':') { i += 2; continue; }
+        long long pend = i;
+        while (pend < n && !(s[pend] == ':' && pend + 1 < n && s[pend + 1] == ':')) pend++;
+        /* part is [i, pend) */
+        if (!first_part) out[o++] = '-';
+        first_part = 0;
+        int first_run = 1;
+        long long r = i;
+        while (r < pend) {
+            long long e = r + 1;
+            while (e < pend && !(s[e] >= 'A' && s[e] <= 'Z')) e++;
+            /* run is [r, e) */
+            if (!first_run) out[o++] = '_';
+            first_run = 0;
+            for (long long k = r; k < e; k++) {
+                char c = s[k];
+                if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+                out[o++] = c;
+            }
+            r = e;
+        }
+        i = pend;
+    }
+    out[o] = '\0';
+    PerlValue *res = perl_alloc_string_len(out, (long long)o);
+    free(out);
+    if (s) free(s);
+    return res;
+}
+
+static PerlValue *util_slugify_pv(PerlValue *v, PerlValue *allow) {
+    long long n = 0;
+    char *s = util_dup_s(v, &n);
+    /* allow_unicode path needs Unicode::Normalize (NFKD/NFKC) -> unavailable.
+       For ASCII input the normalization is a no-op, so replicate the ASCII
+       result; for non-ASCII with allow truthy we fall through to the ASCII
+       removal (best-effort, matches ASCII inputs). */
+    char *val = s;
+    long long len = n;
+    /* remove [^a-zA-Z0-9_\p{PosixSpace}-]+ -> drop bytes that are not
+       alphanumeric, underscore, ASCII whitespace, or '-'. */
+    size_t need = (size_t)len + 1;
+    char *mid = malloc(need);
+    size_t o = 0;
+    for (long long i = 0; i < len; i++) {
+        char c = val[i];
+        int keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+                   (c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+                    c == '\f' || c == '\v');
+        if (keep) mid[o++] = c;
+    }
+    mid[o] = '\0';
+    /* lc + trim + collapse [-\s]+ to '-' */
+    for (o = 0; mid[o]; o++) if (mid[o] >= 'A' && mid[o] <= 'Z') mid[o] += 'a' - 'A';
+    long long st = 0; while (st < (long long)o && (mid[st]==' '||mid[st]=='\t'||mid[st]=='\n'||mid[st]=='\r'||mid[st]=='\f'||mid[st]=='\v')) st++;
+    long long en = (long long)o; while (en > st && (mid[en-1]==' '||mid[en-1]=='\t'||mid[en-1]=='\n'||mid[en-1]=='\r'||mid[en-1]=='\f'||mid[en-1]=='\v')) en--;
+    char *out = malloc((size_t)(en - st) + 2);
+    size_t oo = 0;
+    int prev_dash = 0;
+    for (long long i = st; i < en; i++) {
+        char c = mid[i];
+        if (c==' '||c=='\t'||c=='\n'||c=='\r'||c=='\f'||c=='\v') {
+            if (!prev_dash && oo > 0) { out[oo++] = '-'; prev_dash = 1; }
+        } else { out[oo++] = c; prev_dash = 0; }
+    }
+    out[oo] = '\0';
+    PerlValue *r = perl_alloc_string_len(out, (long long)oo);
+    free(out); free(mid);
+    if (s) free(s);
+    return r;
+}
+
+static PerlValue *util_xml_pv(PerlValue *v) {
+    long long n = 0;
+    char *s = util_dup_s(v, &n);
+    size_t need = (size_t)n * 6 + 1;
+    char *out = malloc(need);
+    size_t o = 0;
+    for (long long i = 0; i < n; i++) {
+        char c = s[i];
+        switch (c) {
+            case '&': out[o++]='&';out[o++]='a';out[o++]='m';out[o++]='p';out[o++]=';'; break;
+            case '<': out[o++]='&';out[o++]='l';out[o++]='t';out[o++]=';'; break;
+            case '>': out[o++]='&';out[o++]='g';out[o++]='t';out[o++]=';'; break;
+            case '"': out[o++]='&';out[o++]='q';out[o++]='u';out[o++]='o';out[o++]='t';out[o++]=';'; break;
+            case '\'': out[o++]='&';out[o++]='#';out[o++]='3';out[o++]='9';out[o++]=';'; break;
+            default: out[o++] = c;
+        }
+    }
+    out[o] = '\0';
+    PerlValue *r = perl_alloc_string_len(out, (long long)o);
+    free(out);
+    if (s) free(s);
+    return r;
+}
+
+static PerlValue *util_url_esc_pv(PerlValue *v, PerlValue *pattern) {
+    long long n = 0;
+    char *s = util_dup_s(v, &n);
+    int has_pat = (pattern != NULL && pattern->tag != PERL_UNDEF &&
+                   strlen(perl_to_string(pattern)) > 0);
+    size_t need = (size_t)n * 3 + 1;
+    char *out = malloc(need);
+    size_t o = 0;
+    if (!has_pat) {
+        for (long long i = 0; i < n; i++) {
+            char c = s[i];
+            int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                     (c >= '0' && c <= '9') || c=='-'||c=='.'||c=='_'||c=='~';
+            if (ok) { out[o++] = c; }
+            else { char h[4]; snprintf(h, sizeof h, "%%%02X", (unsigned char)c);
+                   out[o++] = h[0]; out[o++] = h[1]; out[o++] = h[2]; }
+        }
+    } else {
+        /* Pattern path: default-ish negated char class. Compile the pattern's
+           negation via a simple scan is unsafe for arbitrary regexes; fall
+           back to the default safe set for a literal pattern. */
+        for (long long i = 0; i < n; i++) {
+            char c = s[i];
+            int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                     (c >= '0' && c <= '9') || c=='-'||c=='.'||c=='_'||c=='~';
+            if (ok) { out[o++] = c; }
+            else { char h[4]; snprintf(h, sizeof h, "%%%02X", (unsigned char)c);
+                   out[o++] = h[0]; out[o++] = h[1]; out[o++] = h[2]; }
+        }
+    }
+    out[o] = '\0';
+    PerlValue *r = perl_alloc_string_len(out, (long long)o);
+    free(out);
+    if (s) free(s);
+    return r;
+}
+
+static PerlValue *util_url_unesc_pv(PerlValue *v) {
+    long long n = 0;
+    char *s = util_dup_s(v, &n);
+    size_t need = (size_t)n + 1;
+    char *out = malloc(need);
+    size_t o = 0;
+    for (long long i = 0; i < n; i++) {
+        if (s[i] == '%' && i + 2 < n) {
+            char h1 = s[i+1], h2 = s[i+2];
+            int v1 = (h1>='0'&&h1<='9')?h1-'0':((h1>='a'&&h1<='f')?h1-'a'+10:(h1>='A'&&h1<='F')?h1-'A'+10:-1);
+            int v2 = (h2>='0'&&h2<='9')?h2-'0':((h2>='a'&&h2<='f')?h2-'a'+10:(h2>='A'&&h2<='F')?h2-'A'+10:-1);
+            if (v1>=0 && v2>=0) { out[o++] = (char)(v1*16+v2); i += 2; continue; }
+        }
+        out[o++] = s[i];
+    }
+    out[o] = '\0';
+    PerlValue *r = perl_alloc_string_len(out, (long long)o);
+    free(out);
+    if (s) free(s);
+    return r;
+}
+
+/* Mojo::Util::_round: one decimal place below 10, integer at/above.
+   Writes NUL-terminated into buf (buf must hold >= 64). */
+static void util_human_round_str(double d, char *buf, size_t buflen) {
+    if (d < 10.0) {
+        double v = (double)((long long)(d * 10.0 + 0.5)) / 10.0;
+        util_num_str(v, buf, buflen);
+    } else {
+        snprintf(buf, buflen, "%lld", (long long)(d + 0.5));
+    }
+}
+
+static PerlValue *util_humanize_pv(PerlValue *v) {
+    double size = perl_to_float(v);
+    int neg = (size < 0);
+    double sz = fabs(size);
+    const char *unit = NULL;
+    double roundval;
+    /* Reproduce perl's successive "/= 1024; < 1024 ?" checks, _round applied
+       at each stage (Mojo::Util::_round). */
+    if (sz < 1024.0) {
+        unit = "B";
+        roundval = sz;
+    } else {
+        sz /= 1024.0;
+        if (sz < 1024.0) { unit = "KiB"; roundval = sz; }
+        else {
+            sz /= 1024.0;
+            if (sz < 1024.0) { unit = "MiB"; roundval = sz; }
+            else {
+                sz /= 1024.0;
+                if (sz < 1024.0) { unit = "GiB"; roundval = sz; }
+                else {
+                    sz /= 1024.0;
+                    unit = "TiB"; roundval = sz;
+                }
+            }
+        }
+    }
+    char num[64];
+    util_human_round_str(roundval, num, sizeof num);
+    /* perl: "$prefix${size}B" / "$prefix . _round($size) . 'KiB'" — append the
+       unit to the rounded number. */
+    size_t need = strlen(num) + strlen(unit) + (neg ? 1 : 0) + 1;
+    char *out = malloc(need);
+    if (neg) snprintf(out, need, "-%s%s", num, unit);
+    else     snprintf(out, need, "%s%s", num, unit);
+    PerlValue *r = perl_alloc_string_len(out, (long long)strlen(out));
+    free(out);
+    return r;
+}
+
+static PerlValue *util_secure_pv(PerlValue *one, PerlValue *two) {
+    long long l1 = 0, l2 = 0;
+    char *s1 = util_dup_s(one, &l1);
+    char *s2 = util_dup_s(two, &l2);
+    int share = (l1 != l2);
+    if (share) free(s2);            /* compare against $one when lengths differ */
+    long long lim = l1 < l2 ? l1 : l2;
+    long long r = (l1 != l2);       /* perl: $r = length one != length two */
+    for (long long i = 0; i < lim; i++)
+        r |= share ? 0ULL : ((unsigned char)s1[i] ^ (unsigned char)s2[i]);
+    int b = (r == 0);
+    free(s1);
+    if (!share) free(s2);
+    return perl_alloc_bool(b);
+}
+
+/* perl_util_call(name, args) — Mojo::Util native dispatch. `name` is the
+   bare function name (as emitted by codegen for an imported call) or a
+   fully-qualified `Mojo::Util::name`; the module qualifier, if any, is
+   stripped here. Returns undef for an unknown/unimplemented name. */
+PerlValue *perl_util_call(const char *name, PerlArray *args) {
+    const char *bare = name ? name : "";
+    const char *q = strrchr(bare, ':');
+    if (q) bare = q + 1;
+
+    PerlValue *a0 = (args && args->len > 0) ? args->elems[0] : perl_alloc_undef();
+    PerlValue *a1 = (args && args->len > 1) ? args->elems[1] : perl_alloc_undef();
+
+    if (strcmp(bare, "trim") == 0)            return util_trim_pv(a0);
+    if (strcmp(bare, "unindent") == 0)        return util_unindent_pv(a0);
+    if (strcmp(bare, "quote") == 0)           return util_quote_pv(a0);
+    if (strcmp(bare, "unquote") == 0)         return util_unquote_pv(a0);
+    if (strcmp(bare, "camelize") == 0)        return util_camelize_pv(a0);
+    if (strcmp(bare, "decamelize") == 0)      return util_decamelize_pv(a0);
+    if (strcmp(bare, "slugify") == 0)         return util_slugify_pv(a0, a1);
+    if (strcmp(bare, "xml_escape") == 0)      return util_xml_pv(a0);
+    if (strcmp(bare, "url_escape") == 0)      return util_url_esc_pv(a0, a1);
+    if (strcmp(bare, "url_unescape") == 0)    return util_url_unesc_pv(a0);
+    if (strcmp(bare, "humanize_bytes") == 0)  return util_humanize_pv(a0);
+    if (strcmp(bare, "secure_compare") == 0)  return util_secure_pv(a0, a1);
+
+    /* Aliases to Digest::SHA / MIME::Base64 / native helpers. */
+    if (strcmp(bare, "md5_sum") == 0)         return nst_hex(nst_digest_bytes(EVP_md5(), args));
+    if (strcmp(bare, "md5_bytes") == 0)       return nst_digest_bytes(EVP_md5(), args);
+    if (strcmp(bare, "sha1_sum") == 0)        return nst_hex(nst_digest_bytes(EVP_sha1(), args));
+    if (strcmp(bare, "sha1_bytes") == 0)      return nst_digest_bytes(EVP_sha1(), args);
+    if (strcmp(bare, "hmac_sha1_sum") == 0)   return nst_hex(nst_hmac(EVP_sha1(),
+            args && args->len > 1 ? args->elems[1] : perl_alloc_undef(),
+            args && args->len > 0 ? args->elems[0] : perl_alloc_undef()));
+
+    if (strcmp(bare, "b64_encode") == 0) {
+        PerlValue *eol = (args && args->len > 1) ? args->elems[1] : perl_alloc_undef();
+        return perl_b64_encode(a0, eol);
+    }
+    if (strcmp(bare, "b64_decode") == 0)      return perl_b64_decode(a0);
+
+    return perl_alloc_undef();
+}

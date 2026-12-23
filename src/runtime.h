@@ -695,6 +695,7 @@ PerlValue *perl_b64_decode(PerlValue *data);
 PerlValue *perl_b64_encode_url(PerlValue *data);
 PerlValue *perl_b64_decode_url(PerlValue *data);
 PerlValue *perl_digest_call(const char *name, PerlArray *args);
+PerlValue *perl_util_call(const char *name, PerlArray *args);
 PerlValue *perl_digest_method(PerlValue *obj, const char *method, PerlArray *args);
 void       perl_digest_free_pv(PerlValue *v);
 void       perl_digest_retain(PerlValue *v);
