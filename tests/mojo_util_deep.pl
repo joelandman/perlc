@@ -5,6 +5,7 @@ use Mojo::Util qw(
     humanize_bytes secure_compare
     b64_encode b64_decode
     sha1_sum md5_sum hmac_sha1_sum
+    punycode_encode punycode_decode
 );
 
 # ---- trim ----
@@ -85,3 +86,35 @@ print "b3<[", b64_decode("aGVsbG8="), "]\n";
 print "sha1<[", sha1_sum("foo"), "]\n";
 print "md5<[", md5_sum("foo"), "]\n";
 print "hmac<[", hmac_sha1_sum("foo", "passw0rd"), "]\n";
+
+# ---- punycode (RFC 3492) ----
+# encode output is always ASCII (punycode), safe to print directly.
+print "pe1<[", punycode_encode("hello"), "]\n";
+print "pe2<[", punycode_encode(""), "]\n";
+print "pe3<[", punycode_encode("A"), "]\n";
+print "pe4<[", punycode_encode("a"), "]\n";
+print "pe5<[", punycode_encode("buchr-esa"), "]\n";
+# encode wide-only (CJK via chr, no latin1 mix - perlc concat is faithful here)
+my $pc_cjk = chr(0x4E2D).chr(0x6587);
+print "pe6<[", punycode_encode($pc_cjk), "]\n";
+my $pc_emoji = chr(0x1F600);
+print "pe7<[", punycode_encode($pc_emoji), "]\n";
+
+# decode producing Latin-1-only output (all code points <= 255): safe to print.
+print "pd1<[", punycode_decode("bcher-kva"), "]\n";
+print "pd2<[", punycode_decode("buchr-esa"), "]\n";
+print "pd3<[", punycode_decode(""), "]\n";
+
+# decode producing wide (CJK) output: reveal code points via ord/split.
+# (perl prints these as UTF-8 with a wide-char warning that perlc does not
+#  emit - a pre-existing perlc limitation - so we compare the code points.)
+my $pd_cjk = punycode_decode("fiq228c");
+my @pc_cjk = split //, $pd_cjk;
+print "pd4=", join(",", map { ord $_ } @pc_cjk), " len=", length($pd_cjk), "\n";
+my $pd_wide = punycode_decode("hello");
+my @pc_wide = split //, $pd_wide;
+print "pd5=", join(",", map { ord $_ } @pc_wide), "\n";
+
+# round trips (compare via eq / ord; wide revealed without printing).
+print "pd6=", (punycode_decode(punycode_encode($pc_cjk)) eq $pc_cjk ? "1" : "0"),
+      " rtw=", (punycode_decode(punycode_encode("hello")) eq "hello" ? "1" : "0"), "\n";

@@ -3120,6 +3120,251 @@ static void util_human_round_str(double d, char *buf, size_t buflen) {
     }
 }
 
+/* --- Mojo::Util punycode (RFC 3492) — faithful port of Mojo::Util ---
+   Operates on Perl code points. Input bytes are UTF-8 decoded when the
+   value carries PV_FLAG_UTF8 (wide char), otherwise treated as Latin-1
+   bytes (== code point, matching perl's split// + ord on a byte string).
+   Output follows perl's print rule: if any code point > 255 the whole
+   result is UTF-8 encoded (and flagged), otherwise single-byte Latin-1. */
+
+enum {
+    PU_BASE = 36, PU_TMIN = 1, PU_TMAX = 26, PU_SKEW = 38,
+    PU_DAMP = 700, PU_INITIAL_N = 128, PU_INITIAL_BIAS = 72
+};
+
+/* decode one UTF-8 code point starting at *pp (advances *p); returns cp, or -1
+   on a short/invalid sequence. `end` bounds the buffer. */
+static long long pu_utf8_decode(const unsigned char **pp, const unsigned char *end) {
+    const unsigned char *p = *pp;
+    long long cp;
+    int extra;
+    if (p >= end) return -1;
+    if (*p < 0x80) { *pp = p + 1; return *p; }
+    if ((*p >> 5) == 0x6)      { cp = (unsigned char)*p & 0x1f; extra = 1; }
+    else if ((*p >> 4) == 0xE) { cp = (unsigned char)*p & 0x0f; extra = 2; }
+    else                       { cp = (unsigned char)*p & 0x07; extra = 3; }
+    p++;
+    for (int k = 0; k < extra; k++) {
+        if (p >= end) break;
+        cp = (cp << 6) | ((unsigned char)*p & 0x3f);
+        p++;
+    }
+    *pp = p;
+    return cp;
+}
+
+/* encode code point cp into buf (>= 4 bytes); returns the byte count. */
+static int pu_utf8_encode(unsigned char *buf, long long cp) {
+    if (cp < 0x80) { buf[0] = (unsigned char)cp; return 1; }
+    if (cp < 0x800) {
+        buf[0] = (unsigned char)(0xC0 | (cp >> 6));
+        buf[1] = (unsigned char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        buf[0] = (unsigned char)(0xE0 | (cp >> 12));
+        buf[1] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+        buf[2] = (unsigned char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    buf[0] = (unsigned char)(0xF0 | (cp >> 18));
+    buf[1] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F));
+    buf[2] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+    buf[3] = (unsigned char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+static long long pu_adapt(long long delta, long long numpoints, int firsttime) {
+    /* perl 'use integer': all operands are >= 0 here, so C truncation == perl */
+    delta = firsttime ? delta / PU_DAMP : delta / 2;
+    delta += delta / numpoints;
+    long long k = 0;
+    while (delta > ((long long)(PU_BASE - PU_TMIN) * PU_TMAX) / 2) {
+        delta /= (long long)(PU_BASE - PU_TMIN);
+        k += PU_BASE;
+    }
+    return k + (((long long)(PU_BASE - PU_TMIN + 1) * delta) / (delta + PU_SKEW));
+}
+
+/* Growable code-point append. Allocates on first use (arr == NULL). */
+#define PU_CP_APPEND(arr, len, cap, cp) \
+    do { if ((arr) == NULL || (len) + 1 > (cap)) { if ((cap) == 0) (cap) = 8; (arr) = realloc((arr), (size_t)(cap) * sizeof(long long)); } (arr)[(len)++] = (long long)(cp); } while (0)
+
+static PerlValue *util_puny_decode_pv(PerlValue *v) {
+    long long n_in = 0;
+    unsigned char *s = (unsigned char *)util_dup_s(v, &n_in);
+    long long *out = NULL;
+    long long cap = 8, len = 0;
+    long long N = PU_INITIAL_N, I = 0, bias = PU_INITIAL_BIAS;
+    int wide = 0;
+
+    if (!s || n_in == 0)
+        return perl_alloc_string_len("", 0);
+
+    /* basic part: code points of s[0..last_dash) (RFC: split at last '-')
+       perlc stores code points <= 255 as single bytes WITHOUT PV_FLAG_UTF8
+       (each byte IS the code point); only when the flag is set do we UTF-8
+       decode to wide code points. */
+    long long dash = -1;
+    for (long long i = 0; i < n_in; i++) if (s[i] == 0x2d) dash = i;
+    long long enc_start = (dash >= 0) ? dash + 1 : 0;
+    int dec_utf8 = (v != NULL) ? ((v->flags & PV_FLAG_UTF8) != 0) : 0;
+
+    if (dash >= 0) {
+        if (dec_utf8) {
+            const unsigned char *p = s, *pend = s + dash;
+            while (p < pend) {
+                long long cp = pu_utf8_decode(&p, pend);
+                if (cp < 0) break;
+                if (cp > 255) wide = 1;
+                PU_CP_APPEND(out, len, cap, cp);
+            }
+        } else {
+            for (long long i = 0; i < dash; i++) {
+                long long cp = (unsigned char)s[i];
+                if (cp > 255) wide = 1;   /* never for a byte, but keep symmetry */
+                PU_CP_APPEND(out, len, cap, cp);
+            }
+        }
+    }
+
+    /* decode the encoded suffix */
+    long long pos = enc_start;
+    while (pos < n_in) {
+        long long oldi = I, w = 1, k;
+        long long digit;
+        for (k = PU_BASE; ; k += PU_BASE) {
+            if (pos >= n_in) break;   /* perl: empty substr -> digit 0 -> last */
+            long long raw = s[pos++];
+            digit = raw < 0x40 ? raw + (26 - 0x30) : ((raw & 0x1f) - 1);
+            I += digit * w;
+            long long t = k - bias;
+            if (t < PU_TMIN) t = PU_TMIN; else if (t > PU_TMAX) t = PU_TMAX;
+            if (digit < t) break;
+            w *= PU_BASE - t;
+        }
+        bias = pu_adapt(I - oldi, len + 1, oldi == 0);
+        N += I / (len + 1);
+        I = I % (len + 1);
+        /* splice out, I, 0, chr(N) -> insert at I, then I++ */
+        if (I > len) I = len;        /* defensive: never out of range */
+        if (out == NULL || len + 1 > cap) { if (cap == 0) cap = 8; cap *= 2; out = realloc(out, (size_t)cap * sizeof(long long)); }
+        memmove(&out[I + 1], &out[I], (size_t)(len - I) * sizeof(long long));
+        out[I] = N;
+        if (N > 255) wide = 1;
+        len++;
+        I++;
+    }
+
+    /* build output string: perl emits UTF-8 if any code point > 255 */
+    size_t need = (size_t)len + 4;
+    unsigned char *buf = malloc(need);
+    size_t o = 0;
+    for (long long i = 0; i < len; i++) {
+        if (wide) {
+            o += pu_utf8_encode(buf + o, out[i]);
+        } else {
+            buf[o++] = (unsigned char)(out[i] & 0xff);
+        }
+    }
+    buf[o] = '\0';
+    PerlValue *r = perl_alloc_string_len((char *)buf, (long long)o);
+    if (wide) perl_pv_flag_utf8(r);
+    free(buf); free(out); free(s);
+    return r;
+}
+
+static int pu_cp_cmp(const void *a, const void *b) {
+    long long x = *(const long long *)a, y = *(const long long *)b;
+    return (x > y) - (x < y);
+}
+
+static PerlValue *util_puny_encode_pv(PerlValue *v) {
+    long long n_in = 0;
+    unsigned char *s = (unsigned char *)util_dup_s(v, &n_in);
+
+    /* iterate input code points. perlc stores code points <= 255 as single
+       bytes WITHOUT PV_FLAG_UTF8 (Latin-1), so each byte IS the code point;
+       only when the flag is set do we UTF-8 decode to wide code points. */
+    long long *input = NULL;
+    long long n_in_cp = 0;
+    int input_utf8 = (v != NULL) ? ((v->flags & PV_FLAG_UTF8) != 0) : 0;
+    if (s && n_in > 0) {
+        long long cap = 8;
+        if (input_utf8) {
+            const unsigned char *p = s, *pend = s + n_in;
+            input = malloc((size_t)cap * sizeof(long long));
+            while (p < pend) {
+                long long cp = pu_utf8_decode(&p, pend);
+                if (n_in_cp + 1 > cap) { cap *= 2; input = realloc(input, (size_t)cap * sizeof(long long)); }
+                if (cp < 0) cp = 0xff;   /* malformed: substitute */
+                input[n_in_cp++] = cp;
+            }
+        } else {
+            input = malloc((size_t)n_in * sizeof(long long));
+            for (long long i = 0; i < n_in; i++) input[n_in_cp++] = (unsigned char)s[i];
+        }
+    }
+
+    long long N = PU_INITIAL_N, delta = 0, bias = PU_INITIAL_BIAS;
+    /* build basic (ASCII) part + sorted >=128 code points */
+    size_t outcap = (size_t)n_in_cp + 8;
+    unsigned char *out = malloc(outcap);
+    size_t o = 0;
+    long long basic = 0;
+    long long *high = malloc((size_t)(n_in_cp ? n_in_cp : 1) * sizeof(long long));
+    long long n_high = 0;
+
+    for (long long i = 0; i < n_in_cp; i++) {
+        if (input[i] < 0x80) {
+            if (o + 1 > outcap) { outcap *= 2; out = realloc(out, outcap); }
+            out[o++] = (unsigned char)input[i];
+            basic++;
+        } else {
+            high[n_high++] = input[i];
+        }
+    }
+    if (basic > 0) { if (o + 1 > outcap) { outcap *= 2; out = realloc(out, outcap); } out[o++] = 0x2d; }
+    qsort(high, n_high, sizeof(long long), pu_cp_cmp);
+
+    long long h = basic, n = N;
+    for (long long hi = 0; hi < n_high; hi++) {
+        long long m = high[hi];
+        if (m < n) continue;
+        delta += (m - n) * (h + 1);
+        n = m;
+        for (long long ci = 0; ci < n_in_cp; ci++) {
+            long long c = input[ci];
+            if (c < n) { delta++; }
+            else if (c == n) {
+                long long q = delta;
+                for (long long k = PU_BASE; ; k += PU_BASE) {
+                    long long t = k - bias;
+                    if (t < PU_TMIN) t = PU_TMIN; else if (t > PU_TMAX) t = PU_TMAX;
+                    if (q < t) break;
+                    long long oo = t + ((q - t) % (PU_BASE - t));
+                    long long ch = oo + (oo < 26 ? 97 : (0x30 - 26));
+                    if (o + 1 > outcap) { outcap *= 2; out = realloc(out, outcap); }
+                    out[o++] = (unsigned char)ch;
+                    q = (q - t) / (PU_BASE - t);
+                }
+                long long ch = q + (q < 26 ? 97 : (0x30 - 26));
+                if (o + 1 > outcap) { outcap *= 2; out = realloc(out, outcap); }
+                out[o++] = (unsigned char)ch;
+                bias = pu_adapt(delta, h + 1, h == basic);
+                delta = 0;
+                h++;
+            }
+        }
+        delta++;
+        n++;
+    }
+
+    PerlValue *r = perl_alloc_string_len((char *)out, (long long)o);
+    free(out); free(high); free(input); free(s);
+    return r;
+}
+
 static PerlValue *util_humanize_pv(PerlValue *v) {
     double size = perl_to_float(v);
     int neg = (size < 0);
@@ -3200,6 +3445,8 @@ PerlValue *perl_util_call(const char *name, PerlArray *args) {
     if (strcmp(bare, "url_unescape") == 0)    return util_url_unesc_pv(a0);
     if (strcmp(bare, "humanize_bytes") == 0)  return util_humanize_pv(a0);
     if (strcmp(bare, "secure_compare") == 0)  return util_secure_pv(a0, a1);
+    if (strcmp(bare, "punycode_decode") == 0) return util_puny_decode_pv(a0);
+    if (strcmp(bare, "punycode_encode") == 0) return util_puny_encode_pv(a0);
 
     /* Aliases to Digest::SHA / MIME::Base64 / native helpers. */
     if (strcmp(bare, "md5_sum") == 0)         return nst_hex(nst_digest_bytes(EVP_md5(), args));
