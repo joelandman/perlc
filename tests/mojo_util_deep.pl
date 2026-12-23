@@ -6,6 +6,7 @@ use Mojo::Util qw(
     b64_encode b64_decode
     sha1_sum md5_sum hmac_sha1_sum
     punycode_encode punycode_decode
+    html_unescape html_attr_unescape
 );
 
 # ---- trim ----
@@ -118,6 +119,57 @@ print "pd5=", join(",", map { ord $_ } @pc_wide), "\n";
 # round trips (compare via eq / ord; wide revealed without printing).
 print "pd6=", (punycode_decode(punycode_encode($pc_cjk)) eq $pc_cjk ? "1" : "0"),
       " rtw=", (punycode_decode(punycode_encode("hello")) eq "hello" ? "1" : "0"), "\n";
+
+# ---- html_unescape / html_attr_unescape ----
+# Wide results are revealed by code point (split // + ord), which is identical
+# for perl and perlc. Because UTF-8 is a bijection between code points and byte
+# sequences, and both engines flag a string wide iff any code point > 255,
+# code-point equality here implies byte-identity of the true output.
+sub cps { return join(",", map { ord $_ } split //, $_[0]); }
+# non-wide results (all code points <= 255) are safe to print verbatim.
+print "h1<[", html_unescape("foo &amp; bar"), "]\n";   # &amp; -> &
+print "h2<[", html_unescape("a&nbsp;b"), "\n";        # nbsp -> U+00A0 (160)
+print "h3<[", html_unescape("&#38;"), "]\n";           # numeric dec of amp
+print "h4<[", html_unescape("&amp"), "]\n";            # trailing, no ; (text accepts)
+print "h5<[", html_unescape(""), "]\n";                # empty
+print "h6<[", html_unescape("no entity here"), "]\n";  # plain text
+print "h7<[", html_unescape("&amp;copy;"), "]\n";      # &amp; then literal copy;
+
+# wide output via code points.
+print "h8=", cps(html_unescape("&#169;")), "\n";       # U+00A9 copyright
+print "h9=", cps(html_unescape("&#x169;")), "\n";      # U+0169 latin small y
+print "h10=", cps(html_unescape("&#x20AC;")), "\n";    # U+20AC euro
+print "h11=", cps(html_unescape("&#128;")), "\n";      # C1 remap -> U+20AC euro
+print "h12=", cps(html_unescape("&#130;")), "\n";      # C1 remap -> U+201A
+print "h13=", cps(html_unescape("&#xD800;")), "\n";    # surrogate -> U+FFFD
+print "h14=", cps(html_unescape("&#0;")), "\n";        # zero -> U+FFFD
+print "h15=", cps(html_unescape("&#x110000;")), "\n";  # > U+10FFFF -> U+FFFD
+print "h16=", cps(html_unescape("&#x1FFFFF;")), "\n";  # > U+10FFFF -> U+FFFD
+
+# partial-name (chop-from-end) semantics: longest matching prefix wins,
+# the remainder is kept verbatim.
+print "h17=", cps(html_unescape("&ampere;")), "\n";    # &amp + ere; -> &ere;
+print "h18=", cps(html_unescape("&notanent;")), "\n";  # no match -> unchanged
+print "h19=", cps(html_unescape("&unknownent")), "\n"; # no trailing ; text->kept
+print "h20=", cps(html_unescape("pre&#169;post")), "\n";# embedded in text
+
+# attr mode: a non-';' ending name is only accepted if the last chopped char
+# is outside [A-Za-z0-9=] (here there is nothing chopped, so bare works),
+# but &amp= keeps its '=' because '=' is disallowed and there is no ';'.
+print "a1<[", html_attr_unescape("&amp;"), "]\n";      # -> &
+print "a2<[", html_attr_unescape("&amp"), "]\n";       # -> & (nothing chopped)
+print "a3<[", html_attr_unescape("&nbsp"), "]\n";      # -> U+00A0 (160)
+print "a4<=", cps(html_attr_unescape("&amp=")), "\n";  # -> &amp= (unchanged)
+print "a5<=", cps(html_attr_unescape("&amp=x")), "\n"; # -> &amp=x (unchanged)
+print "a6<[", html_attr_unescape("&unknownent"), "]\n";# no match -> unchanged
+print "a7=", cps(html_attr_unescape("&copy;")), "\n";  # -> U+00A9
+print "a8=", cps(html_attr_unescape("xamp;y")), "\n"; # embedded -> x&y
+print "a9=", cps(html_attr_unescape("&#128;")), "\n";  # C1 remap in attr too
+
+# round trips / symmetry checks.
+print "h10r=", (html_unescape("&#38;") eq "&" ? "1" : "0"), "\n";
+print "h11r=", (html_unescape("&#x169;") eq chr(0x0169) ? "1" : "0"), "\n";
+print "a10r=", (html_attr_unescape("&amp;") eq "&" ? "1" : "0"), "\n";
 
 # ---- gzip / gunzip (zlib raw deflate, RFC 1952) ----
 # gzip stamps an mtime in bytes 4-7 (current wall-clock time), which is

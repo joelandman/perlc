@@ -34,3 +34,9 @@ my $e = encode("UTF-8", "caf\x{e}");
 my $d = decode("UTF-8", $e);
 print "enc<[", ($d eq "caf\x{e}" ? "ok" : "FAIL"), "]\n";
 print "enclen=", length($e), "\n";
+
+# ---- html_unescape (smoke) ----
+sub cps { return join(",", map { ord $_ } split //, $_[0]); }
+# &amp; -> & ; a non-wide result prints directly.
+print "hun<[", html_unescape("a &amp; b"), "]\n";
+print "hun=", cps(html_unescape("&#128;")), "\n";   # C1 remap -> U+20AC (wide)

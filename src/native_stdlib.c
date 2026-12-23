@@ -2,6 +2,7 @@
    Socket, MIME::Base64, Digest::MD5, Digest::SHA. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "html_entities.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3256,8 +3257,11 @@ static PerlValue *util_puny_decode_pv(PerlValue *v) {
         I++;
     }
 
-    /* build output string: perl emits UTF-8 if any code point > 255 */
-    size_t need = (size_t)len + 4;
+    /* build output string: perl emits UTF-8 if any code point > 255.
+       Each wide code point needs up to 4 UTF-8 bytes, so the buffer must
+       hold len*4 bytes plus the NUL terminator -- len+4 underflows and
+       overflows the heap for wide output (the -O2 crash this fixed). */
+    size_t need = (size_t)len * 4 + 4;
     unsigned char *buf = malloc(need);
     size_t o = 0;
     for (long long i = 0; i < len; i++) {
@@ -3536,6 +3540,217 @@ static PerlValue *util_secure_pv(PerlValue *one, PerlValue *two) {
     return perl_alloc_bool(b);
 }
 
+/* ── Mojo::Util html_unescape / html_attr_unescape ───────────────────────
+   Faithful port of Mojo::Util::_html / _entity. Operates on Perl code points:
+   the input is UTF-8-decoded when it carries PV_FLAG_UTF8, otherwise each raw
+   byte is a Latin-1 code point. The result follows perl's print rule: it is
+   UTF-8 flagged iff any output code point exceeds 255, otherwise a single-byte
+   Latin-1 string (so a source high byte 0x80-0xFF is one output byte unless a
+   wider replacement upgrades the whole result, in which case it is UTF-8'd). */
+
+/* windows-1252 remap for the C1 control range (Mojo::Util %C1). Returns the
+   remapped code point, or -1 when $cp is not one of the mapped positions. */
+static int c1_remap(int cp) {
+    switch (cp) {
+        case 0x80: return 0x20AC;  case 0x82: return 0x201A;
+        case 0x83: return 0x0192;  case 0x84: return 0x201E;
+        case 0x85: return 0x2026;  case 0x86: return 0x2020;
+        case 0x87: return 0x2021;  case 0x88: return 0x02C6;
+        case 0x89: return 0x2030;  case 0x8A: return 0x0160;
+        case 0x8B: return 0x2039;  case 0x8C: return 0x0152;
+        case 0x8E: return 0x017D;  case 0x91: return 0x2018;
+        case 0x92: return 0x2019;  case 0x93: return 0x201C;
+        case 0x94: return 0x201D;  case 0x95: return 0x2022;
+        case 0x96: return 0x2013;  case 0x97: return 0x2014;
+        case 0x98: return 0x02DC;  case 0x99: return 0x2122;
+        case 0x9A: return 0x0161;  case 0x9B: return 0x203A;
+        case 0x9C: return 0x0153;  case 0x9E: return 0x017E;
+        case 0x9F: return 0x0178;
+        default:   return -1;
+    }
+}
+
+/* Binary search for the exact L-byte key name[0..L-1] in the sorted entity
+   table (strcmp order). Returns the entry, or NULL. */
+static const PerlcHtmlEntity *ent_find(const char *name, size_t L) {
+    int lo = 0, hi = (int)PERLC_HTML_ENTITY_COUNT - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        const char *e = perlc_html_entities[mid].name;
+        int c = strncmp(name, e, L);
+        if (c == 0) {
+            size_t el = strlen(e);
+            if (el == L) return &perlc_html_entities[mid];
+            if (el < L) lo = mid + 1;   /* entry is a proper prefix -> target later */
+            else hi = mid - 1;          /* target is a proper prefix  -> entry later */
+        } else if (c < 0) hi = mid - 1; else lo = mid + 1;
+    }
+    return NULL;
+}
+
+/* Append cp to the growable output code-point array (returns the array). */
+static long long *cp_push(long long *arr, long long *len, long long *cap, long long cp) {
+    if (*len + 1 > *cap) { *cap = *cap ? *cap * 2 : 16; arr = realloc(arr, (size_t)*cap * sizeof(long long)); }
+    arr[(*len)++] = cp;
+    return arr;
+}
+
+/* Mojo::Util::_entity named-character-reference resolution. `name`/`n` are the
+   captured $2 ($\w+[;=]?); `attr` is 1 for html_attr_unescape. The replacement
+   code points are appended to `out` (growable) and the new tail pointer is
+   returned. perl chops one char off the end of $name each iteration, returning
+   $ENTITIES{prefix} . reverse($rest) on a match and '&' . reverse($rest)
+   (the whole match unchanged) on total failure. */
+static long long *named_entity(const char *name, size_t n, int attr,
+                               long long *out, long long *olen, long long *ocap) {
+    for (long long L = (long long)n; L >= 1; L--) {
+        const PerlcHtmlEntity *e = ent_find(name, (size_t)L);
+        if (e) {
+            int ok;
+            if (!attr) {
+                ok = 1;
+            } else {
+                /* perl: $name =~ /;$/ || $last !~ /[A-Za-z0-9=]/. $last is the
+                   char just chopped off (name[L]), or the empty string when the
+                   full name is checked (L==n) -- which never matches the class. */
+                int ends_semi = (name[L - 1] == ';');
+                int last_bad = (L < (long long)n) &&
+                    ((name[L] >= 'A' && name[L] <= 'Z') ||
+                     (name[L] >= 'a' && name[L] <= 'z') ||
+                     (name[L] >= '0' && name[L] <= '9') || name[L] == '=');
+                ok = ends_semi || !last_bad;
+            }
+            if (ok) {
+                out = cp_push(out, olen, ocap, e->cp1);
+                if (e->ncp == 2) out = cp_push(out, olen, ocap, e->cp2);
+                /* the suffix name[L..n-1] in original order == reverse($rest) */
+                for (long long k = L; k < (long long)n; k++)
+                    out = cp_push(out, olen, ocap, (unsigned char)name[k]);
+                return out;
+            }
+        }
+    }
+    out = cp_push(out, olen, ocap, 0x26);
+    for (long long k = 0; k < (long long)n; k++)
+        out = cp_push(out, olen, ocap, (unsigned char)name[k]);
+    return out;
+}
+
+static PerlValue *util_html_unesc_pv(PerlValue *v, int attr) {
+    long long n_in = 0;
+    unsigned char *s = (unsigned char *)util_dup_s(v, &n_in);
+    int dec_utf8 = (v != NULL) ? ((v->flags & PV_FLAG_UTF8) != 0) : 0;
+
+    /* decode the input to a code-point array (UTF-8 when wide, else bytes) */
+    long long *cp = NULL, ncp = 0, cap = 0;
+    if (s && n_in > 0) {
+        if (dec_utf8) {
+            const unsigned char *p = s, *pend = s + n_in;
+            while (p < pend) {
+                const unsigned char *q = p;
+                long long c = pu_utf8_decode(&q, pend);
+                cp = cp_push(cp, &ncp, &cap, (c < 0) ? 0xFFFD : c);
+                p = q;
+            }
+        } else {
+            for (long long i = 0; i < n_in; i++)
+                cp = cp_push(cp, &ncp, &cap, (unsigned char)s[i]);
+        }
+    }
+
+    long long *out = NULL, olen = 0, ocap = 0;
+    for (long long i = 0; i < ncp; i++) {
+        long long ch = cp[i];
+        if (ch != 0x26) { out = cp_push(out, &olen, &ocap, ch); continue; }
+        long long newi = i + 1;                 /* default: leave '&' as-is */
+        int matched = 0;                        /* did an entity consume it? */
+        if (i + 1 < ncp) {
+            long long k = i + 2;                 /* first char after '#' position */
+            if (cp[i + 1] == 0x23) {             /* numeric: &# ... ; */
+                long long val = -1, end = -1;
+                if (cp[k] >= '0' && cp[k] <= '9') {
+                    long long d = 0, cnt = 0, j = k;
+                    while (j < ncp && cnt < 7 && cp[j] >= '0' && cp[j] <= '9') {
+                        d = d * 10 + (cp[j] - '0'); j++; cnt++;
+                    }
+                    if (cnt >= 1 && j < ncp && cp[j] == ';') { val = d; end = j + 1; }
+                } else if (cp[k] == 'x') {       /* hex: &#x.. ; */
+                    long long d = 0, cnt = 0, j = k + 1;
+                    while (j < ncp && cnt < 6) {
+                        long long hv;
+                        char cj = (char)cp[j];
+                        if (cj >= '0' && cj <= '9') hv = cj - '0';
+                        else if (cj >= 'a' && cj <= 'f') hv = cj - 'a' + 10;
+                        else if (cj >= 'A' && cj <= 'F') hv = cj - 'A' + 10;
+                        else break;
+                        d = d * 16 + hv; j++; cnt++;
+                    }
+                    if (cnt >= 1 && j < ncp && cp[j] == ';') { val = d; end = j + 1; }
+                }
+                if (val >= 0) {
+                    long long c = val;
+                    if (c == 0 || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF))
+                        c = 0xFFFD;
+                    else { int r = c1_remap((int)c); if (r >= 0) c = r; }
+                    out = cp_push(out, &olen, &ocap, c);
+                    newi = end;
+                    matched = 1;
+                }
+            } else {                             /* named: \w+ ; or = */
+                long long j = i + 1;
+                while (j < ncp &&
+                       ((cp[j] >= 'A' && cp[j] <= 'Z') ||
+                        (cp[j] >= 'a' && cp[j] <= 'z') ||
+                        (cp[j] >= '0' && cp[j] <= '9') || cp[j] == '_'))
+                    j++;
+                long long namelen = j - (i + 1);
+                long long trail = 0;
+                if (j < ncp && (cp[j] == ';' || cp[j] == '=')) trail = 1;
+                if (namelen > 0) {
+                    char *nb = (char *)malloc((size_t)(namelen + trail) + 1);
+                    for (long long t = 0; t < namelen + trail; t++)
+                        nb[t] = (char)cp[i + 1 + t];
+                    nb[namelen + trail] = '\0';
+                    out = named_entity(nb, (size_t)(namelen + trail), attr,
+                                       out, &olen, &ocap);
+                    free(nb);
+                    newi = (i + 1) + namelen + trail;
+                    matched = 1;
+                }
+            }
+        }
+        if (!matched) {
+            /* perl leaves a non-entity '&' literal and advances one */
+            out = cp_push(out, &olen, &ocap, 0x26);
+            newi = i + 1;
+        }
+        i = newi - 1;
+    }
+
+    /* perl's print rule: UTF-8 flagged iff any output code point > 255. */
+    int wide = 0;
+    for (long long i = 0; i < olen; i++) if (out[i] > 255) wide = 1;
+    size_t need = (size_t)(olen > 0 ? olen : 1) * 4 + 4;
+    unsigned char *buf = (unsigned char *)malloc(need);
+    size_t o = 0;
+    for (long long i = 0; i < olen; i++) {
+        long long c = out[i];
+        if (wide) {
+            if (c < 0x80) buf[o++] = (unsigned char)c;
+            else if (c < 0x800) { buf[o++] = (unsigned char)(0xC0 | (c >> 6)); buf[o++] = (unsigned char)(0x80 | (c & 0x3F)); }
+            else if (c < 0x10000) { buf[o++] = (unsigned char)(0xE0 | (c >> 12)); buf[o++] = (unsigned char)(0x80 | ((c >> 6) & 0x3F)); buf[o++] = (unsigned char)(0x80 | (c & 0x3F)); }
+            else { buf[o++] = (unsigned char)(0xF0 | (c >> 18)); buf[o++] = (unsigned char)(0x80 | ((c >> 12) & 0x3F)); buf[o++] = (unsigned char)(0x80 | ((c >> 6) & 0x3F)); buf[o++] = (unsigned char)(0x80 | (c & 0x3F)); }
+        } else {
+            buf[o++] = (unsigned char)(c & 0xFF);
+        }
+    }
+    buf[o] = '\0';
+    PerlValue *r = perl_alloc_string_len((char *)buf, (long long)o);
+    if (wide) perl_pv_flag_utf8(r);
+    free(buf); free(out); free(cp); free(s);
+    return r;
+}
+
 /* perl_util_call(name, args) — Mojo::Util native dispatch. `name` is the
    bare function name (as emitted by codegen for an imported call) or a
    fully-qualified `Mojo::Util::name`; the module qualifier, if any, is
@@ -3564,6 +3779,8 @@ PerlValue *perl_util_call(const char *name, PerlArray *args) {
     if (strcmp(bare, "punycode_encode") == 0) return util_puny_encode_pv(a0);
     if (strcmp(bare, "gzip") == 0)            return util_gzip_pv(a0);
     if (strcmp(bare, "gunzip") == 0)          return util_gunzip_pv(a0);
+    if (strcmp(bare, "html_unescape") == 0)        return util_html_unesc_pv(a0, 0);
+    if (strcmp(bare, "html_attr_unescape") == 0)   return util_html_unesc_pv(a0, 1);
     /* Mojo::Util::encode/decode mirror Encode::encode/decode for the common
        UTF-8 case; delegate to the tested Encode core. */
     if (strcmp(bare, "encode") == 0)          return perl_encode_call("encode", args);

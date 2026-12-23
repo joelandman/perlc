@@ -11,7 +11,8 @@ rm -rf "$ROOT"
 mkdir -p "$ROOT/src"
 cp ./perlc "$ROOT/perlc"
 cp src/runtime.c src/runtime.h src/mini-gmp.c src/mini-gmp.h \
-   src/native_stdlib.c src/config_data.h src/native_constants.h \
+   src/native_stdlib.c src/html_entities.h src/config_data.h \
+   src/native_constants.h \
    "$ROOT/src/"
 PROG=/tmp/pt/d259_die.pl
 printf 'die "boom";\n' > "$PROG"

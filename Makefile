@@ -130,10 +130,10 @@ $(SRCDIR)/mini-gmp.o: $(SRCDIR)/mini-gmp.c $(SRCDIR)/mini-gmp.h
 $(SRCDIR)/mini-gmp_tsan.o: $(SRCDIR)/mini-gmp.c $(SRCDIR)/mini-gmp.h
 	$(CC) $(TSAN_CFLAGS) $(DEPFLAGS) -c -o $@ $<
 
-$(SRCDIR)/native_stdlib.o: $(SRCDIR)/native_stdlib.c $(SRCDIR)/runtime.h
+$(SRCDIR)/native_stdlib.o: $(SRCDIR)/native_stdlib.c $(SRCDIR)/runtime.h $(SRCDIR)/html_entities.h
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
 
-$(SRCDIR)/native_stdlib_tsan.o: $(SRCDIR)/native_stdlib.c $(SRCDIR)/runtime.h
+$(SRCDIR)/native_stdlib_tsan.o: $(SRCDIR)/native_stdlib.c $(SRCDIR)/runtime.h $(SRCDIR)/html_entities.h
 	$(CC) $(TSAN_CFLAGS) $(DEPFLAGS) -c -o $@ $<
 
 $(SRCDIR)/%.o: $(SRCDIR)/%.cpp
