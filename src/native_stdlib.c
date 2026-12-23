@@ -3365,6 +3365,121 @@ static PerlValue *util_puny_encode_pv(PerlValue *v) {
     return r;
 }
 
+/* ── Mojo::Util gzip / gunzip — zlib raw deflate (RFC 1952) ──────────────
+    Mojo::Util::gzip wraps IO::Compress::Gzip (default level == Z_DEFAULT
+    COMPRESSION, OS=03/Unix, XFL=00). perl's gzip body is a *raw* deflate
+    stream (no zlib wrapper), reproduced here with deflateInit2's negative
+    windowBits. Only the 4-byte mtime (bytes 4-7) is nondeterministic — it
+    is the current wall-clock time, exactly as in perl. gzip operates on the
+    string's raw bytes (wide input is UTF-8-decoded to bytes, matching perl's
+    "" . $str coercion). */
+#include <time.h>
+#include <zlib.h>
+
+static void util_put_le32(unsigned char *p, uLong v) {
+    p[0] = (unsigned char)(v & 0xff);
+    p[1] = (unsigned char)((v >> 8) & 0xff);
+    p[2] = (unsigned char)((v >> 16) & 0xff);
+    p[3] = (unsigned char)((v >> 24) & 0xff);
+}
+
+/* deflate-compress in/inlen into a heap buffer (caller frees); NULL on
+   failure. `*outlen` receives the compressed byte count. */
+static unsigned char *util_raw_deflate(const unsigned char *in, uLong inlen, uLong *outlen) {
+    z_stream zs; memset(&zs, 0, sizeof(zs));
+    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+        return NULL;
+    zs.next_in = (Bytef *)in; zs.avail_in = inlen;
+    size_t cap = compressBound(inlen);
+    unsigned char *buf = malloc(cap);
+    if (!buf) { deflateEnd(&zs); return NULL; }
+    zs.next_out = buf; zs.avail_out = cap;
+    int r = deflate(&zs, Z_FINISH);
+    if (r != Z_STREAM_END) { free(buf); deflateEnd(&zs); return NULL; }
+    *outlen = zs.total_out;
+    deflateEnd(&zs);
+    return buf;
+}
+
+static PerlValue *util_gzip_pv(PerlValue *v) {
+    long long n = 0;
+    char *dup = perl_to_string_dup_len(v, &n);
+    unsigned long crc;
+    unsigned char *def;
+    uLong dlen;
+    unsigned char hdr[10];
+    unsigned char *out;
+    PerlValue *r;
+    /* header: magic(2), method(1)=deflate, flags(1)=0, mtime(4 LE), XFL(1)=0, OS(1)=Unix */
+    memcpy(hdr, (const unsigned char[]){0x1f, 0x8b, 0x08, 0x00}, 4);
+    util_put_le32(hdr + 4, (uLong)time(NULL));
+    hdr[8] = 0x00; hdr[9] = 0x03;
+    def = util_raw_deflate((const unsigned char *)dup, (uLong)n, &dlen);
+    crc = crc32(0L, (const Bytef *)dup, (uLong)n);
+    if (!def) { free(dup); return perl_alloc_undef(); }
+    out = malloc((size_t)(10 + dlen + 8) + 1);
+    memcpy(out, hdr, 10);
+    memcpy(out + 10, def, dlen);
+    util_put_le32(out + 10 + dlen, crc);                       /* CRC-32 of input */
+    util_put_le32(out + 10 + dlen + 4, (uLong)(n & 0xffffffff));/* ISIZE mod 2^32 */
+    r = perl_alloc_string_len((char *)out, (long long)(10 + dlen + 8));
+    free(out); free(def); free(dup);
+    return r;
+}
+
+static PerlValue *util_gunzip_pv(PerlValue *v) {
+    long long n = 0;
+    char *dup = perl_to_string_dup_len(v, &n);
+    size_t off;
+    z_stream zs;
+    unsigned char *buf;
+    size_t cap;
+    int r;
+    uLong total;
+    PerlValue *res;
+    if (!dup || n < 10) return perl_alloc_undef();
+    if ((unsigned char)dup[0] != 0x1f || (unsigned char)dup[1] != 0x8b)
+        return perl_alloc_undef();
+    if ((unsigned char)dup[2] != 0x08)
+        return perl_alloc_undef();
+    /* skip any FNAME/FCOMMENT in the header (FLG bits 3/4) */
+    off = 10;
+    if ((unsigned char)dup[3] & 0x08) {
+        while (off < (size_t)n && dup[off] != 0) off++;
+        if (off >= (size_t)n) { free(dup); return perl_alloc_undef(); }
+        off++;
+    }
+    if ((unsigned char)dup[3] & 0x10) {
+        while (off < (size_t)n && dup[off] != 0) off++;
+        if (off >= (size_t)n) { free(dup); return perl_alloc_undef(); }
+        off++;
+    }
+    /* inflate the raw deflate body into a growing buffer. NOTE: after a
+       realloc the buffer may move, so zs.next_out is recomputed as
+       buf + zs.total_out on every iteration (never reset to buf[0], which
+       would overwrite the bytes already decoded); avail_out is the
+       remaining headroom. */
+    memset(&zs, 0, sizeof(zs));
+    if (inflateInit2(&zs, -15) != Z_OK) { free(dup); return perl_alloc_undef(); }
+    zs.next_in = (Bytef *)(dup + off); zs.avail_in = (uLong)(n - off);
+    cap = 256;
+    buf = malloc(cap);
+    for (;;) {
+        zs.next_out = (Bytef *)buf + zs.total_out;
+        zs.avail_out = (uInt)(cap - zs.total_out);
+        r = inflate(&zs, Z_NO_FLUSH);
+        if (r == Z_STREAM_END) break;
+        if (r != Z_OK && r != Z_BUF_ERROR) { free(buf); inflateEnd(&zs); free(dup); return perl_alloc_undef(); }
+        cap *= 2;
+        buf = realloc(buf, cap);
+    }
+    total = zs.total_out;
+    inflateEnd(&zs);
+    res = perl_alloc_string_len((char *)buf, (long long)total);
+    free(buf); free(dup);
+    return res;
+}
+
 static PerlValue *util_humanize_pv(PerlValue *v) {
     double size = perl_to_float(v);
     int neg = (size < 0);
@@ -3447,6 +3562,12 @@ PerlValue *perl_util_call(const char *name, PerlArray *args) {
     if (strcmp(bare, "secure_compare") == 0)  return util_secure_pv(a0, a1);
     if (strcmp(bare, "punycode_decode") == 0) return util_puny_decode_pv(a0);
     if (strcmp(bare, "punycode_encode") == 0) return util_puny_encode_pv(a0);
+    if (strcmp(bare, "gzip") == 0)            return util_gzip_pv(a0);
+    if (strcmp(bare, "gunzip") == 0)          return util_gunzip_pv(a0);
+    /* Mojo::Util::encode/decode mirror Encode::encode/decode for the common
+       UTF-8 case; delegate to the tested Encode core. */
+    if (strcmp(bare, "encode") == 0)          return perl_encode_call("encode", args);
+    if (strcmp(bare, "decode") == 0)          return perl_encode_call("decode", args);
 
     /* Aliases to Digest::SHA / MIME::Base64 / native helpers. */
     if (strcmp(bare, "md5_sum") == 0)         return nst_hex(nst_digest_bytes(EVP_md5(), args));

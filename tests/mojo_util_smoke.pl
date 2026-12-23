@@ -1,4 +1,4 @@
-use Mojo::Util qw(trim camelize decamelize slugify sha1_sum punycode_encode punycode_decode);
+use Mojo::Util qw(trim camelize decamelize slugify sha1_sum punycode_encode punycode_decode gzip gunzip encode decode);
 
 # trim
 print "trim<[", trim("\t foo bar \n"), "]\n";
@@ -20,3 +20,17 @@ print "sha1<[", sha1_sum("foo"), "]\n";
 print "pe<[", punycode_encode("hello"), "]\n";
 # decode producing Latin-1-only output (all code points <= 255)
 print "pd<[", punycode_decode("bcher-kva"), "]\n";
+
+# ---- gzip / gunzip ----
+# zero the mtime (bytes 4-7) so the revealed bytes compare deterministically.
+my $z = gzip("the quick brown fox");
+my @b = split //, $z;
+$b[4] = $b[5] = $b[6] = $b[7] = "\x00";
+print "gz<[", join(",", map { ord $_ } @b), "]\n";
+print "gzrt<", (gunzip($z) eq "the quick brown fox" ? "ok" : "FAIL"), "]\n";
+
+# ---- encode / decode ----
+my $e = encode("UTF-8", "caf\x{e}");
+my $d = decode("UTF-8", $e);
+print "enc<[", ($d eq "caf\x{e}" ? "ok" : "FAIL"), "]\n";
+print "enclen=", length($e), "\n";

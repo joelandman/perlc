@@ -118,3 +118,49 @@ print "pd5=", join(",", map { ord $_ } @pc_wide), "\n";
 # round trips (compare via eq / ord; wide revealed without printing).
 print "pd6=", (punycode_decode(punycode_encode($pc_cjk)) eq $pc_cjk ? "1" : "0"),
       " rtw=", (punycode_decode(punycode_encode("hello")) eq "hello" ? "1" : "0"), "\n";
+
+# ---- gzip / gunzip (zlib raw deflate, RFC 1952) ----
+# gzip stamps an mtime in bytes 4-7 (current wall-clock time), which is
+# nondeterministic across runs exactly as in perl; zero it before revealing
+# bytes so the perl-vs-perlc comparison is stable.
+sub gz_hex {
+    my $z = shift;
+    substr($z, 4, 4) = "\x00\x00\x00\x00";
+    return join(",", map { ord $_ } split //, $z);
+}
+my @gz_in = (
+    "Hello, World! " x 20,
+    "",
+    ("X" x 3000),
+    join("", map { chr($_) } 0..255),
+    ("the quick brown fox jumps over the lazy dog. " x 30),
+);
+for my $in (@gz_in) {
+    my $z  = gzip($in);
+    my $d  = gunzip($z);
+    print "gz1<", ($d eq $in ? "ok" : "FAIL"),
+          " in=", length($in), " out=", length($d), ">\n";
+    print "gz2=", gz_hex($z), "\n";
+}
+# a gzip with a stored FNAME (FLG bit 3) must still gunzip: perlc skips the
+# NUL-terminated name before inflating the deflate body.
+{
+    my $orig = gzip("FNAME test data");
+    my $with = "\x1f\x8b\x08\x08test\x00" . substr($orig, 7);
+    my $back = gunzip($with);
+    print "gz3<", ($back eq "FNAME test data" ? "ok" : "FAIL"), ">\n";
+}
+
+# ---- encode / decode (UTF-8 via the Encode core) ----
+# wide-only (all code points > 255); revealed via ord/split to avoid perl's
+# wide-char print warning that perlc does not emit.
+my $enc_utf8 = encode("UTF-8", "caf\x{e} \x{4e2d}\x{6587}");
+print "enc1 len=", length($enc_utf8), " bytes=",
+      join(",", map { ord $_ } split //, $enc_utf8), "\n";
+my $dec_utf8 = decode("UTF-8", $enc_utf8);
+print "enc2 eq=", ($dec_utf8 eq "caf\x{e} \x{4e2d}\x{6587}" ? "1" : "0"), "\n";
+# ASCII fast path (flag stays off; bytes are unchanged)
+my $ascii = "hello world 123";
+print "enc3 eq=", (encode("UTF-8", $ascii) eq $ascii ? "1" : "0"), "\n";
+print "enc4 eq=", (decode("UTF-8", $ascii) eq $ascii ? "1" : "0"), "\n";
+print "enc5 bytes=", join(",", map { ord $_ } split //, encode("UTF-8", "abc")), "\n";
