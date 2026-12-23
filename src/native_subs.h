@@ -194,5 +194,9 @@ static const PerlcNativeSubs perlc_native_subs[] = {
       "BAIL_OUT _carp _deep_check _dne _eq_array _eq_hash _equal_nonrefs _eval _format_stack _is_module_name _type _whoa can_ok cmp_ok diag done_testing eq_array eq_hash eq_set explain fail import_extra is is_deeply isa_ok isnt like new_ok note ok pass plan require_ok skip subtest todo_skip unlike use_ok",
       "ok use_ok require_ok is isnt like unlike is_deeply cmp_ok skip todo todo_skip pass fail eq_array eq_hash eq_set $TODO plan done_testing can_ok isa_ok new_ok diag note explain subtest BAIL_OUT",
       "" },
+    { "Sub::Util",
+      "prototype set_prototype set_subname subname",
+      "",
+      "" },
 };
 #endif

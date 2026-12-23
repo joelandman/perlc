@@ -1721,6 +1721,8 @@ RT("perl_clear_named_captures", voidTy);
     RT("perl_where",            av, pv);
     RT("perl_uri_escape",       pv, pv, pv);
     RT("perl_uri_escape_utf8",  pv, pv, pv);
+    /* Sub::Util */
+    RT("perl_set_subname",      pv, pv, pv);
     RT("perl_uri_unescape",     pv, pv);
     /* Test::More (native) */
     RT("perl_tm_set_plan",      voidTy, i64, i8p, i32);
@@ -25847,6 +25849,18 @@ Value *CodeGen::emitCall(const Node &n) {
     if (n.name == "uri_unescape" || n.name == "URI::Escape::uri_unescape") {
         Value *txt = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
         return callRT("perl_uri_unescape", {txt});
+    }
+    /* ── Sub::Util::set_subname (native) ── debug-name only: its 2nd
+       argument (a code ref) is returned unchanged, matching perl's
+       passthrough. Used by mojolicious Mojo::BaseUtil::monkey_patch. The
+       debug NAME is evaluated (for its side effects) then discarded, so an
+       owned name temporary is freed after the call. */
+    if (n.name == "set_subname" || n.name == "Sub::Util::set_subname") {
+        Value *nameArg = n.args.size() > 0 ? emitExpr(*n.args[0]) : perlUndef();
+        Value *codeArg = n.args.size() > 1 ? emitExpr(*n.args[1]) : perlUndef();
+        Value *r = callRT("perl_set_subname", {nameArg, codeArg});
+        freeIfOwned(nameArg);
+        return r;
     }
     /* ── File::Spec / File::Spec::Functions / File::Spec::Unix ──
        Method calls (File::Spec->catfile) are intercepted in the MethodCall

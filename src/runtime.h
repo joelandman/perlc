@@ -698,6 +698,9 @@ PerlValue *perl_digest_call(const char *name, PerlArray *args);
 PerlValue *perl_digest_method(PerlValue *obj, const char *method, PerlArray *args);
 void       perl_digest_free_pv(PerlValue *v);
 void       perl_digest_retain(PerlValue *v);
+/* Sub::Util::set_subname — debug name only; returns its 2nd arg (the code
+   ref) unchanged. */
+PerlValue *perl_set_subname(PerlValue *name, PerlValue *code);
 void       perl_autodie_enable(long long on);
 int        perl_autodie_enabled(void);
 PerlValue *perl_getopt_std(PerlValue *spec, PerlValue *dest, PerlArray *argv,

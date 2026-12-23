@@ -18,7 +18,7 @@ my @mods = qw(
     FindBin Symbol IPC::Open2 IPC::Open3 Socket MIME::Base64 Digest::MD5
     Digest::SHA Getopt::Std Text::ParseWords File::Compare File::stat
     MIME::QuotedPrint Text::Tabs File::Glob Fcntl Errno URI::Escape
-    Test::More
+    Test::More Sub::Util
 );
 
 sub cstr {

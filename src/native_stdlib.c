@@ -591,6 +591,19 @@ PerlValue *perl_digest_method(PerlValue *obj, const char *method, PerlArray *arg
     return perl_alloc_undef();
 }
 
+/* ── Sub::Util ──────────────────────────────────────────────────────────── */
+
+/* Sub::Util::set_subname(NAME, CODE): perl's set_subname stamps the given
+   debug name onto CODE and then returns CODE unchanged. perlc never observes
+   the debug name here, so this is the passthrough the mojolicious
+   Mojo::BaseUtil::monkey_patch idiom (*{...} = set_subname(...)) relies on:
+   ignore NAME and hand CODE back exactly as given (identity preserved — the
+   same PerlValue*, never cloned). */
+PerlValue *perl_set_subname(PerlValue *name, PerlValue *code) {
+    (void)name;
+    return code;
+}
+
 /* ── Socket ──────────────────────────────────────────────────────────────── */
 
 PerlValue *perl_socket_const(const char *name) {

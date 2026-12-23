@@ -9039,6 +9039,70 @@ PerlValue *perl_bless(PerlValue *ref, PerlValue *class_pv) {
     return ref;
 }
 
+/* Mojo::Base::new — bless a fresh hash from the constructor args.
+   Matches Mojo::Base::new (Mojo/Base.pm:141):
+     my $class = shift;
+     bless @_ ? @_ > 1 ? {@_} : {%{$_[0]}} : {}, ref $class || $class;
+       In perl_dispatch_method a CLASS method `Cat->new(...)` is delivered with
+    `obj` = the class name (a PERL_STRING = the invocant perl would `shift`)
+    and `args` = the ctor args only (no invocant element). So the class is
+    `obj`, and `args` is the empty / single-hashref / flat key/value list that
+    perl's `@_` holds after the shift. The remaining elements are the ctor
+    args, none, one hashref, or a flat key/value list, and the resulting
+    hash is blessed into the class name (ref $class == $class for a string
+    invocant). Registered for dispatch
+   wherever perl_isa_dfs_match(C, "Mojo::Base") holds (see perl_dispatch). */
+static PerlValue *perl_mojo_base_new(PerlValue *obj, PerlArray *args)
+{
+    PerlValue *target;
+    PerlHash *hv;
+    /* `ref $class || $class` — for a string invocant the class IS the string;
+       obj is the class for a class method `Cat->new`, args the ctor args */
+    const char *cls = (obj && obj->tag == PERL_STRING && obj->sval)
+                          ? perl_to_string(obj) : "";
+
+    if (args && args->len > 1) {
+        /* @_ > 1: flat key/value list {@_} (odd tail yields an undef-valued
+           key, matching perl's "odd number of elements" behaviour) */
+        hv = perl_hash_new();
+        /* real perl's {@_}: iterate pairs; an odd trailing key gets an
+           undef value. So the loop runs while i < len (not i+1 < len), and the
+           value is args[i+1] when it exists, else undef. */
+        for (int i = 0; i < args->len; i += 2) {
+            PerlValue *k = perl_clone(args->elems[i]);
+            PerlValue *v = (i + 1 < args->len) ? perl_clone(args->elems[i + 1])
+                                               : perl_alloc_undef();
+            perl_hash_set_sv(hv, k, v);
+            perl_free(k);
+            perl_free(v);
+        }
+    } else if (args && args->len == 1 && args->elems[0] &&
+               args->elems[0]->tag == PERL_REF_HASH && args->elems[0]->pval) {
+        /* exactly one ctor arg and it is a hashref: {%{$_[0]}} — a deep copy,
+           not a shared ref */
+        PerlHash *src = (PerlHash *)args->elems[0]->pval;
+        hv = perl_hash_new();
+        for (int b = 0; b < PERL_HASH_BUCKETS; b++) {
+            for (PerlHashEntry *e = src->buckets[b]; e; e = e->next) {
+                PerlValue *k = hash_key_pv(e);
+                perl_hash_set_sv(hv, k, perl_clone(e->val));
+                perl_free(k);
+            }
+        }
+    } else {
+        /* no ctor args -> {} */
+        hv = perl_hash_new();
+    }
+
+    target = pv_alloc();
+    target->tag = PERL_REF_HASH;
+    target->pval = hv;
+    PerlValue *clspv = perl_alloc_string(cls);
+    PerlValue *r = perl_bless(target, clspv);
+    perl_free(clspv);
+    return r;
+}
+
 /* ── inheritance (@ISA) ──────────────────────────────────────────────────── */
 
 typedef struct { char *child; char *parent; } IsaEntry;
@@ -10314,6 +10378,16 @@ PerlValue *perl_dispatch_method(PerlValue *obj, const char *method, PerlArray *a
         if (dg) return dg;
         PerlValue *w45 = perl_wave45_method(obj, method, args);
         if (w45) return w45;
+    }
+    /* Mojo::Base::new — any class whose @ISA tree includes Mojo::Base
+       inherits the base-class constructor: bless a fresh hash from the
+       ctor args (perl_mojo_base_new). Dispatched here, by ISA match, so
+       `SubClass->new(...)` reaches it the way it reaches a real inherited
+       method. Called as a class method, so obj is a PERL_STRING class name. */
+    if (obj && obj->tag == PERL_STRING && obj->sval &&
+        strcmp(method, "new") == 0 &&
+        perl_isa_dfs_match(obj->sval, "Mojo::Base", 0)) {
+        return perl_mojo_base_new(obj, args);
     }
     /* D97: Math::BigInt class methods — intercept before DBI/threads checks.
        `Math::BigInt->new(N)` and `Math::BigInt->config` are class methods

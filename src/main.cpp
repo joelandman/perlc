@@ -242,7 +242,7 @@ static bool installMissingModules(const std::vector<Token> &tokens,
 {
     static const std::set<std::string> PRAGMAS = {
         "strict","warnings","feature","parent","base","locale",
-        "Config",
+        "Config","Mojo::Base",
         "Exporter","Carp","POSIX","Scalar::Util",
         "List::Util","Data::Dumper","overload",
         "constant",
@@ -252,7 +252,7 @@ static bool installMissingModules(const std::vector<Token> &tokens,
         "Storable","JSON::PP","JSON","Cpanel::JSON::XS","Time::Piece","Time::Seconds",
         "Text::CSV","Text::CSV_PP","Text::CSV_XS","Hash::Util",
         "Try::Tiny","List::MoreUtils","Term::ANSIColor","Encode",
-        "Pod::Usage",
+        "Pod::Usage","Sub::Util",
         "FindBin","Symbol","IPC::Open2","IPC::Open3",
         "IO::Handle","IO::File","IO::Socket","IO::Socket::INET","IO::Socket::IP",
         "Socket","MIME::Base64","Digest::MD5","Digest::SHA",
@@ -332,6 +332,37 @@ static bool installMissingModules(const std::vector<Token> &tokens,
     std::cout << "All modules installed successfully to lib/\n";
     return true;
 }
+
+/* A module that defines its *own* import() owns its namespace: the
+   requested name is handled by that import(), not by @EXPORT/@EXPORT_OK,
+   so perlc must not reject it as "not exported" (this is exactly what
+   breaks Mojo::Base's -base/-strict/-signatures/base-class flags, which
+   are not @EXPORT names. A custom import is a `sub import` anywhere in
+   the file (even inside a BEGIN block), matching real Exporter's
+   "a module's own import() is authoritative". */
+static bool hasCustomImport(const std::vector<Token> &toks)
+{
+    for (size_t i = 0; i + 1 < toks.size(); i++)
+        if (toks[i].kind == TK::KW_SUB &&
+            toks[i + 1].kind == TK::IDENT &&
+            toks[i + 1].text == "import")
+            return true;
+    return false;
+}
+
+/* Per-module cache of hasCustomImport(): computed once per module name
+   per perlc invocation (zero-cost hash lookup thereafter), keyed by the
+   module name so the re-tokenize in the loaded-branch below doesn't
+   re-scan. */
+static std::set<std::string> g_hasCustomImport;
+
+ /* Packages that consumed `use Mojo::Base -base` (or a base-class flag):
+    they own Mojo::Base's `has`/`attr`, so the statement rewrite below turns
+    their `has 'x'` / `has 'x' => V` lines into compiled accessor subs. Set by
+    the Mojo::Base use-handler below; read by the has-rewrite at the tail of
+    inlineModules(). perlc cannot build a perl closure from runtime source, so
+    `has` must expand at compile time (see docs/mojo_metaprogramming_plan.md). */
+ static std::set<std::string> g_mojoBasePkgs;
 
 /* Scan module tokens for  our @EXPORT = qw(...)  and  our @EXPORT_OK = qw(...)
    — plus (D122) the older `use vars qw(@EXPORT_OK); @EXPORT_OK = qw(...)`
@@ -1231,6 +1262,208 @@ struct UseIfFolder {
    Also builds importMap (short → qualified) from @EXPORT and explicit import lists.
    Pragmas (strict/warnings/feature/parent/base/Exporter/Carp/POSIX/Scalar::Util etc)
    are handled or skipped.  Returns combined token list. */
+/* ── Mojo::Base `has` / `attr` compile-time expansion (mojolicious proof) ──────
+   perlc cannot build a perl closure from runtime source (see
+   docs/mojo_metaprogramming_plan.md), so `has`/`attr` — which in real perl
+   install a per-attribute accessor closure via Mojo::Base::attr → monkey_patch
+   — are expanded HERE, at compile time, into compiled accessor subs. The
+   accessors are placed where the `has` statement was (so they land in the
+   owning package's scope, exactly the way the parser would have placed a
+   hand-written `sub name { ... }`), and perlc already dispatches `$obj->name`
+   to the compiled `name` sub registered in the object's package.
+
+   The accessor bodies match Mojo::Base::attr's exact per-attr arms
+   (Mojo/Base.pm:52-90). Getter returns the stored value when @_ == 1; setter
+   stores shift and returns the invocant ($self), which is the fluent-chaining
+   contract (`$c->age(4)->name`). Three default flavours, mirroring attr's
+   `ref $value` / `defined $value` / neither arms:
+     * no default  -> return $self->{NAME} unless @_; ...
+     * constant    -> return exists ... ? ... : (... = DEFAULT) unless @_; ...
+     * code ref    -> same but ... = __mojo_default__NAME($self) if @_ == 1,
+                      with a separate `sub __mojo_default__NAME { <body> }`
+                      emitted alongside (the closure perl would have captured).
+*/
+
+/* Build the compiled accessor for ONE attribute NAME. If hasDefault and
+   isCodeDefault the accessor references a __mojo_default__NAME closure that the
+   caller emits separately. Re-lexes the generated source so the token stream
+   matches a hand-written sub exactly. */
+static std::vector<Token> makeMojoAccessor(const std::string &name,
+                                           const std::string &defaultExpr,
+                                           bool hasDefault,
+                                           bool isCodeDefault)
+{
+    std::string body;
+    if (isCodeDefault) {
+        body = "sub " + name + " { my $self = shift;"
+               " return exists $self->{" + name + "}"
+               " ? $self->{" + name + "}"
+               " : ($self->{" + name + "} = __mojo_default__" + name + "($self))"
+               " unless @_;"
+               " $self->{" + name + "} = shift; $self; }";
+    } else if (hasDefault) {
+        body = "sub " + name + " { my $self = shift;"
+               " return exists $self->{" + name + "}"
+               " ? $self->{" + name + "}"
+               " : ($self->{" + name + "} = " + defaultExpr + ")"
+               " unless @_;"
+               " $self->{" + name + "} = shift; $self; }";
+    } else {
+        body = "sub " + name + " { my $self = shift;"
+               " return $self->{" + name + "} unless @_;"
+               " $self->{" + name + "} = shift; $self; }";
+    }
+    std::vector<Token> toks = Lexer(body).tokenize();
+    if (!toks.empty() && toks.back().kind == TK::EOF_TOK) toks.pop_back();
+    return toks;
+}
+
+/* Rewrite all `has`/`attr` statements in g_mojoBasePkgs packages inside the
+   assembled token stream `result` (in place). For each recognized statement
+   the original tokens up to and including the terminating `;` are replaced by
+   the compiled accessor sub(s) from makeMojoAccessor(). Statements that cannot
+   be classified (unknown attr-name shape or unclassifiable default) are left
+   untouched, preserving pre-existing behaviour for out-of-scope cases. */
+static void rewriteMojoHas(std::vector<Token> &result)
+{
+    if (g_mojoBasePkgs.empty()) return;   /* nothing to do */
+
+    std::vector<Token> out;
+    out.reserve(result.size());
+    std::string pkg = "main";
+    size_t k = 0;
+    while (k < result.size()) {
+        Token &t = result[k];
+
+        if (t.kind == TK::KW_PACKAGE && k + 1 < result.size() &&
+            result[k + 1].kind == TK::IDENT) {
+            pkg = result[k + 1].text;
+            out.push_back(t);
+            out.push_back(result[k + 1]);
+            k += 2;
+            continue;
+        }
+
+        /* statement-start `has`/`attr` in a Mojo::Base package: the previous
+           emitted token is a statement separator (or we are at stream start).
+           This rejects e.g. `$obj->has` / a bareword-in-expression, where the
+           name is not an attribute declaration. */
+        bool stmtStart = out.empty() || out.back().kind == TK::SEMI ||
+                         out.back().kind == TK::LBRACE ||
+                         out.back().kind == TK::RBRACE;
+        if (stmtStart && t.kind == TK::IDENT &&
+            (t.text == "has" || t.text == "attr") &&
+            g_mojoBasePkgs.count(pkg) > 0) {
+
+            /* find the statement-terminating `;` at bracket depth 0, and any
+               top-level `=>` separating the attr-name(s) from the default. */
+            int depth = 0;
+            size_t semiIdx = result.size();
+            size_t arrowIdx = std::string::npos;
+            for (size_t p = k + 1; p < result.size(); p++) {
+                TK knd = result[p].kind;
+                if (knd == TK::LPAREN || knd == TK::LBRACE || knd == TK::LBRACKET) depth++;
+                else if (knd == TK::RPAREN || knd == TK::RBRACE || knd == TK::RBRACKET) depth--;
+                else if (knd == TK::SEMI && depth == 0) { semiIdx = p; break; }
+                else if (knd == TK::FATARROW && depth == 0) arrowIdx = p;
+            }
+            if (semiIdx == result.size()) { out.push_back(t); k++; continue; }
+
+            /* names span = [k+1, arrowIdx or semiIdx) */
+            size_t namesEnd = (arrowIdx != std::string::npos) ? arrowIdx : semiIdx;
+            size_t valStart = (arrowIdx != std::string::npos) ? arrowIdx + 1 : std::string::npos;
+
+            bool ok = false;
+            std::vector<std::string> names;
+            std::string defaultExpr;      /* non-empty only for a constant default */
+            bool hasDefault = false, isCodeDefault = false;
+
+            if (result[k + 1].kind == TK::LBRACKET) {
+                /* array-of-names: has ['a','b'] => V  -> one accessor each */
+                int d = 0;
+                for (size_t p = k + 1; p < semiIdx; p++) {
+                    TK knd = result[p].kind;
+                    if (knd == TK::LBRACKET || knd == TK::LPAREN || knd == TK::LBRACE) { d++; continue; }
+                    if (knd == TK::RBRACKET || knd == TK::RPAREN || knd == TK::RBRACE) { if (--d == 0) break; continue; }
+                    if (d == 0 && (result[p].kind == TK::STRING || result[p].kind == TK::IDENT)) {
+                        names.push_back(result[p].text);
+                    }
+                }
+                ok = !names.empty();
+            } else if (result[k + 1].kind == TK::STRING || result[k + 1].kind == TK::IDENT) {
+                /* single name: has 'name'  or  has name => V */
+                names.push_back(result[k + 1].text);
+                ok = true;
+            }
+
+            if (ok) {
+                if (valStart != std::string::npos && valStart < semiIdx) {
+                    TK vt = result[valStart].kind;
+                    if (vt == TK::INT || vt == TK::FLOAT) {
+                        hasDefault = true;
+                        defaultExpr = result[valStart].text;
+                    } else if (vt == TK::STRING) {
+                        /* reconstruct a quoted literal from the stored text
+                           (\x01 prefix marks the double-quoted form) */
+                        std::string s = result[valStart].text;
+                        bool dq = !s.empty() && s[0] == '\x01';
+                        if (dq) s = s.substr(1);
+                        std::string esc;
+                        for (char c : s) {
+                            if (c == '\\' || c == '"') esc += '\\';
+                            esc += c;
+                        }
+                        hasDefault = true;
+                        defaultExpr = std::string(dq ? "\"" : "'") + esc + (dq ? "\"" : "'");
+                    } else if (vt == TK::KW_SUB || vt == TK::BACKSLASH) {
+                        /* code-ref default: extract the following {...} block
+                           body and wrap it as `sub __mojo_default__NAME { body }` */
+                        size_t bodyStart = valStart + 1;
+                        if (bodyStart < semiIdx && result[bodyStart].kind == TK::LBRACE) {
+                            int d = 0;
+                            size_t bodyEnd = bodyStart;
+                            for (size_t p = bodyStart; p < semiIdx; p++) {
+                                TK knd = result[p].kind;
+                                if (knd == TK::LBRACE || knd == TK::LPAREN || knd == TK::LBRACKET) d++;
+                                else if (knd == TK::RBRACE || knd == TK::RPAREN || knd == TK::RBRACKET) { if (--d == 0) { bodyEnd = p; break; } }
+                            }
+                            std::string src = "sub __mojo_default__" + names.front() + " { ";
+                            for (size_t p = bodyStart + 1; p < bodyEnd; p++) src += result[p].text;
+                            src += " }";
+                            std::vector<Token> defToks = Lexer(src).tokenize();
+                            if (!defToks.empty() && defToks.back().kind == TK::EOF_TOK) defToks.pop_back();
+                            for (auto &tok : defToks) out.push_back(tok);
+                            out.push_back({TK::SEMI, ";", 0});
+                            isCodeDefault = true;
+                            hasDefault = true;
+                        }
+                    }
+                }
+                /* emit one accessor per name */
+                for (const std::string &nm : names) {
+                    std::vector<Token> acc = makeMojoAccessor(nm, defaultExpr,
+                                                              hasDefault, isCodeDefault);
+                    for (auto &tok : acc) out.push_back(tok);
+                    out.push_back({TK::SEMI, ";", 0});
+                }
+                k = semiIdx + 1;
+                continue;
+            }
+            /* unclassifiable: fall through, leave the original `has` token */
+        }
+
+        out.push_back(t);
+        k++;
+    }
+
+    result = std::move(out);
+}
+
+
+/* Inline `use Module` by prepending module tokens.
+    Also builds importMap (short → qualified) from @EXPORT and explicit import lists.
+    Pragmas (strict/warnings/feature/parent/base/Exporter/Carp/POSIX/Scalar::Util etc)
+    are handled or skipped.  Returns combined token list. */
 static std::vector<Token> inlineModules(
          std::vector<Token> tokens,
          const std::string &baseDir,
@@ -1253,6 +1486,7 @@ static std::vector<Token> inlineModules(
     static const std::set<std::string> PRAGMAS = {
         "strict","warnings","feature","parent","base","integer","utf8",
         "vars","locale","Config",
+        "Mojo::Base",
         "Exporter","Carp","POSIX","Scalar::Util",
         "List::Util","Data::Dumper","overload",
         "Math::BigInt","Math::BigInt::GMP","Math::BigFloat",
@@ -1266,7 +1500,7 @@ static std::vector<Token> inlineModules(
         "Storable","JSON::PP","JSON","Cpanel::JSON::XS","Time::Piece","Time::Seconds",
         "Text::CSV","Text::CSV_PP","Text::CSV_XS","Hash::Util",
         "Try::Tiny","List::MoreUtils","Term::ANSIColor","Encode",
-        "Pod::Usage",
+        "Pod::Usage","Sub::Util",
         "FindBin","Symbol","IPC::Open2","IPC::Open3",
         "IO::Handle","IO::File","IO::Socket","IO::Socket::INET","IO::Socket::IP",
         "Socket","MIME::Base64","Digest::MD5","Digest::SHA",
@@ -2477,6 +2711,53 @@ static std::vector<Token> inlineModules(
             }
         }
 
+        /* Mojo::Base — a native minimal base class. perlc must NOT inline the
+           real Mojo/Base.pm: its `state %weak_names`, `use mro`,
+           `use constant ROLES => eval {...}`, and Role::Tiny/Future meta all
+           run at runtime. Instead recognise `use Mojo::Base ARGS` here: push the
+           base class onto the caller's @ISA via a synthetic `our @ISA = (...)`
+           (emitted to modTokens, so it runs at runtime before the caller's
+           body — the same mechanism the `base`/`parent` handler above uses,
+           because `tokens` here is logically const and cannot be spliced at
+           the use site) so `SubClass->new` dispatches to the native
+           Mojo::Base::new through perl_isa_dfs_match; and mark the caller as
+           owning Mojo::Base's `has` so the tail-of-inlineModules rewrite turns
+           `has 'x';` into a compiled accessor. Real perl's -strict/-warnings/
+           -utf8/-feature are perlc defaults; -role/-async_await/-signatures are
+           out of scope and treated as no-ops. */
+        if (modName == "Mojo::Base") {
+            bool installsHas = false;
+            std::string baseClass;
+            for (auto &raw : explicitImports) {
+                std::string f = raw;
+                if (!f.empty() && f[0] == '\x01') f = f.substr(1);
+                if (f == "-base" || f == "base") {
+                    installsHas = true;
+                } else if (!f.empty() && f[0] != '-' && f[0] != ':') {
+                    /* a bare base-class name: use Mojo::Base 'SomeClass' */
+                    baseClass = f;
+                    installsHas = true;
+                }
+            }
+            if (installsHas) {
+                std::string base = baseClass.empty() ? std::string("Mojo::Base") : baseClass;
+                g_mojoBasePkgs.insert(currentPackage);
+                /* emit: package <caller>; our @ISA = ('base');  (runs at runtime) */
+                modTokens.push_back({TK::KW_PACKAGE, "package", 0});
+                modTokens.push_back({TK::IDENT, currentPackage, 0});
+                modTokens.push_back({TK::SEMI, ";", 0});
+                modTokens.push_back({TK::KW_OUR, "our", 0});
+                modTokens.push_back({TK::ARRAY, "@", 0});
+                modTokens.push_back({TK::IDENT, "ISA", 0});
+                modTokens.push_back({TK::ASSIGN, "=", 0});
+                modTokens.push_back({TK::LPAREN, "(", 0});
+                modTokens.push_back({TK::STRING, base, 0});
+                modTokens.push_back({TK::RPAREN, ")", 0});
+                modTokens.push_back({TK::SEMI, ";", 0});
+            }
+            continue;
+        }
+
         if (PRAGMAS.count(modName)) continue;
 
         /* convert Foo::Bar → Foo/Bar.pm */
@@ -2524,8 +2805,17 @@ static std::vector<Token> inlineModules(
                     /* D128: transient tokens for export scanning only —
                        never reach the parser, so the file tag is harmless
                        either way. */
-                    auto exports =
-                        scanExports(Lexer(readFile(fullPath), fullPath).tokenize());
+                    /* custom import(): the module owns its namespace,
+                       so accept the request without validating it
+                       against @EXPORT (see hasCustomImport). */
+                    auto modToks2 =
+                        Lexer(readFile(fullPath), fullPath).tokenize();
+                    auto exports = scanExports(modToks2);
+                    bool customImport =
+                        g_hasCustomImport.insert(modName).second
+                            ? hasCustomImport(modToks2)
+                            : (g_hasCustomImport.count(modName) != 0);
+
                     auto exportedElsewhere = [&](const std::string &name) {
                         for (auto &tag : {"EXPORT", "EXPORT_OK"}) {
                             auto it = exports.find(tag);
@@ -2543,7 +2833,7 @@ static std::vector<Token> inlineModules(
                            Only a bogus *literal* bareword import is rejected,
                            matching real Exporter's "NAME is not exported". */
                         if (!name.empty() && name[0] == ':') continue;
-                        if (!exportedElsewhere(name) && !constMap->count(name)) {
+                        if (!customImport && !exportedElsewhere(name) && !constMap->count(name)) {
                             throw std::runtime_error("\"" + name + "\" is not exported by the " +
                                                       modName + " module");
                         }
@@ -2584,6 +2874,13 @@ static std::vector<Token> inlineModules(
 
             /* build import map from @EXPORT / explicit list */
             auto exports = scanExports(modToks);
+            /* custom import(): the module owns its namespace, so
+               accept requested names without @EXPORT validation. */
+            bool customImport =
+                g_hasCustomImport.insert(modName).second
+                    ? hasCustomImport(modToks)
+                    : (g_hasCustomImport.count(modName) != 0);
+
             std::vector<std::string> importList;
             /* Exporter mechanism phase 1b: `:tag` / `:all` import specs.
                Real Perl expands them through Exporter's import() using the
@@ -2721,7 +3018,7 @@ static std::vector<Token> inlineModules(
                     return false;
                 };
                 for (auto &name : effectiveImports) {
-                    if (!exportedElsewhere(name) && !constMap->count(name)) {
+                    if (!customImport && !exportedElsewhere(name) && !constMap->count(name)) {
                         throw std::runtime_error("\"" + name + "\" is not exported by the " +
                                                   modName + " module");
                     }
@@ -2770,6 +3067,15 @@ static std::vector<Token> inlineModules(
     result.push_back({TK::IDENT,      "main",    0});
     result.push_back({TK::SEMI,       ";",       0});
     result.insert(result.end(), tokens.begin(), tokens.end());
+
+    /* Mojo::Base: expand every `has`/`attr` statement in a Mojo::Base
+       package into its compiled accessor sub(s) (see rewriteMojoHas). All
+       packages that consumed `use Mojo::Base` are recorded in the global
+       g_mojoBasePkgs by the use-handler above, so one pass over the fully
+       assembled stream — main-script `has` tokens (now in `tokens`) and any
+       inlined module bodies (in `modTokens`) — covers them all. */
+    rewriteMojoHas(result);
+
     return result;
 }
 
