@@ -1175,8 +1175,39 @@ NodePtr Parser::parseStmtInner() {
                 toks_.insert(toks_.begin() + pos_, {semi, sig, nm});
             }
         }
-        if (match(TK::ASSIGN))
+        if (match(TK::ASSIGN)) {
+            /* Chained `local`: `local $SIG{A} = local $SIG{B} = sub {...}`.
+               The RHS is itself a `local` statement. Real Perl evaluates it
+               (saving/restoring the inner target and assigning the value)
+               and yields that assigned value, which the outer local then
+               saves/restores under its own target. Emit the inner local as a
+               preceding statement (so its save/restore runs) and give the
+               outer local a read-back of the inner target as its RHS value,
+               both inside a FlatBlock so the inner runs first — matching
+               Perl's right-to-left evaluation. The RHS is only a `local` when
+               a declarator (`$`/`@`/`%`/`*`/`(`) follows it. */
+            TK k1 = peek(1).kind;
+            if (check(TK::KW_LOCAL) &&
+                (k1 == TK::SCALAR || k1 == TK::ARRAY || k1 == TK::HASH ||
+                 k1 == TK::STAR || k1 == TK::LPAREN)) {
+                NodePtr inner = parseStmt();
+                if (inner && (inner->kind == NK::LocalStmt ||
+                              inner->kind == NK::LocalArray ||
+                              inner->kind == NK::LocalHash ||
+                              inner->kind == NK::LocalGlob)) {
+                    NodePtr value = stmtValueExpr(*inner, line);
+                    if (value) {
+                        n->left = std::move(value);
+                        auto fb = std::make_unique<Node>();
+                        fb->kind = NK::FlatBlock; fb->line = line;
+                        fb->args.push_back(std::move(inner));
+                        fb->args.push_back(std::move(n));
+                        return parseModifier(std::move(fb), line);
+                    }
+                }
+            }
             n->left = parseLowNot();
+        }
         return parseModifier(std::move(n), line);
     }
     if (check(TK::KW_IF))      return parseIf();
@@ -2858,7 +2889,7 @@ NodePtr Parser::parseNamedUnaryArg(bool parens, int line) {
                  k == TK::SEMI || k == TK::COMMA || k == TK::FATARROW ||
                  k == TK::EOF_TOK || k == TK::QUESTION || k == TK::COLON ||
                  k == TK::KW_OR || k == TK::KW_AND || k == TK::AND || k == TK::OR ||
-                 k == TK::DEFINED_OR || k == TK::EQ || k == TK::NE ||
+                 k == TK::OR2 || k == TK::AND2 || k == TK::DEFINED_OR || k == TK::EQ || k == TK::NE ||
                  k == TK::LT || k == TK::GT || k == TK::LE || k == TK::GE ||
                  k == TK::SPACESHIP || (k == TK::IDENT && isCmpOpWord(cur().text)) ||
                  isModifier());
@@ -5238,7 +5269,8 @@ NodePtr Parser::parsePrimary() {
         if (rnx == TK::RBRACE || rnx == TK::SEMI || rnx == TK::RPAREN ||
             rnx == TK::COMMA || rnx == TK::EOF_TOK ||
             rnx == TK::KW_AND || rnx == TK::KW_OR ||
-            rnx == TK::AND || rnx == TK::OR || rnx == TK::DEFINED_OR ||
+            rnx == TK::AND || rnx == TK::OR || rnx == TK::OR2 ||
+             rnx == TK::AND2 || rnx == TK::DEFINED_OR ||
             rnx == TK::QUESTION) {
             auto n = std::make_unique<Node>(); n->kind = NK::RefFunc;
             n->left = makeScalar("_", line); n->line = line;
@@ -5439,6 +5471,33 @@ NodePtr Parser::parsePrimary() {
             auto n = std::make_unique<Node>(); n->kind = NK::DeleteFunc;
             n->line = line; n->sval = "glob_del";
             n->left = std::move(e);
+            if (hasParen) consume(TK::RPAREN, ")");
+            return n;
+        }
+        /* $^X{key} / $^X[idx] — control scalar with a subscript. The lexer
+           folds "$^H" into a single SCALAR token whose text is "^H", so the
+           base is that token itself (there is no separate "$" here). Parse it
+           as the base variable name and handle the following {key} / [idx] /
+           ->{key} exactly like the plain $h{key} path below. Found via re.pm's
+           `delete $^H{regcomp}` (was misparsed as a symbolic ${...} delete). */
+        if (check(TK::SCALAR) && !cur().text.empty() && cur().text[0] == '^') {
+            std::string nm = cur().text; advance();
+            auto n = std::make_unique<Node>(); n->kind = NK::DeleteFunc;
+            n->name = nm; n->line = line;
+            if (check(TK::ARROW)) {
+                auto base = makeScalar(nm, line);
+                n->left = parseSubscript(std::move(base), line);
+                n->sval = "expr"; n->name = "";
+            } else if (check(TK::LBRACKET)) {
+                advance();
+                n->left = parseExpr();
+                consume(TK::RBRACKET, "]");
+                n->sval = "array";
+            } else {
+                consume(TK::LBRACE, "{");
+                n->left = parseHashKeySingle();
+                consume(TK::RBRACE, "}");
+            }
             if (hasParen) consume(TK::RPAREN, ")");
             return n;
         }
@@ -5829,7 +5888,7 @@ NodePtr Parser::parsePrimary() {
     }
 
     /* open([my] $fh, mode, filename) or open(FH, ...) bare typeglob */
-    if (check(TK::KW_OPEN)) {
+    if (check(TK::KW_OPEN) || (check(TK::IDENT) && cur().text == "CORE::open")) {
         advance();
         bool hasParen = match(TK::LPAREN);
         bool isMy = match(TK::KW_MY);

@@ -1346,6 +1346,12 @@ std::vector<Token> Lexer::tokenize() {
                     case TK::IDENT: case TK::RPAREN: case TK::RBRACKET:
                     case TK::RBRACE:   /* } // default — hash/block result */
                     case TK::KW_UNDEF: /* undef // default */
+                    case TK::KW_SHIFT: case TK::KW_POP: /* shift // 0, pop // 0
+                        real Perl treats `//` after a bareword value like shift/pop as
+                        defined-or (deparse: `shift @ARGV // 0`), not a regex bind — a
+                        bare `/.../` after shift is division too. */
+                    case TK::READLINE: /* <$fh> // '' — readline result is a value,
+                        so `//` after it is defined-or, not an empty regex bind. */
                     case TK::PLUS_PLUS: case TK::MINUS_MINUS:
                         return true;
                     default: return false;
