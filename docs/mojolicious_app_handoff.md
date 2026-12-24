@@ -147,3 +147,78 @@ undefined case (same as a parenthesized call).
 - `src/runtime.c:9807` (`perl_bareword_or_call`), `src/runtime.c:9827`
   (`perl_call_named_sub_checked`).
 - `src/main.cpp:240` (`installMissingModules`, the `-pm` path).
+
+---
+
+## 10. Runtime findings (2026-12-24) — what blocks the app from RUNNING
+
+Compile ≠ operational. The app compiles at `-O0/-O2/-O3` but **fails the
+moment it runs**:
+
+```
+$ ./app_bin
+Undefined subroutine &main::get called at app.pl line 105.
+```
+
+### 10.1 Root cause (decisively verified)
+
+**perlc does not execute a module's custom `import()` body for `use Module`.**
+It inlines the `.pm` source but skips the `import()` call. Verified with a
+minimal module whose `import` dies with a marker:
+
+```perl
+# testmod/MyMod.pm
+package MyMod;
+sub import { die "MARKER: import WAS CALLED\n"; }
+1;
+# usemod.pl
+use MyMod;
+print "after use\n";
+```
+perlc output: `after use` (exit 0) — the marker `die` never fired, so
+`import()` was **not** called.
+
+`Mojolicious::Lite::import()` is where the *entire* app bootstrap happens
+(`Lite.pm:9-40`): it creates `$app`, sets `$app->routes`, and
+`monkey_patch`es every route verb (`get/post/put/...`) into the caller. With
+`import()` skipped, none of those subs exist, so the first route verb
+(`get '/pipeline'`) dies.
+
+Note the distinction: perlc *has* the machinery to register a
+runtime-created sub once it happens — `perl_glob_assign` /
+`perl_glob_assign_sv` (`runtime.c:10094`/`10138`) → `dyn_sub_install_one` →
+`perl_register_method`, and `monkey_patch`'s `*{"$class::$_"} = set_subname(...)`
+shape was verified working in isolation (`/tmp/glob_reg.pl`: both a direct
+`*{$name} = $code` and the hash/`set_subname` form register and call). The
+missing piece is that **nothing ever calls `import()`** to run that code.
+
+### 10.2 Existing plan this matches
+
+`docs/mojo_metaprogramming_plan.md` (already in-tree) scopes this exact
+effort: the HttpArena mojolicious entry compiles the **entire Mojolicious
+9.x framework — 112 `.pm` files, 130 distinct modules, 37 native-covered,
+93 uncovered**. It lays out Feature 2 (custom-import validation bypass),
+3a (`set_subname` — now landed, `native_stdlib.c:624`), and 3b
+(`Mojo::Base` import hook). Feature 2's *validation bypass* is what lets the
+app COMPILE (`-signatures` etc. accepted); it does **not** call `import()`.
+
+### 10.3 What is needed to make it operational
+
+1. **Execute the module import chain.** Either run a custom `import()` for
+   `use Module` at the right point, or special-case the Mojolicious::Lite
+   bootstrap. This is the central, currently-missing piece.
+2. **The rest of the Mojo runtime must then function.** The app reaches for:
+   `Mojo::IOLoop->timer` (async `/delay`), `Mojo::Server::Prefork`
+   (preforking manager + fork), `Mojo::JSON` (`decode_json`, JSON render),
+   `$c->render` (text/json/data/bin + gzip/format negotiation),
+   `$c->req->url->query->pairs` / `->body` / `->method`, `$c->stash`,
+   `$c->render_later`, `app->log->level`, and an optional TLS listener.
+   Whether these "just work" once bootstrapped (they are inlined `.pm`s) or
+   hit further gaps (method dispatch on Mojo objects, event loop, fork, TLS)
+   is not yet known — only the first gap (`import()`) has been confirmed.
+
+### 10.4 Assessment
+
+This is a **multi-session framework-port effort**, not a one-line fix. The
+compile side is done; the runtime side (import execution + the Mojo stack)
+is the remaining work, and it is tracked by `docs/mojo_metaprogramming_plan.md`.
