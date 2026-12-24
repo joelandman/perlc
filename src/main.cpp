@@ -75,6 +75,26 @@ static std::string readFile(const std::string &path) {
    added `use lib` / earliest -I wins). */
 static std::vector<std::string> g_extraLibDirs;
 
+/* --debug: compile-time module-load tracing to stderr. Set by the --debug
+   flag; read by traceModuleLoad() at each point where a .pm file is located
+   and inlined (use / require / use-base). Gives the dependency tree a build
+   actually walked, which is the first thing to check when a compiled binary
+   misbehaves or a module never shows up. */
+static bool g_traceModules = false;
+
+/* Print one module-load trace line to stderr when --debug is on. `kind` is
+   the trigger (use / require / base); `path` is the resolved .pm file (empty
+   for a not-found); `outcome` describes what happened ("inlined", "not
+   found", ...). Empty path/outcome are omitted. */
+static void traceModuleLoad(const char *kind, const std::string &modName,
+                            const std::string &path, const char *outcome) {
+    if (!g_traceModules) return;
+    std::cerr << "[perlc:module] " << kind << ' ' << modName;
+    if (!path.empty()) std::cerr << " -> " << path;
+    if (outcome && outcome[0]) std::cerr << " (" << outcome << ')';
+    std::cerr << '\n';
+}
+
 /* D261: compile-time use/require searches the same host @INC tail as
    runtime require (D254). -I, PERL5LIB, script dir, and lib/ stay in
    front. Empty vendor* values are skipped. */
@@ -1789,6 +1809,7 @@ static std::vector<Token> inlineModules(
             auto tryInlineFile = [&](const std::string &fullPath) -> bool {
                 if (access(fullPath.c_str(), R_OK) != 0) return false;
                 loaded.insert(modName);
+                traceModuleLoad("require", modName, fullPath, "inlining");
                 std::string src = readFile(fullPath);
                 /* D128: the module's resolved fullPath is registered and
                    stamped onto its tokens so a parse error inside an
@@ -2651,6 +2672,7 @@ static std::vector<Token> inlineModules(
                         std::string fullPath = dir + "/" + basePath;
                         if (access(fullPath.c_str(), R_OK) != 0) continue;
                         loaded.insert(base);
+                        traceModuleLoad("base", base, fullPath, "inlining");
                         std::string src = readFile(fullPath);
                         Lexer modLexer(src, fullPath);
                         auto modToks = modLexer.tokenize();
@@ -2853,6 +2875,7 @@ static std::vector<Token> inlineModules(
             moduleFileFound = true;
 
             loaded.insert(modName);
+            traceModuleLoad("use", modName, fullPath, "inlining");
             std::string src = readFile(fullPath);
             /* D128: tag this module's tokens with its own file name — see
                the `require` handler above (tryInlineFile) for why. */
@@ -3047,6 +3070,7 @@ static std::vector<Token> inlineModules(
            accepted-but-not-fully-modeled rather than risking false
            positives on pragma-shaped names this pass doesn't know about. */
         if (!moduleFileFound && modName.find("::") != std::string::npos) {
+            traceModuleLoad("use", modName, "", "not found");
             std::string incList;
             for (auto &d : searchDirs) incList += (incList.empty() ? "" : " ") + d;
             throw std::runtime_error("Can't locate " + modPath +
@@ -3112,6 +3136,7 @@ static void usage(const char *prog) {
               << "              every level\n"
               << "  -v          Verbose\n"
               << "  -pm         Download and install missing Perl modules via cpanm\n"
+              << "  --debug     Trace module loads to stderr (which .pm files are inlined)\n"
               << "  -I<dir>     Add <dir> to the module search path (also: PERL5LIB, use lib)\n"
               << "  -g          Generate debugging symbols\n"
               << "  -flto       Force the LTO link (runtime as cached -O2 bitcode so hot leaf\n"
@@ -3167,6 +3192,7 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(argv[i], "-v"))        verbose = true;
         else if (!strcmp(argv[i], "-pm"))       installPM = true;
+        else if (!strcmp(argv[i], "--debug"))   g_traceModules = true;
         else if (!strcmp(argv[i], "-flto") || strcmp(argv[i], "-flto=full") == 0 ||
                  strcmp(argv[i], "-flto=thin") == 0)
             setenv("PERLC_LTO", strcmp(argv[i], "-flto=thin") == 0 ? "thin" : "1", 1);
