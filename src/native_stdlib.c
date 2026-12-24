@@ -2822,7 +2822,12 @@ static PerlValue *util_unindent_pv(PerlValue *v) {
 static PerlValue *util_quote_pv(PerlValue *v) {
     long long n = 0;
     char *s = util_dup_s(v, &n);
-    size_t need = (size_t)n + 3;
+    /* Worst case every input char is '"' or '\\' and needs a doubled
+       backslash, so the content is at most 2*n bytes; plus the two
+       surrounding quotes and the NUL terminator.  The old "(n+3)" only
+       allowed a single escape and wrote the terminator (and sometimes the
+       escaped char) one past the buffer — a heap-buffer-overflow. */
+    size_t need = (size_t)n * 2 + 3;
     char *out = malloc(need);
     size_t o = 0;
     out[o++] = '"';

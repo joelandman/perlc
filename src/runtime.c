@@ -14459,10 +14459,13 @@ PerlValue *perl_chr_val(PerlValue *v) {
     long long n = perl_to_int(v);
     if (n < 0) n = 0;
     if (n > 0x10FFFF) n = 0xFFFD; /* replacement char */
-    unsigned char buf[4];
+    /* D90: real Perl - chr(0..255) is a single raw byte (no UTF8 flag);
+       chr(>255) is a Unicode character (UTF-8 encoded, SvUTF8 on).  The
+       buffer must hold a 4-byte UTF-8 sequence PLUS the NUL terminator, so
+       5 bytes: the old "buf[4]" wrote buf[4] when utf8_encode() returned 4
+       (e.g. chr(0x1F600)) - a 1-byte stack-buffer-overflow caught at -O2. */
+    unsigned char buf[5];
     int len;
-    /* D90: real Perl — chr(0..255) is a single raw byte (no UTF8 flag);
-       chr(>255) is a Unicode character (UTF-8 encoded, SvUTF8 on). */
     if (n <= 255) {
         buf[0] = (unsigned char)n;
         len = 1;
