@@ -27109,22 +27109,18 @@ Value *CodeGen::emitCall(const Node &n) {
         return callRT("perl_bareword_or_call",
                       {nameStr, qualStr, ctxVal, fileStr, lineVal});
     }
-    /* A bareword call whose FIRST argument is a bare literal (string/int/float) —
-       `foo "s"`, `foo 5` — is a compile error in real Perl (unparenthesized
-       bareword can't take a bare literal; needs parens). A bareword call with a
-       non-literal first arg (scalar, hash, arrayref, expr — e.g. `readonly $x`)
-       is a valid call to a possibly-undefined sub, deferred to runtime (D113).
-       Perl 5.44 has no readonly feature, so `readonly $$value` in IO::Compress
-       must COMPILE, not error. Args after the first are always fine, so only the
-       first arg decides. The empty-args and probe arms must keep throwing:
-       `print WORD;` (D155) and the bareword-fh probe rely on THIS throw to fall
-       back to the bareword filehandle form. */
-    bool literalFirstArg =
-        !n.args.empty() && n.args[0] &&
-        (n.args[0]->kind == NK::StringLit ||
-         n.args[0]->kind == NK::IntLit ||
-         n.args[0]->kind == NK::FloatLit);
-    if (n.ival == 1 && (n.args.empty() || literalFirstArg || inBareFhProbe_)) {
+    /* The empty-args and probe arms must keep throwing: `print WORD;`
+        (D155) and the bareword-fh probe (D153/D155) rely on THIS throw to
+        fall back to treating WORD as a bareword filehandle. A bareword call
+        whose FIRST argument is a bare literal (`foo "s"`, `foo 5`) is NOT a
+        compile error when the bareword resolves to a *defined* sub at
+        runtime — the literal-first-arg shape is legal for e.g. Mojolicious
+        route verbs `get '/x' => sub {...}` where `get` is created by
+        monkey_patch and perlc cannot know it at compile time. So, exactly
+        like the non-literal first-arg path above (D113), perlc defers the
+        defined-check to the perl_call_named_sub_checked dispatch below. Only
+        the probe's inBareFhProbe_ arm still needs to throw. */
+    if (n.ival == 1 && inBareFhProbe_) {
         throw std::runtime_error(
              "String found where operator expected (Do you need to predeclare \"" +
                  n.name + "\"?) at " + curFile() + " line " +
