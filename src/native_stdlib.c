@@ -27,6 +27,8 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <dlfcn.h>
+#include <zlib.h>   /* Compress::Raw::Zlib native XS layer (also used by the
+                       Mojo::Util gzip section further down; header-guarded) */
 
 #define PV_FLAG_AUTOFLUSH (1u << 25)
 
@@ -624,6 +626,40 @@ PerlValue *perl_digest_method(PerlValue *obj, const char *method, PerlArray *arg
 PerlValue *perl_set_subname(PerlValue *name, PerlValue *code) {
     (void)name;
     return code;
+}
+
+/* ── Mojo::Util monkey_patch ───────────────────────────────────────────────
+   monkey_patch($class, name => $sub, ...) installs each $sub into
+   "${class}::${name}" via perl_glob_assign (the latest-wins dyn_sub table +
+   method table) — exactly what Mojo::BaseUtil::monkey_patch does in perl.
+   Mojo::Util is a native module, so the monkey_patch it re-exports (real
+   Mojo::Util imports it from Mojo::BaseUtil) has no inlined body; the
+   importMap'd Mojo::Util::monkey_patch call dispatches here. Args arrive as
+   one flat list: [class, name1, sub1, name2, sub2, ...]. */
+PerlValue *perl_monkey_patch(PerlArray *args) {
+    if (!args) return perl_alloc_undef();
+    long long n = perl_array_len_i64(args);
+    if (n < 1) return perl_alloc_undef();
+    PerlValue *classv = perl_array_get(args, 0);
+    char *cls = classv ? perl_to_string_dup(classv) : NULL;
+    if (!cls) return perl_alloc_undef();
+    for (long long i = 1; i + 1 < n; i += 2) {
+        PerlValue *namev = perl_array_get(args, i);
+        PerlValue *subv  = perl_array_get(args, i + 1);
+        char *nm = namev ? perl_to_string_dup(namev) : NULL;
+        if (nm) {
+            size_t flen = strlen(cls) + 2 + strlen(nm) + 1;
+            char *fullname = (char *)malloc(flen);
+            if (fullname) {
+                snprintf(fullname, flen, "%s::%s", cls, nm);
+                perl_glob_assign(fullname, subv);
+                free(fullname);
+            }
+            free(nm);
+        }
+    }
+    free(cls);
+    return perl_alloc_undef();
 }
 
 /* ── Socket ──────────────────────────────────────────────────────────────── */
@@ -2494,11 +2530,27 @@ static PerlValue *nst_encoding_get_locale_encoding(PerlArray *args) {
     return ret;
 }
 
+/* Compress::Raw::Zlib native XS layer — implemented below (needs zlib.h,
+   included with the Mojo::Util gzip section). Dispatched from
+   perl_stdlib_method for any "Compress::Raw::Zlib*" class; returns NULL for
+   a class/method it does not own. */
+static PerlValue *nst_zlib_dispatch(PerlValue *obj, const char *method,
+                                    PerlArray *args);
+
 PerlValue *perl_stdlib_method(PerlValue *obj, const char *method, PerlArray *args) {
     const char *cls = NULL;
     if (!method) return NULL;
     if (obj && obj->tag == PERL_STRING && obj->sval) cls = obj->sval;
     else if (obj && obj->blessed_class) cls = obj->blessed_class;
+
+    /* Compress::Raw::Zlib: the .pm is inlined (its pure-Perl wrappers —
+       Deflate::new/Inflate::new/ParseParameters/AUTOLOAD — work as-is); only
+       the XS layer is implemented natively here: the Z_* constants,
+       constant(), the _deflateInit/_inflateInit/_inflateScanInit
+       constructors, and the stream methods. Stream objects are blessed
+       PERL_XS_PTR (mirroring Digest); status returns are dualvars. */
+    if (cls && strncmp(cls, "Compress::Raw::Zlib", 19) == 0)
+        return nst_zlib_dispatch(obj, method, args);
 
     if (cls && strcmp(cls, "CGI") == 0) {
         if (obj && obj->tag == PERL_STRING && strcmp(method, "new") == 0)
@@ -3056,11 +3108,52 @@ static PerlValue *util_xml_pv(PerlValue *v) {
     return r;
 }
 
+/* url_escape's $pattern is the BODY of a character class: perl interpolates
+   it into s/([$pattern])/sprintf '%%%02X', ord $1/ge, so bytes matching the
+   class get escaped. Mojolicious's patterns are a simple subset: an optional
+   leading '^' (negation), 'X-Y' ranges, '\X' escapes and literal characters
+   (Mojo::Path/URL/Parameters use e.g. '^A-Za-z0-9\-._~!$&\'()*+,;=%:@/',
+   Transactor the non-negated '"'). Parse once into ranges, then test bytes. */
+typedef struct { unsigned char lo, hi; } url_cls_range;
+
+static void url_cls_parse(const char *pat, size_t plen, int *negated,
+                          url_cls_range **out, size_t *out_n) {
+    int neg = 0;
+    size_t i = 0, n = 0, cap = 0;
+    url_cls_range *r = NULL;
+    if (plen && pat[0] == '^') { neg = 1; i = 1; }
+    while (i < plen) {
+        unsigned char lo;
+        if (pat[i] == '\\' && i + 1 < plen) { lo = (unsigned char)pat[i + 1]; i += 2; }
+        else { lo = (unsigned char)pat[i]; i++; }
+        /* 'X-Y' range; a '-' that ends the pattern is a literal (next loop) */
+        if (i < plen && pat[i] == '-' && i + 1 < plen) {
+            unsigned char hi;
+            i++; /* '-' */
+            if (pat[i] == '\\' && i + 1 < plen) { hi = (unsigned char)pat[i + 1]; i += 2; }
+            else { hi = (unsigned char)pat[i]; i++; }
+            if (n == cap) { cap = cap ? cap * 2 : 8; r = realloc(r, cap * sizeof *r); }
+            r[n].lo = lo; r[n].hi = hi; n++;
+        } else {
+            if (n == cap) { cap = cap ? cap * 2 : 8; r = realloc(r, cap * sizeof *r); }
+            r[n].lo = lo; r[n].hi = lo; n++;
+        }
+    }
+    *negated = neg; *out = r; *out_n = n;
+}
+
 static PerlValue *util_url_esc_pv(PerlValue *v, PerlValue *pattern) {
     long long n = 0;
     char *s = util_dup_s(v, &n);
-    int has_pat = (pattern != NULL && pattern->tag != PERL_UNDEF &&
-                   strlen(perl_to_string(pattern)) > 0);
+    const char *pat = NULL;
+    int has_pat = 0, neg = 0;
+    url_cls_range *ranges = NULL;
+    size_t nranges = 0;
+    if (pattern != NULL && pattern->tag != PERL_UNDEF) {
+        pat = perl_to_string(pattern);
+        /* perl truthiness: '' and '0' are false -> default safe set */
+        has_pat = (pat && pat[0] && !(pat[0] == '0' && pat[1] == '\0'));
+    }
     size_t need = (size_t)n * 3 + 1;
     char *out = malloc(need);
     size_t o = 0;
@@ -3074,17 +3167,19 @@ static PerlValue *util_url_esc_pv(PerlValue *v, PerlValue *pattern) {
                    out[o++] = h[0]; out[o++] = h[1]; out[o++] = h[2]; }
         }
     } else {
-        /* Pattern path: default-ish negated char class. Compile the pattern's
-           negation via a simple scan is unsafe for arbitrary regexes; fall
-           back to the default safe set for a literal pattern. */
+        url_cls_parse(pat, strlen(pat), &neg, &ranges, &nranges);
         for (long long i = 0; i < n; i++) {
             char c = s[i];
-            int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                     (c >= '0' && c <= '9') || c=='-'||c=='.'||c=='_'||c=='~';
-            if (ok) { out[o++] = c; }
+            int in = 0;
+            for (size_t k = 0; k < nranges; k++)
+                if ((unsigned char)c >= ranges[k].lo && (unsigned char)c <= ranges[k].hi)
+                    { in = 1; break; }
+            int esc = neg ? !in : in;   /* negated class: escape what does NOT match */
+            if (!esc) { out[o++] = c; }
             else { char h[4]; snprintf(h, sizeof h, "%%%02X", (unsigned char)c);
                    out[o++] = h[0]; out[o++] = h[1]; out[o++] = h[2]; }
         }
+        free(ranges);
     }
     out[o] = '\0';
     PerlValue *r = perl_alloc_string_len(out, (long long)o);
@@ -3545,6 +3640,1076 @@ static PerlValue *util_secure_pv(PerlValue *one, PerlValue *two) {
     return perl_alloc_bool(b);
 }
 
+/* ── Compress::Raw::Zlib — native XS layer ─────────────────────────────────
+   The .pm stays inlined: its pure-Perl Deflate::new / Inflate::new /
+   ParseParameters / AUTOLOAD / windowBits-adjustment run as compiled code.
+   Only the XS layer lives here — the Z_* constants (both as directly-called
+   subs and through constant()), the module functions (zlib_version, crc32,
+   adler32, *_combine, is_zlib*), the _deflateInit/_inflateInit constructors,
+   and the stream methods (deflate/inflate/flush/inflateSync, the two
+   Reset methods, _deflateParams/deflateTune + the accessors). Objects are
+   blessed
+   PERL_XS_PTR (mirroring Digest); status returns are dualvars ($!-style: a
+   string message plus a numeric code, see PV_DUAL_MARK).
+
+   Dispatch contract (perl_stdlib_method's gate above):
+     obj is PERL_XS_PTR            → a stream method (obj is the stream);
+     obj is a class string / NULL  → constant / module function / constructor
+                                     (obj->sval carries the class name).
+   Methods the .pm owns (new, ParseParameters, AUTOLOAD, value, parsed,
+   STORABLE_freeze/thaw, deflateParams, InflateScan's inflate/scan/
+   createDeflateStream, DESTROY) return NULL so the compiled sub wins —
+   perl_dispatch_method runs the native block BEFORE the user-sub lookup.
+   Stream cleanup goes through the free hook (perl_zlib_free_pv), NOT a
+   DESTROY method (an explicit one would double-free). */
+
+#define ZLIB_FLAG_APPEND         1   /* FLAG_APPEND */
+#define ZLIB_FLAG_CRC32          2   /* FLAG_CRC32 / FLAG_CRC */
+#define ZLIB_FLAG_ADLER32        4   /* FLAG_ADLER32 / FLAG_ADLER */
+#define ZLIB_FLAG_CONSUME_INPUT  8   /* FLAG_CONSUME_INPUT */
+#define ZLIB_FLAG_LIMIT_OUTPUT   16  /* FLAG_LIMIT_OUTPUT */
+
+#define ZLIB_STREAM_MAGIC 0x5a537472  /* 'ZStr' */
+
+/* Mirror of Zlib.xs's di_stream (the fields the XS layer actually reads or
+   writes). `stream` is the live zlib z_stream; the staging buffer keeps
+   next_in valid across calls (real XS points into the caller's SV, which is
+   only safe while that SV lives — zlib never writes the input, so a stable
+   copy is behaviourally identical and immune to a freed input buffer). */
+typedef struct {
+    int magic;
+    int refcount;
+    z_stream stream;
+    long long bufsize;
+    long long compressedBytes;
+    long long uncompressedBytes;
+    int last_error;
+    int flags;
+    int zip_mode;              /* windowBits < 0 */
+    unsigned int crc32;        /* running CRC32 over input (deflate) / output (inflate) */
+    unsigned int adler32;      /* running Adler32 */
+    unsigned int dict_adler;
+    int Level, Method, WindowBits, MemLevel, Strategy;
+    long long bytesInflated;
+    PerlValue *dictionary;     /* owned copy, for inflate's Z_NEED_DICT retry */
+    unsigned char *inbuf;      /* staged input */
+    long long inbuf_cap;
+    unsigned char *dp_out;     /* deflateParams pending output (flushParams) */
+    long long dp_outlen;
+    unsigned char *window;     /* inflateScanStream (MAGIC_APPEND) */
+    int is_inflate;            /* 1 = inflateStream / inflateScanStream */
+} PerlZStream;
+
+static PerlZStream *nst_zs(PerlValue *obj) {
+    PerlZStream *z;
+    if (!obj || obj->tag != PERL_XS_PTR || !obj->pval) return NULL;
+    if (!obj->blessed_class) return NULL;
+    if (strncmp(obj->blessed_class, "Compress::Raw::Zlib", 19) != 0) return NULL;
+    z = (PerlZStream *)obj->pval;
+    if (z->magic != ZLIB_STREAM_MAGIC) return NULL;
+    return z;
+}
+
+void perl_zlib_retain(PerlValue *v) {
+    PerlZStream *z = nst_zs(v);
+    if (z) z->refcount++;
+}
+
+void perl_zlib_free_pv(PerlValue *v) {
+    PerlZStream *z;
+    if (!v || v->tag != PERL_XS_PTR) return;
+    z = nst_zs(v);
+    if (!z) return;
+    v->pval = NULL;
+    if (--z->refcount > 0) return;
+    z->magic = 0;
+    /* CRZ_deflateEnd / CRZ_inflateEnd — zlib guards a NULL state itself. */
+    if (z->is_inflate) inflateEnd(&z->stream);
+    else               deflateEnd(&z->stream);
+    free(z->inbuf);
+    free(z->dp_out);
+    free(z->window);
+    if (z->dictionary) perl_free(z->dictionary);
+    free(z);
+}
+
+/* deRef forward declaration (defined in the buffer-helper block below). */
+static PerlValue *nst_z_deref_fwd(PerlValue *v, const char *what);
+
+/* Zlib.xs GetErrorString: my_z_errmsg indexed by 2-err, Z_ERRNO → strerror. */
+static const char *nst_z_errmsg(int err) {
+    switch (err) {
+        case Z_NEED_DICT:     return "need dictionary";
+        case Z_STREAM_END:    return "stream end";
+        case Z_OK:            return "";
+        case Z_ERRNO:         return strerror(errno);
+        case Z_STREAM_ERROR:  return "stream error";
+        case Z_DATA_ERROR:    return "data error";
+        case Z_MEM_ERROR:     return "insufficient memory";
+        case Z_BUF_ERROR:     return "buffer error";
+        case Z_VERSION_ERROR: return "incompatible version";
+        default:              return "";
+    }
+}
+
+/* setDUALstatus: a PERL_STRING carrying the message, with the numeric code in
+   _pad_reserved's dualvar slot so perl_to_int/perl_to_float/`==` read it. */
+static PerlValue *nst_z_status(int err) {
+    PerlValue *pv = perl_alloc_string(nst_z_errmsg(err));
+    pv->_pad_reserved = (long long)(PV_DUAL_MARK | (unsigned int)(unsigned)err);
+    return pv;
+}
+
+/* ── constants ─────────────────────────────────────────────────────────────
+   The macro list constants.h generates constant() from. A name absent here is
+   NOTFOUND ("X is not a valid Zlib macro"); a name present but whose macro the
+   linked zlib does not define is NOTDEF ("Your vendor has not defined Zlib
+   macro X, used") — probed against real perl for both. Values come from the
+   <zlib.h> actually linked, so they always match the runtime zlib. */
+static const char *nst_z_macro_names[] = {
+    "DEF_WBITS", "MAX_MEM_LEVEL", "MAX_WBITS", "OS_CODE", "ZLIBNG_VERNUM",
+    "ZLIBNG_VER_MAJOR", "ZLIBNG_VER_MINOR", "ZLIBNG_VER_MODIFIED",
+    "ZLIBNG_VER_REVISION", "Z_ASCII", "Z_BEST_COMPRESSION", "Z_BEST_SPEED",
+    "Z_BINARY", "Z_BLOCK", "Z_BUF_ERROR", "Z_DATA_ERROR",
+    "Z_DEFAULT_COMPRESSION", "Z_DEFAULT_STRATEGY", "Z_DEFLATED", "Z_ERRNO",
+    "Z_FILTERED", "Z_FINISH", "Z_FIXED", "Z_FULL_FLUSH", "Z_HUFFMAN_ONLY",
+    "Z_MEM_ERROR", "Z_NEED_DICT", "Z_NO_COMPRESSION", "Z_NO_FLUSH", "Z_OK",
+    "Z_PARTIAL_FLUSH", "Z_RLE", "Z_STREAM_END", "Z_STREAM_ERROR",
+    "Z_SYNC_FLUSH", "Z_UNKNOWN", "Z_VERSION_ERROR", "ZLIBNG_VERSION",
+    "ZLIB_VERSION", "Z_NULL", "Z_TREES", NULL
+};
+
+/* 1 = IV value, 2 = string value, 0 = NOTDEF (listed, macro undefined),
+   -1 = NOTFOUND (not a Zlib macro at all). */
+static int nst_z_const_lookup(const char *name, long long *ival, const char **sval) {
+    int listed = 0, i;
+    for (i = 0; nst_z_macro_names[i]; i++)
+        if (!strcmp(name, nst_z_macro_names[i])) { listed = 1; break; }
+    if (!listed) return -1;
+#define ZC_IV(mac)   do { *ival = (long long)(mac); return 1; } while (0)
+#define ZC_PV(mac)   do { *sval = (mac); return 2; } while (0)
+#ifdef MAX_MEM_LEVEL
+    if (!strcmp(name, "MAX_MEM_LEVEL")) ZC_IV(MAX_MEM_LEVEL);
+#endif
+#ifdef MAX_WBITS
+    if (!strcmp(name, "MAX_WBITS")) ZC_IV(MAX_WBITS);
+#endif
+#ifdef Z_ASCII
+    if (!strcmp(name, "Z_ASCII")) ZC_IV(Z_ASCII);
+#endif
+#ifdef Z_BEST_COMPRESSION
+    if (!strcmp(name, "Z_BEST_COMPRESSION")) ZC_IV(Z_BEST_COMPRESSION);
+#endif
+#ifdef Z_BEST_SPEED
+    if (!strcmp(name, "Z_BEST_SPEED")) ZC_IV(Z_BEST_SPEED);
+#endif
+#ifdef Z_BINARY
+    if (!strcmp(name, "Z_BINARY")) ZC_IV(Z_BINARY);
+#endif
+#ifdef Z_BLOCK
+    if (!strcmp(name, "Z_BLOCK")) ZC_IV(Z_BLOCK);
+#endif
+#ifdef Z_BUF_ERROR
+    if (!strcmp(name, "Z_BUF_ERROR")) ZC_IV(Z_BUF_ERROR);
+#endif
+#ifdef Z_DATA_ERROR
+    if (!strcmp(name, "Z_DATA_ERROR")) ZC_IV(Z_DATA_ERROR);
+#endif
+#ifdef Z_DEFAULT_COMPRESSION
+    if (!strcmp(name, "Z_DEFAULT_COMPRESSION")) ZC_IV(Z_DEFAULT_COMPRESSION);
+#endif
+#ifdef Z_DEFAULT_STRATEGY
+    if (!strcmp(name, "Z_DEFAULT_STRATEGY")) ZC_IV(Z_DEFAULT_STRATEGY);
+#endif
+#ifdef Z_DEFLATED
+    if (!strcmp(name, "Z_DEFLATED")) ZC_IV(Z_DEFLATED);
+#endif
+#ifdef Z_ERRNO
+    if (!strcmp(name, "Z_ERRNO")) ZC_IV(Z_ERRNO);
+#endif
+#ifdef Z_FILTERED
+    if (!strcmp(name, "Z_FILTERED")) ZC_IV(Z_FILTERED);
+#endif
+#ifdef Z_FINISH
+    if (!strcmp(name, "Z_FINISH")) ZC_IV(Z_FINISH);
+#endif
+#ifdef Z_FIXED
+    if (!strcmp(name, "Z_FIXED")) ZC_IV(Z_FIXED);
+#endif
+#ifdef Z_FULL_FLUSH
+    if (!strcmp(name, "Z_FULL_FLUSH")) ZC_IV(Z_FULL_FLUSH);
+#endif
+#ifdef Z_HUFFMAN_ONLY
+    if (!strcmp(name, "Z_HUFFMAN_ONLY")) ZC_IV(Z_HUFFMAN_ONLY);
+#endif
+#ifdef Z_MEM_ERROR
+    if (!strcmp(name, "Z_MEM_ERROR")) ZC_IV(Z_MEM_ERROR);
+#endif
+#ifdef Z_NEED_DICT
+    if (!strcmp(name, "Z_NEED_DICT")) ZC_IV(Z_NEED_DICT);
+#endif
+#ifdef Z_NO_COMPRESSION
+    if (!strcmp(name, "Z_NO_COMPRESSION")) ZC_IV(Z_NO_COMPRESSION);
+#endif
+#ifdef Z_NO_FLUSH
+    if (!strcmp(name, "Z_NO_FLUSH")) ZC_IV(Z_NO_FLUSH);
+#endif
+#ifdef Z_OK
+    if (!strcmp(name, "Z_OK")) ZC_IV(Z_OK);
+#endif
+#ifdef Z_PARTIAL_FLUSH
+    if (!strcmp(name, "Z_PARTIAL_FLUSH")) ZC_IV(Z_PARTIAL_FLUSH);
+#endif
+#ifdef Z_RLE
+    if (!strcmp(name, "Z_RLE")) ZC_IV(Z_RLE);
+#endif
+#ifdef Z_STREAM_END
+    if (!strcmp(name, "Z_STREAM_END")) ZC_IV(Z_STREAM_END);
+#endif
+#ifdef Z_STREAM_ERROR
+    if (!strcmp(name, "Z_STREAM_ERROR")) ZC_IV(Z_STREAM_ERROR);
+#endif
+#ifdef Z_SYNC_FLUSH
+    if (!strcmp(name, "Z_SYNC_FLUSH")) ZC_IV(Z_SYNC_FLUSH);
+#endif
+#ifdef Z_UNKNOWN
+    if (!strcmp(name, "Z_UNKNOWN")) ZC_IV(Z_UNKNOWN);
+#endif
+#ifdef Z_VERSION_ERROR
+    if (!strcmp(name, "Z_VERSION_ERROR")) ZC_IV(Z_VERSION_ERROR);
+#endif
+#ifdef ZLIB_VERSION
+    if (!strcmp(name, "ZLIB_VERSION")) ZC_PV(ZLIB_VERSION);
+#endif
+#ifdef Z_NULL
+    if (!strcmp(name, "Z_NULL")) ZC_IV(Z_NULL);
+#endif
+#if defined(Z_TREES) && ZLIB_VERNUM >= 0x1240
+    if (!strcmp(name, "Z_TREES")) ZC_IV(Z_TREES);
+#endif
+    /* DEF_WBITS, OS_CODE, ZLIBNG_* : listed but not defined by this zlib. */
+    return 0;
+#undef ZC_IV
+#undef ZC_PV
+}
+
+/* constant(NAME) — the XSUB's push contract: success pushes (undef, value);
+   NOTFOUND/NOTDEF push a single error string. perl_array_to_list_return
+   reduces to the last element in scalar/void context, which matches the
+   probed real-perl behaviour exactly. */
+static PerlValue *nst_z_constant_call(PerlValue *arg) {
+    char *name = arg ? perl_to_string_dup(arg) : strdup("");
+    long long ival = 0;
+    const char *sval = NULL;
+    PerlArray *av = perl_array_new();
+    int kind = nst_z_const_lookup(name ? name : "", &ival, &sval);
+    char buf[320];
+    if (kind == 1 || kind == 2) {
+        perl_array_push_nc(av, perl_alloc_undef());
+        perl_array_push_nc(av, kind == 1 ? perl_alloc_int(ival)
+                                         : perl_alloc_string(sval ? sval : ""));
+    } else if (kind == 0) {
+        snprintf(buf, sizeof buf,
+                 "Your vendor has not defined Zlib macro %s, used", name);
+        perl_array_push_nc(av, perl_alloc_string(buf));
+    } else {
+        snprintf(buf, sizeof buf, "%s is not a valid Zlib macro", name);
+        perl_array_push_nc(av, perl_alloc_string(buf));
+    }
+    free(name);
+    return perl_array_to_list_return(av);
+}
+
+/* A directly-called constant sub (Z_OK(), MAX_WBITS(), ...): returns the
+   value; a NOTDEF macro dies with the vendor message (probed: real perl
+   dies), an unlisted name is not handled here (returns NULL → the normal
+   "Undefined subroutine" path, standing in for the .pm's AUTOLOAD→croak). */
+static PerlValue *nst_z_constant_sub(const char *name) {
+    long long ival = 0;
+    const char *sval = NULL;
+    int kind = nst_z_const_lookup(name, &ival, &sval);
+    if (kind == 1) return perl_alloc_int(ival);
+    if (kind == 2) return perl_alloc_string(sval ? sval : "");
+    if (kind == 0)
+        perl_die_croak("Your vendor has not defined Zlib macro %s, used", name);
+    return NULL;
+}
+
+/* ── module functions ────────────────────────────────────────────────────── */
+
+static PerlValue *nst_z_crc32_fn(PerlArray *args) {
+    PerlValue *bufv = (args && args->len > 0) ? args->elems[0] : perl_alloc_undef();
+    PerlValue *cell = nst_z_deref_fwd(bufv, "crc32");
+    long long len = 0, off = 0;
+    char *bytes = cell ? perl_to_string_dup_len(cell, &len) : strdup("");
+    unsigned int crc = 0;
+    if (args && args->len > 1 && args->elems[1]->tag != PERL_UNDEF)
+        crc = (unsigned int)perl_to_int(args->elems[1]);
+    if (args && args->len > 2) off = perl_to_int(args->elems[2]);
+    if (off > len) {
+        free(bytes);
+        perl_die_croak("Offset out of range in Compress::Raw::Zlib::crc32");
+    }
+    crc = (unsigned int)crc32(crc, (const Bytef *)(bytes ? bytes + off : (const char *)""),
+                              (uInt)(len - off));
+    free(bytes);
+    return perl_alloc_int((long long)crc);
+}
+
+static PerlValue *nst_z_adler32_fn(PerlArray *args) {
+    PerlValue *bufv = (args && args->len > 0) ? args->elems[0] : perl_alloc_undef();
+    PerlValue *cell = nst_z_deref_fwd(bufv, "adler32");
+    long long len = 0;
+    char *bytes = cell ? perl_to_string_dup_len(cell, &len) : strdup("");
+    unsigned int adler = (unsigned int)adler32(0L, Z_NULL, 0);
+    if (args && args->len > 1 && args->elems[1]->tag != PERL_UNDEF)
+        adler = (unsigned int)perl_to_int(args->elems[1]);
+    adler = (unsigned int)adler32(adler, (const Bytef *)(bytes ? bytes : (const char *)""),
+                                  (uInt)len);
+    free(bytes);
+    return perl_alloc_int((long long)adler);
+}
+
+/* ── buffer helpers (deRef / deRef_l) ────────────────────────────────────── */
+
+/* deRef: deref one level when the argument is a SCALAR reference; croak as
+   the XS does for an array/hash/code referent or a ref-to-ref; undef is
+   treated as "". Returns the cell to read from (borrowed — never freed
+   here). */
+static PerlValue *nst_z_deref_fwd(PerlValue *v, const char *what) {
+    if (!v) return NULL;
+    if (v->tag == PERL_REF_SCALAR) {
+        PerlValue *r = (PerlValue *)v->pval;
+        if (!r) return NULL;
+        if (r->tag == PERL_REF_ARRAY || r->tag == PERL_REF_HASH ||
+            r->tag == PERL_CODE_REF)
+            perl_die_croak("%s: buffer parameter is not a SCALAR reference", what);
+        if (r->tag == PERL_REF_SCALAR)
+            perl_die_croak("%s: buffer parameter is a reference to a reference", what);
+        return r;
+    }
+    return v;
+}
+
+/* deRef_l: like nst_z_deref_fwd, plus the read-only croak and the undef
+   wipe-to-"" that deRef_l performs. Returns the writable cell. */
+static PerlValue *nst_z_out_cell(PerlValue *v, const char *what) {
+    PerlValue *cell = nst_z_deref_fwd(v, what);
+    if (!cell) {
+        /* a bare undef / blessed-non-scalar: work on a fresh empty cell the
+           caller will not see — matches XS deRef_l's newSVpv("") fallback
+           for the read-only/undef edge. */
+        return NULL;
+    }
+    if (cell->flags & PV_FLAG_IMMORTAL)
+        perl_die_croak("%s: buffer parameter is read-only", what);
+    if (cell->tag == PERL_UNDEF) {
+        PerlValue *e = perl_alloc_string("");
+        perl_assign(cell, e);
+        perl_free(e);
+    }
+    return cell;
+}
+
+/* Stage `len` bytes of input into the stream's stable buffer; set
+   next_in/avail_in. Returns 0 on success. */
+static int nst_z_stage_input(PerlZStream *z, const char *bytes, long long len) {
+    if (len > z->inbuf_cap) {
+        unsigned char *nb = realloc(z->inbuf, (size_t)len + 1);
+        if (!nb) return -1;
+        z->inbuf = nb;
+        z->inbuf_cap = len + 1;
+    }
+    if (len > 0 && bytes) memcpy(z->inbuf, bytes, (size_t)len);
+    z->stream.next_in = z->inbuf;
+    z->stream.avail_in = (uInt)len;
+    return 0;
+}
+
+/* ConsumeInput/LimitOutput input fix-up: truncate the input cell to the
+   unconsumed remainder and move it to the front (XS SvCUR_set + Move). */
+static void nst_z_fixup_input(PerlZStream *z, PerlValue *cell) {
+    long long avail = (long long)z->stream.avail_in;
+    unsigned char *rem = z->stream.next_in;
+    PerlValue *ns;
+    if (!cell) return;
+    ns = perl_alloc_string_len((const char *)(rem ? rem : (const unsigned char *)""), avail);
+    perl_assign(cell, ns);
+    perl_free(ns);
+}
+
+/* ── stream constructors ─────────────────────────────────────────────────── */
+
+/* _deflateInit / _inflateInit / _inflateScanInit. The .pm's new() tail-calls
+   these, so their return IS new()'s return: list context → (obj, status),
+   scalar/void → obj. On init failure the object is undef (probed: real
+   perl's sv_setref_pv(NULL) yields undef), so list → (undef, status),
+   scalar → undef. `dict` is the Dictionary parameter (string or scalar ref). */
+static PerlValue *nst_z_dict_bytes(PerlValue *dict, long long *out_len) {
+    PerlValue *cell;
+    *out_len = 0;
+    if (!dict || dict->tag == PERL_UNDEF) return NULL;
+    cell = (dict->tag == PERL_REF_SCALAR) ? (PerlValue *)dict->pval : dict;
+    if (!cell || cell->tag != PERL_STRING || cell->slen <= 0) return NULL;
+    *out_len = cell->slen;
+    return (PerlValue *)cell;
+}
+
+static PerlValue *nst_z_ctor_finish(PerlZStream *z, const char *cls, int err) {
+    PerlValue *obj;
+    if (err != Z_OK) {
+        /* Free the half-built stream; the object is undef (probed). */
+        if (z->stream.state) {
+            if (z->is_inflate) inflateEnd(&z->stream);
+            else               deflateEnd(&z->stream);
+        }
+        free(z->inbuf);
+        free(z->dp_out);
+        free(z->window);
+        if (z->dictionary) perl_free(z->dictionary);
+        free(z);
+        if (perl_current_wantarray_ctx() == 1) {
+            PerlArray *av = perl_array_new();
+            perl_array_push_nc(av, perl_alloc_undef());
+            perl_array_push_nc(av, nst_z_status(err));
+            return perl_array_to_list_return(av);
+        }
+        return perl_alloc_undef();
+    }
+    obj = perl_alloc_xs_ptr(z);
+    obj->blessed_class = strdup(cls);
+    if (perl_current_wantarray_ctx() == 1) {
+        PerlArray *av = perl_array_new();
+        perl_array_push_nc(av, obj);            /* takes ownership */
+        perl_array_push_nc(av, nst_z_status(err));
+        return perl_array_to_list_return(av);
+    }
+    return obj;
+}
+
+static PerlValue *nst_z_deflate_init(PerlArray *args) {
+    PerlZStream *z = calloc(1, sizeof *z);
+    int flags = (args && args->len > 0) ? (int)perl_to_int(args->elems[0]) : 0;
+    int level = (args && args->len > 1) ? (int)perl_to_int(args->elems[1]) : Z_DEFAULT_COMPRESSION;
+    int method = (args && args->len > 2) ? (int)perl_to_int(args->elems[2]) : Z_DEFLATED;
+    int windowBits = (args && args->len > 3) ? (int)perl_to_int(args->elems[3]) : MAX_WBITS;
+    int memLevel = (args && args->len > 4) ? (int)perl_to_int(args->elems[4]) : MAX_MEM_LEVEL;
+    int strategy = (args && args->len > 5) ? (int)perl_to_int(args->elems[5]) : Z_DEFAULT_STRATEGY;
+    long long bufsize = (args && args->len > 6) ? perl_to_int(args->elems[6]) : 4096;
+    PerlValue *dict = (args && args->len > 7) ? args->elems[7] : NULL;
+    PerlValue *dict_cell;
+    long long dict_len = 0;
+    int err;
+    if (!z) return perl_alloc_undef();
+    z->magic = ZLIB_STREAM_MAGIC;
+    z->refcount = 1;
+    z->is_inflate = 0;
+    z->Level = level; z->Method = method; z->WindowBits = windowBits;
+    z->MemLevel = memLevel; z->Strategy = strategy;
+    z->zip_mode = windowBits < 0;
+    err = deflateInit2(&z->stream, level, method, windowBits, memLevel, strategy);
+    dict_cell = nst_z_dict_bytes(dict, &dict_len);
+    if (err == Z_OK && dict_cell) {
+        err = deflateSetDictionary(&z->stream, (const Bytef *)dict_cell->sval,
+                                   (uInt)dict_len);
+        if (err == Z_OK) z->dict_adler = z->stream.adler;
+    }
+    if (err != Z_OK) return nst_z_ctor_finish(z, "Compress::Raw::Zlib::deflateStream", err);
+    /* PostInitStream */
+    z->bufsize = bufsize < 1 ? 1 : bufsize;
+    z->compressedBytes = z->uncompressedBytes = 0;
+    z->last_error = 0;
+    z->flags = flags;
+    if (flags & ZLIB_FLAG_CRC32)   z->crc32   = (unsigned int)crc32(0L, Z_NULL, 0);
+    if (flags & ZLIB_FLAG_ADLER32) z->adler32 = (unsigned int)adler32(0L, Z_NULL, 0);
+    return nst_z_ctor_finish(z, "Compress::Raw::Zlib::deflateStream", Z_OK);
+}
+
+static PerlValue *nst_z_inflate_init(PerlArray *args, int scan) {
+    PerlZStream *z = calloc(1, sizeof *z);
+    int flags = (args && args->len > 0) ? (int)perl_to_int(args->elems[0]) : 0;
+    int windowBits = (args && args->len > 1) ? (int)perl_to_int(args->elems[1]) : MAX_WBITS;
+    long long bufsize = (args && args->len > 2) ? perl_to_int(args->elems[2]) : 4096;
+    PerlValue *dict = (args && args->len > 3) ? args->elems[3] : NULL;
+    PerlValue *dict_cell;
+    long long dict_len = 0;
+    int err;
+    const char *cls = scan ? "Compress::Raw::Zlib::inflateScanStream"
+                           : "Compress::Raw::Zlib::inflateStream";
+    if (!z) return perl_alloc_undef();
+    z->magic = ZLIB_STREAM_MAGIC;
+    z->refcount = 1;
+    z->is_inflate = 1;
+    z->WindowBits = windowBits;
+    z->zip_mode = windowBits < 0;
+    err = inflateInit2(&z->stream, windowBits);
+    dict_cell = nst_z_dict_bytes(dict, &dict_len);
+    if (err == Z_OK && dict_cell) {
+        if (windowBits < 0) {
+            /* zlib ≥ 1.2.2.1 allows a dictionary with raw inflate. */
+            err = inflateSetDictionary(&z->stream, (const Bytef *)dict_cell->sval,
+                                       (uInt)dict_len);
+        } else {
+            /* Keep a copy for the Z_NEED_DICT retry inside inflate(). */
+            z->dictionary = perl_clone(dict_cell);
+        }
+    }
+    if (err != Z_OK) return nst_z_ctor_finish(z, cls, err);
+    if (scan) z->window = malloc(32768);   /* MAGIC_APPEND WINDOW_SIZE */
+    /* PostInitStream */
+    z->bufsize = bufsize < 1 ? 1 : bufsize;
+    z->compressedBytes = z->uncompressedBytes = 0;
+    z->last_error = 0;
+    z->flags = flags;
+    if (flags & ZLIB_FLAG_CRC32)   z->crc32   = (unsigned int)crc32(0L, Z_NULL, 0);
+    if (flags & ZLIB_FLAG_ADLER32) z->adler32 = (unsigned int)adler32(0L, Z_NULL, 0);
+    return nst_z_ctor_finish(z, cls, Z_OK);
+}
+
+/* ── output buffer model ───────────────────────────────────────────────────
+   Real XS writes through the output SV's buffer (SvPVX/SvLEN/SvCUR/Sv_Grow).
+   perlc strings are exactly sized, so the buffer is modelled explicitly:
+   obuf/ocap mirror SvPVX/SvLEN, owrite mirrors cur_length, and the final
+   SvCUR_set becomes a single perl_assign of obuf[0..written). The arithmetic
+   below mirrors Zlib.xs literally (cur_length/increment/bufinc/avail_out),
+   so the grow points, the LIMIT_OUTPUT break, and the byte accounting all
+   match. */
+
+typedef struct {
+    unsigned char *obuf;
+    long long ocap;     /* mirrors SvLEN */
+    long long owrite;   /* mirrors cur_length (bytes used, incl. prefix) */
+    long long bufinc;
+    long long prefix;
+} ZOutBuf;
+
+/* Set up the output buffer from the (already deref'd, wiped) cell. */
+static int nst_z_out_setup(ZOutBuf *ob, PerlValue *cell, int is_inflate,
+                           int limit_output, int append, long long bufsize) {
+    long long cur = 0;
+    if (cell && cell->tag == PERL_STRING) cur = cell->slen;
+    if (!append) cur = 0;                     /* SvCUR_set(output, 0) */
+    ob->prefix = ob->owrite = cur;
+    ob->ocap = cur + 1;                       /* SvLEN == slen+1 (exactly sized) */
+    ob->obuf = malloc((size_t)ob->ocap + 1);
+    if (!ob->obuf) return -1;
+    ob->obuf[0] = '\0';
+    if (cur > 0 && cell && cell->tag == PERL_STRING && cell->sval)
+        memcpy(ob->obuf, cell->sval, (size_t)cur);
+    ob->bufinc = bufsize;
+    /* XS: if (SvLEN(output)) { ... if (LIMIT && SvLEN-cur-1 < bufinc) Grow;
+       if (SvLEN > cur+1) { next_out = ...+cur; avail_out = SvLEN-cur-1; } } */
+    if (limit_output && ob->ocap - ob->owrite - 1 < ob->bufinc) {
+        long long ncap = ob->bufinc + ob->owrite + 1;
+        unsigned char *nb = realloc(ob->obuf, (size_t)ncap + 1);
+        if (!nb) { free(ob->obuf); return -1; }
+        ob->obuf = nb;
+        ob->ocap = ncap;
+    }
+    return 0;
+}
+
+static void nst_z_out_free(ZOutBuf *ob) {
+    free(ob->obuf);
+    ob->obuf = NULL;
+}
+
+/* ── deflate ─────────────────────────────────────────────────────────────── */
+
+static PerlValue *nst_z_deflate(PerlZStream *z, PerlArray *args) {
+    PerlValue *in_arg  = (args && args->len > 0) ? args->elems[0] : perl_alloc_undef();
+    PerlValue *out_arg = (args && args->len > 1) ? args->elems[1] : perl_alloc_undef();
+    PerlValue *in_cell  = nst_z_deref_fwd(in_arg, "deflate");
+    PerlValue *out_cell = nst_z_out_cell(out_arg, "deflate");
+    long long in_len = 0;
+    char *in_bytes = in_cell ? perl_to_string_dup_len(in_cell, &in_len) : strdup("");
+    ZOutBuf ob;
+    long long cur_length, increment, prefix;
+    int ret = Z_OK;
+
+    if (z->flags & ZLIB_FLAG_CRC32)
+        z->crc32 = (unsigned int)crc32(z->crc32,
+            (const Bytef *)(in_bytes ? in_bytes : (const char *)""), (uInt)in_len);
+    if (z->flags & ZLIB_FLAG_ADLER32)
+        z->adler32 = (unsigned int)adler32(z->adler32,
+            (const Bytef *)(in_bytes ? in_bytes : (const char *)""), (uInt)in_len);
+
+    if (nst_z_stage_input(z, in_bytes, in_len) != 0) {
+        free(in_bytes);
+        return nst_z_status(Z_MEM_ERROR);
+    }
+    free(in_bytes);
+
+    if (nst_z_out_setup(&ob, out_cell, 0, (z->flags & ZLIB_FLAG_LIMIT_OUTPUT) != 0,
+                        (z->flags & ZLIB_FLAG_APPEND) != 0, z->bufsize) != 0)
+        return nst_z_status(Z_MEM_ERROR);
+
+    /* Consume any output stashed by a previous _deflateParams (flushParams). */
+    if (z->dp_outlen > 0) {
+        long long plen = z->dp_outlen;
+        if (ob.ocap - ob.owrite < plen) {
+            long long ncap = ob.ocap + plen + 1;
+            unsigned char *nb = realloc(ob.obuf, (size_t)ncap + 1);
+            if (nb) { ob.obuf = nb; ob.ocap = ncap; }
+        }
+        if (ob.ocap - ob.owrite >= plen) {
+            memcpy(ob.obuf + ob.owrite, z->dp_out, (size_t)plen);
+            ob.owrite += plen;
+            z->dp_outlen = 0;
+            free(z->dp_out);
+            z->dp_out = NULL;
+        }
+    }
+
+    prefix = cur_length = ob.owrite;
+    increment = ob.ocap - cur_length;
+    z->stream.next_out = ob.obuf + cur_length;
+    z->stream.avail_out = (uInt)increment;
+
+    while (z->stream.avail_in != 0) {
+        if (z->stream.avail_out == 0) {
+            long long ncap = ob.ocap + ob.bufinc;
+            unsigned char *nb = realloc(ob.obuf, (size_t)ncap + 1);
+            if (!nb) { ret = Z_MEM_ERROR; break; }
+            ob.obuf = nb;
+            ob.ocap = ncap;
+            cur_length += increment;
+            ob.owrite = cur_length;
+            z->stream.next_out = ob.obuf + cur_length;
+            increment = ob.bufinc;
+            z->stream.avail_out = (uInt)increment;
+            ob.bufinc *= 2;
+        }
+        ret = deflate(&z->stream, Z_NO_FLUSH);
+        if (ret != Z_OK) break;
+    }
+
+    z->compressedBytes += cur_length + increment - prefix - (long long)z->stream.avail_out;
+    z->uncompressedBytes += in_len - (long long)z->stream.avail_in;
+    z->last_error = ret;
+    if (ret == Z_OK) {
+        long long written = (long long)(z->stream.next_out - ob.obuf);
+        if (written < 0) written = 0;
+        if (out_cell) {
+            PerlValue *ns = perl_alloc_string_len((const char *)ob.obuf, written);
+            perl_assign(out_cell, ns);
+            perl_free(ns);
+        }
+    }
+    nst_z_out_free(&ob);
+    return nst_z_status(ret);
+}
+
+/* ── flush ───────────────────────────────────────────────────────────────── */
+
+static PerlValue *nst_z_flush(PerlZStream *z, PerlArray *args) {
+    PerlValue *out_arg = (args && args->len > 0) ? args->elems[0] : perl_alloc_undef();
+    int f = (args && args->len > 1) ? (int)perl_to_int(args->elems[1]) : Z_FINISH;
+    PerlValue *out_cell = nst_z_out_cell(out_arg, "flush");
+    ZOutBuf ob;
+    long long cur_length, increment, prefix, availableout;
+    int ret = Z_OK;
+
+    if (nst_z_out_setup(&ob, out_cell, 0, (z->flags & ZLIB_FLAG_LIMIT_OUTPUT) != 0,
+                        (z->flags & ZLIB_FLAG_APPEND) != 0, z->bufsize) != 0)
+        return nst_z_status(Z_MEM_ERROR);
+
+    if (z->dp_outlen > 0) {
+        long long plen = z->dp_outlen;
+        if (ob.ocap - ob.owrite < plen) {
+            long long ncap = ob.ocap + plen + 1;
+            unsigned char *nb = realloc(ob.obuf, (size_t)ncap + 1);
+            if (nb) { ob.obuf = nb; ob.ocap = ncap; }
+        }
+        if (ob.ocap - ob.owrite >= plen) {
+            memcpy(ob.obuf + ob.owrite, z->dp_out, (size_t)plen);
+            ob.owrite += plen;
+            z->dp_outlen = 0;
+            free(z->dp_out);
+            z->dp_out = NULL;
+        }
+    }
+
+    prefix = cur_length = ob.owrite;
+    increment = ob.ocap - cur_length;
+    z->stream.next_out = ob.obuf + cur_length;
+    z->stream.avail_out = (uInt)increment;
+
+    for (;;) {
+        if (z->stream.avail_out == 0) {
+            long long ncap = ob.ocap + ob.bufinc;
+            unsigned char *nb = realloc(ob.obuf, (size_t)ncap + 1);
+            if (!nb) { ret = Z_MEM_ERROR; break; }
+            ob.obuf = nb;
+            ob.ocap = ncap;
+            cur_length += increment;
+            ob.owrite = cur_length;
+            z->stream.next_out = ob.obuf + cur_length;
+            increment = ob.bufinc;
+            z->stream.avail_out = (uInt)increment;
+            ob.bufinc *= 2;
+        }
+        availableout = (long long)z->stream.avail_out;
+        ret = deflate(&z->stream, f);
+        /* Ignore the second of two consecutive flushes: */
+        if (availableout == (long long)z->stream.avail_out && ret == Z_BUF_ERROR)
+            ret = Z_OK;
+        /* deflate has finished flushing only when it hasn't used up all the
+           available space in the output buffer: */
+        if (z->stream.avail_out != 0 || ret != Z_OK)
+            break;
+    }
+
+    ret = (ret == Z_STREAM_END ? Z_OK : ret);
+    z->last_error = ret;
+    z->compressedBytes += cur_length + increment - prefix - (long long)z->stream.avail_out;
+    if (ret == Z_OK) {
+        long long written = (long long)(z->stream.next_out - ob.obuf);
+        if (written < 0) written = 0;
+        if (out_cell) {
+            PerlValue *ns = perl_alloc_string_len((const char *)ob.obuf, written);
+            perl_assign(out_cell, ns);
+            perl_free(ns);
+        }
+    }
+    nst_z_out_free(&ob);
+    return nst_z_status(ret);
+}
+
+/* ── inflate ─────────────────────────────────────────────────────────────── */
+
+static PerlValue *nst_z_inflate(PerlZStream *z, PerlArray *args) {
+    PerlValue *in_arg  = (args && args->len > 0) ? args->elems[0] : perl_alloc_undef();
+    PerlValue *out_arg = (args && args->len > 1) ? args->elems[1] : perl_alloc_undef();
+    PerlValue *in_cell  = nst_z_deref_fwd(in_arg, "inflate");
+    PerlValue *out_cell = nst_z_out_cell(out_arg, "inflate");
+    long long in_len = 0, origlen = 0;
+    char *in_bytes = in_cell ? perl_to_string_dup_len(in_cell, &in_len) : strdup("");
+    ZOutBuf ob;
+    long long cur_length = 0, increment = 0, prefix_length = 0;
+    int ret = Z_OK;
+    int limit   = (z->flags & ZLIB_FLAG_LIMIT_OUTPUT)  != 0;
+    int consume = (z->flags & ZLIB_FLAG_CONSUME_INPUT) != 0;
+    int append  = (z->flags & ZLIB_FLAG_APPEND)        != 0;
+
+    if (consume && in_cell && (in_cell->flags & PV_FLAG_IMMORTAL))
+        perl_die_croak("Compress::Raw::Zlib::Inflate::inflate input parameter "
+                       "cannot be read-only when ConsumeInput is specified");
+
+    origlen = in_len;
+    if (nst_z_stage_input(z, in_bytes, in_len) != 0) {
+        free(in_bytes);
+        return nst_z_status(Z_MEM_ERROR);
+    }
+    free(in_bytes);
+
+    if (nst_z_out_setup(&ob, out_cell, 1, limit, append, z->bufsize) != 0)
+        return nst_z_status(Z_MEM_ERROR);
+
+    /* XS: avail_out starts at 0 ("assume no output buffer"); the stream output
+       pointers are only set up when there is spare capacity (SvLEN > cur+1),
+       which with exactly-sized strings happens only via the LIMIT_OUTPUT
+       grow inside nst_z_out_setup. */
+    prefix_length = cur_length = ob.owrite;
+    z->stream.next_out = ob.obuf + cur_length;
+    z->stream.avail_out = 0;
+    if (ob.ocap > cur_length + 1) {
+        increment = ob.ocap - cur_length - 1;
+        z->stream.avail_out = (uInt)increment;
+    } else {
+        increment = 0;
+    }
+
+    z->bytesInflated = 0;
+    ret = Z_OK;
+
+    while (ret == Z_OK) {
+        if (z->stream.avail_out == 0) {
+            long long ncap = ob.ocap + ob.bufinc + 1;
+            unsigned char *nb = realloc(ob.obuf, (size_t)ncap + 1);
+            if (!nb) { ret = Z_MEM_ERROR; break; }
+            ob.obuf = nb;
+            ob.ocap = ncap;
+            cur_length += increment;
+            ob.owrite = cur_length;
+            z->stream.next_out = ob.obuf + cur_length;
+            increment = ob.bufinc;
+            z->stream.avail_out = (uInt)increment;
+            ob.bufinc *= 2;
+        }
+        ret = inflate(&z->stream, Z_SYNC_FLUSH);
+
+        if (ret == Z_NEED_DICT && z->dictionary &&
+            z->dictionary->tag == PERL_STRING && z->dictionary->slen > 0) {
+            z->dict_adler = z->stream.adler;
+            ret = inflateSetDictionary(&z->stream,
+                (const Bytef *)z->dictionary->sval, (uInt)z->dictionary->slen);
+            if (ret == Z_OK) continue;
+        }
+
+        if (limit && (ret == Z_OK || ret == Z_BUF_ERROR)) {
+            if (z->stream.avail_out == 0) ret = Z_BUF_ERROR;
+            break;
+        }
+        if (ret == Z_STREAM_ERROR || ret == Z_MEM_ERROR ||
+            ret == Z_DATA_ERROR || ret == Z_STREAM_END)
+            break;
+        if (ret == Z_BUF_ERROR) {
+            if (z->stream.avail_out == 0) continue;
+            if (z->stream.avail_in == 0) { ret = Z_OK; break; }
+        }
+    }
+
+    z->last_error = ret;
+    if (ret == Z_OK || ret == Z_STREAM_END || ret == Z_BUF_ERROR || ret == Z_DATA_ERROR) {
+        long long written = (long long)(z->stream.next_out - ob.obuf) - prefix_length;
+        if (written < 0) written = 0;
+        z->bytesInflated = written;
+        z->uncompressedBytes += written;
+        z->compressedBytes += origlen - (long long)z->stream.avail_in;
+        if (out_cell) {
+            PerlValue *ns = perl_alloc_string_len((const char *)ob.obuf,
+                                                  prefix_length + written);
+            perl_assign(out_cell, ns);
+            perl_free(ns);
+        }
+        if (z->flags & ZLIB_FLAG_CRC32)
+            z->crc32 = (unsigned int)crc32(z->crc32, ob.obuf + prefix_length,
+                                           (uInt)written);
+        if (z->flags & ZLIB_FLAG_ADLER32)
+            z->adler32 = (unsigned int)adler32(z->adler32, ob.obuf + prefix_length,
+                                               (uInt)written);
+        if (consume || limit)
+            nst_z_fixup_input(z, in_cell);
+    }
+    nst_z_out_free(&ob);
+    return nst_z_status(ret);
+}
+
+/* ── inflateSync ─────────────────────────────────────────────────────────── */
+
+static PerlValue *nst_z_inflate_sync(PerlZStream *z, PerlArray *args) {
+    PerlValue *in_arg = (args && args->len > 0) ? args->elems[0] : perl_alloc_undef();
+    PerlValue *in_cell = nst_z_deref_fwd(in_arg, "inflateSync");
+    long long in_len = 0;
+    char *in_bytes = in_cell ? perl_to_string_dup_len(in_cell, &in_len) : strdup("");
+    int ret;
+    if (nst_z_stage_input(z, in_bytes, in_len) != 0) {
+        free(in_bytes);
+        return nst_z_status(Z_MEM_ERROR);
+    }
+    free(in_bytes);
+    /* inflateSync doesn't create any output */
+    z->stream.next_out = NULL;
+    z->stream.avail_out = 0;
+    ret = inflateSync(&z->stream);
+    z->last_error = ret;
+    /* fix the input buffer (always, per the XS) */
+    nst_z_fixup_input(z, in_cell);
+    return nst_z_status(ret);
+}
+
+/* ── resets ──────────────────────────────────────────────────────────────── */
+
+static void nst_z_post_init(PerlZStream *z) {
+    z->compressedBytes = z->uncompressedBytes = 0;
+    z->last_error = 0;
+    if (z->flags & ZLIB_FLAG_CRC32)
+        z->crc32 = (unsigned int)crc32(0L, Z_NULL, 0);
+    if (z->flags & ZLIB_FLAG_ADLER32)
+        z->adler32 = (unsigned int)adler32(0L, Z_NULL, 0);
+}
+
+static PerlValue *nst_z_deflate_reset(PerlZStream *z) {
+    int ret = deflateReset(&z->stream);
+    if (ret == Z_OK) nst_z_post_init(z);
+    return nst_z_status(ret);
+}
+
+static PerlValue *nst_z_inflate_reset(PerlZStream *z) {
+    int ret = inflateReset(&z->stream);
+    if (ret == Z_OK) nst_z_post_init(z);
+    return nst_z_status(ret);
+}
+
+/* ── _deflateParams / deflateTune / set_Append ───────────────────────────── */
+
+/* flushParams: run deflateParams until it stops asking for more output space,
+   stashing the produced bytes for the next deflate/flush to prepend. */
+static int nst_z_flush_params(PerlZStream *z) {
+    int ret;
+    long long total = z->dp_outlen;
+    unsigned char *output = z->dp_out;
+    for (;;) {
+        long long ncap = total + z->bufsize;
+        unsigned char *nb = realloc(output, (size_t)ncap + 1);
+        if (!nb) { free(output); z->dp_out = NULL; z->dp_outlen = 0; return Z_MEM_ERROR; }
+        output = nb;
+        z->stream.next_in = NULL;
+        z->stream.avail_in = 0;
+        z->stream.next_out = output + total;
+        z->stream.avail_out = (uInt)z->bufsize;
+        ret = deflateParams(&z->stream, z->Level, z->Strategy);
+        if (ret == Z_STREAM_ERROR) {
+            free(output); z->dp_out = NULL; z->dp_outlen = 0;
+            return ret;
+        }
+        total += z->bufsize - (long long)z->stream.avail_out;
+        if (ret != Z_BUF_ERROR) break;
+    }
+    z->dp_out = output;
+    z->dp_outlen = total;
+    return ret;
+}
+
+static PerlValue *nst_z_deflate_params(PerlZStream *z, PerlArray *args) {
+    int flags    = (args && args->len > 0) ? (int)perl_to_int(args->elems[0]) : 0;
+    int level    = (args && args->len > 1) ? (int)perl_to_int(args->elems[1]) : z->Level;
+    int strategy = (args && args->len > 2) ? (int)perl_to_int(args->elems[2]) : z->Strategy;
+    long long bufsize = (args && args->len > 3) ? perl_to_int(args->elems[3]) : z->bufsize;
+    int changed = 0;
+    int ret;
+    if ((flags & 1) && level != z->Level)    { z->Level = level;    changed = 1; }
+    if ((flags & 2) && strategy != z->Strategy) { z->Strategy = strategy; changed = 1; }
+    if (flags & 4) z->bufsize = bufsize;
+    ret = changed ? nst_z_flush_params(z) : Z_OK;
+    return nst_z_status(ret);
+}
+
+static PerlValue *nst_z_deflate_tune(PerlZStream *z, PerlArray *args) {
+    int gl = (args && args->len > 0) ? (int)perl_to_int(args->elems[0]) : 0;
+    int ml = (args && args->len > 1) ? (int)perl_to_int(args->elems[1]) : 0;
+    int nl = (args && args->len > 2) ? (int)perl_to_int(args->elems[2]) : 0;
+    int mc = (args && args->len > 3) ? (int)perl_to_int(args->elems[3]) : 0;
+    return perl_alloc_int((long long)deflateTune(&z->stream, gl, ml, nl, mc));
+}
+
+static PerlValue *nst_z_set_append(PerlZStream *z, PerlArray *args) {
+    int mode = (args && args->len > 0) ? nst_truth(args->elems[0]) : 0;
+    int old = (z->flags & ZLIB_FLAG_APPEND) ? 1 : 0;
+    if (mode) z->flags |= ZLIB_FLAG_APPEND;
+    else      z->flags &= ~ZLIB_FLAG_APPEND;
+    return perl_alloc_bool(old);
+}
+
+/* ── the dispatcher ──────────────────────────────────────────────────────── */
+
+static PerlValue *nst_zlib_dispatch(PerlValue *obj, const char *method,
+                                    PerlArray *args) {
+    PerlZStream *z;
+    const char *cls = NULL;
+
+    if (!method) return NULL;
+
+    /* ── stream method: obj is a blessed XS_PTR stream object ── */
+    if (obj && obj->tag == PERL_XS_PTR) {
+        z = nst_zs(obj);
+        if (!z) return NULL;
+        /* Methods the .pm owns, or that clean up via the free hook — return
+           NULL so the compiled sub (or the free hook) handles them. */
+        if (!strcmp(method, "DESTROY") ||
+            !strcmp(method, "STORABLE_freeze") ||
+            !strcmp(method, "STORABLE_thaw") ||
+            !strcmp(method, "deflateParams") ||        /* .pm wrapper */
+            !strcmp(method, "DispStream"))
+            return NULL;
+        /* inflateScanStream: the .pm owns inflate (which delegates to the
+           unimplemented scan); scan/getEndOffset/createDeflateStream are out
+           of scope here. */
+        if (obj->blessed_class &&
+            strstr(obj->blessed_class, "inflateScanStream") != NULL) {
+            if (!strcmp(method, "inflate") || !strcmp(method, "scan") ||
+                !strcmp(method, "getEndOffset") ||
+                !strcmp(method, "createDeflateStream"))
+                return NULL;
+        }
+        if (!strcmp(method, "deflate"))      return nst_z_deflate(z, args);
+        if (!strcmp(method, "inflate"))      return nst_z_inflate(z, args);
+        if (!strcmp(method, "flush"))        return nst_z_flush(z, args);
+        if (!strcmp(method, "inflateSync"))  return nst_z_inflate_sync(z, args);
+        if (!strcmp(method, "deflateReset")) return nst_z_deflate_reset(z);
+        if (!strcmp(method, "inflateReset")) return nst_z_inflate_reset(z);
+        if (!strcmp(method, "_deflateParams")) return nst_z_deflate_params(z, args);
+        if (!strcmp(method, "deflateTune"))  return nst_z_deflate_tune(z, args);
+        if (!strcmp(method, "set_Append"))   return nst_z_set_append(z, args);
+        /* accessors */
+        if (!strcmp(method, "status"))            return perl_alloc_int(z->last_error);
+        if (!strcmp(method, "crc32"))             return perl_alloc_int((long long)z->crc32);
+        if (!strcmp(method, "adler32"))           return perl_alloc_int((long long)z->adler32);
+        if (!strcmp(method, "dict_adler"))        return perl_alloc_int((long long)z->dict_adler);
+        if (!strcmp(method, "compressedBytes"))   return perl_alloc_int(z->compressedBytes);
+        if (!strcmp(method, "uncompressedBytes")) return perl_alloc_int(z->uncompressedBytes);
+        if (!strcmp(method, "total_in"))          return perl_alloc_int((long long)z->stream.total_in);
+        if (!strcmp(method, "total_out"))         return perl_alloc_int((long long)z->stream.total_out);
+        if (!strcmp(method, "inflateCount"))      return perl_alloc_int(z->bytesInflated);
+        if (!strcmp(method, "get_Bufsize"))       return perl_alloc_int(z->bufsize);
+        if (!strcmp(method, "get_Level"))         return perl_alloc_int(z->Level);
+        if (!strcmp(method, "get_Strategy"))      return perl_alloc_int(z->Strategy);
+        if (!strcmp(method, "msg"))
+            return perl_alloc_string(z->stream.msg ? (char *)z->stream.msg : "");
+        return NULL;
+    }
+
+    /* ── class-string / functional form ──
+       A blessed object of some other class (e.g. the Parameters hash
+       ParseParameters returns) owns all its methods in the .pm — return NULL
+       so the compiled sub wins. Only a package-name string (or NULL) reaches
+       the module logic below. */
+    if (obj && obj->tag != PERL_STRING) return NULL;
+    if (obj && obj->tag == PERL_STRING && obj->sval) cls = obj->sval;
+    (void)cls;
+
+    /* Methods the .pm owns on the class itself. */
+    if (!strcmp(method, "new") || !strcmp(method, "import") ||
+        !strcmp(method, "unimport") || !strcmp(method, "AUTOLOAD") ||
+        !strcmp(method, "ParseParameters") ||
+        !strcmp(method, "STORABLE_freeze") || !strcmp(method, "STORABLE_thaw"))
+        return NULL;
+
+    if (!strcmp(method, "constant"))
+        return nst_z_constant_call(args && args->len ? args->elems[0]
+                                                     : perl_alloc_undef());
+
+    /* constructors */
+    if (!strcmp(method, "_deflateInit"))     return nst_z_deflate_init(args);
+    if (!strcmp(method, "_inflateInit"))     return nst_z_inflate_init(args, 0);
+    if (!strcmp(method, "_inflateScanInit")) return nst_z_inflate_init(args, 1);
+
+    /* module functions */
+    if (!strcmp(method, "zlib_version"))      return perl_alloc_string(ZLIB_VERSION);
+    if (!strcmp(method, "zlibng_version"))    return perl_alloc_string("");
+    if (!strcmp(method, "is_zlib_native"))    return perl_alloc_bool(1);
+    if (!strcmp(method, "is_zlibng_native"))  return perl_alloc_bool(0);
+    if (!strcmp(method, "is_zlibng_compat"))  return perl_alloc_bool(0);
+    if (!strcmp(method, "is_zlibng"))         return perl_alloc_bool(0);
+    if (!strcmp(method, "ZLIB_VERNUM"))       return perl_alloc_int(ZLIB_VERNUM);
+    if (!strcmp(method, "zlibCompileFlags"))
+        return perl_alloc_int((long long)zlibCompileFlags());
+    if (!strcmp(method, "ZLIBNG_VER_STATUS")) return perl_alloc_string("0");
+    if (!strcmp(method, "crc32"))             return nst_z_crc32_fn(args);
+    if (!strcmp(method, "adler32"))           return nst_z_adler32_fn(args);
+    if (!strcmp(method, "crc32_combine")) {
+        unsigned long c1 = (args && args->len > 0) ? (unsigned long)perl_to_int(args->elems[0]) : 0;
+        unsigned long c2 = (args && args->len > 1) ? (unsigned long)perl_to_int(args->elems[1]) : 0;
+        z_off_t l2 = (args && args->len > 2) ? (z_off_t)perl_to_int(args->elems[2]) : 0;
+        return perl_alloc_int((long long)crc32_combine(c1, c2, l2));
+    }
+    if (!strcmp(method, "adler32_combine")) {
+        unsigned long a1 = (args && args->len > 0) ? (unsigned long)perl_to_int(args->elems[0]) : 0;
+        unsigned long a2 = (args && args->len > 1) ? (unsigned long)perl_to_int(args->elems[1]) : 0;
+        z_off_t l2 = (args && args->len > 2) ? (z_off_t)perl_to_int(args->elems[2]) : 0;
+        return perl_alloc_int((long long)adler32_combine(a1, a2, l2));
+    }
+
+    /* Z_* / MAX_* / ZLIB_* constants called directly as subs. */
+    {
+        PerlValue *cv = nst_z_constant_sub(method);
+        if (cv) return cv;
+    }
+
+    return NULL;   /* not handled → user sub / normal error path */
+}
+
 /* ── Mojo::Util html_unescape / html_attr_unescape ───────────────────────
    Faithful port of Mojo::Util::_html / _entity. Operates on Perl code points:
    the input is UTF-8-decoded when it carries PV_FLAG_UTF8, otherwise each raw
@@ -3756,6 +4921,33 @@ static PerlValue *util_html_unesc_pv(PerlValue *v, int attr) {
     return r;
 }
 
+/* Mojo::BaseUtil::class_to_path — join '.', join('/', split(/::|'/, $class)),
+   'pm'.  "Foo::Bar" -> "Foo/Bar.pm", "FooBar" -> "FooBar.pm", the old-package
+   separator ' is treated like ::. A valid class name never carries a leading
+   or trailing separator (load_class's /^\w(?:[\w:']*\w)?$/ gate rejects those),
+   so a plain separator -> '/' replacement matches perl's split for every real
+   input. Was listed as a Mojo::Util export but never implemented, so it fell
+   through to undef and broke every caller that builds a module path from a
+   class name (Mojo::Loader::load_class's "Can't locate .. in \@INC" check). */
+static PerlValue *util_class_to_path_pv(PerlValue *v) {
+    long long n = 0;
+    char *s = util_dup_s(v, &n);
+    size_t need = (size_t)n + 8;   /* "::"(2) -> "/"(1) only shortens; ".pm" adds 3 */
+    char *out = malloc(need);
+    size_t o = 0;
+    size_t i = 0;
+    while (i < (size_t)n) {
+        if (s[i] == '\'') { out[o++] = '/'; i++; }
+        else if (s[i] == ':' && i + 1 < (size_t)n && s[i+1] == ':') { out[o++] = '/'; i += 2; }
+        else out[o++] = s[i++];
+    }
+    out[o++] = '.'; out[o++] = 'p'; out[o++] = 'm';
+    PerlValue *r = perl_alloc_string_len(out, (long long)o);
+    free(out);
+    free(s);
+    return r;
+}
+
 /* perl_util_call(name, args) — Mojo::Util native dispatch. `name` is the
    bare function name (as emitted by codegen for an imported call) or a
    fully-qualified `Mojo::Util::name`; the module qualifier, if any, is
@@ -3774,6 +4966,7 @@ PerlValue *perl_util_call(const char *name, PerlArray *args) {
     if (strcmp(bare, "unquote") == 0)         return util_unquote_pv(a0);
     if (strcmp(bare, "camelize") == 0)        return util_camelize_pv(a0);
     if (strcmp(bare, "decamelize") == 0)      return util_decamelize_pv(a0);
+    if (strcmp(bare, "class_to_path") == 0)   return util_class_to_path_pv(a0);
     if (strcmp(bare, "slugify") == 0)         return util_slugify_pv(a0, a1);
     if (strcmp(bare, "xml_escape") == 0)      return util_xml_pv(a0);
     if (strcmp(bare, "url_escape") == 0)      return util_url_esc_pv(a0, a1);

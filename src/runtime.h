@@ -699,6 +699,11 @@ PerlValue *perl_util_call(const char *name, PerlArray *args);
 PerlValue *perl_digest_method(PerlValue *obj, const char *method, PerlArray *args);
 void       perl_digest_free_pv(PerlValue *v);
 void       perl_digest_retain(PerlValue *v);
+/* Compress::Raw::Zlib native XS layer: refcount hooks for the blessed
+   PERL_XS_PTR stream objects (deflateStream/inflateStream), mirroring the
+   Digest pair. Called from perl_clone / perl_free / perl_assign. */
+void       perl_zlib_free_pv(PerlValue *v);
+void       perl_zlib_retain(PerlValue *v);
 /* Sub::Util::set_subname — debug name only; returns its 2nd arg (the code
    ref) unchanged. */
 PerlValue *perl_set_subname(PerlValue *name, PerlValue *code);

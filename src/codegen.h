@@ -475,6 +475,12 @@ private:
         branch's own my-decl emission reuses the pre-if placeholder (whose
         scope-exit free then dominates the if.end merge). */
      std::unordered_set<std::string> ifCondHoistNames_;
+     /* Names (bare, no '@') of array `my` decls inside a short-circuit
+        (&&/||//) RHS that hoistMyDeclsInRhs marked. The NK::My array case
+        backs them with an entry-block PerlArray* slot (which dominates uses
+        outside the RHS block) instead of a bare SSA value, and lookupArray
+        loads through it. Erased when the decl is emitted. */
+     std::unordered_set<std::string> arrayHoisitNames_;
      /* D223: scalar `my` placeholders hoisted to the enclosing block's
         entry so a `goto` that jumps past the declaration still dominates
         the scope-exit perl_free. Parallel to myHoisitNames_, but not

@@ -1726,6 +1726,8 @@ RT("perl_clear_named_captures", voidTy);
     RT("perl_uri_escape_utf8",  pv, pv, pv);
     /* Sub::Util */
     RT("perl_set_subname",      pv, pv, pv);
+    /* Mojo::Util monkey_patch (native; the re-export has no inlined body) */
+    RT("perl_monkey_patch",     pv, av);
     RT("perl_uri_unescape",     pv, pv);
     /* Test::More (native) */
     RT("perl_tm_set_plan",      voidTy, i64, i8p, i32);
@@ -3360,7 +3362,15 @@ void CodeGen::truncateCleanup(size_t from) {
 Value *CodeGen::lookupArray(const std::string &nm) {
     for (int i = (int)arrayScopes_.size() - 1; i >= 0; i--) {
         auto it = arrayScopes_[i].find(nm);
-        if (it != arrayScopes_[i].end()) return it->second;
+        if (it != arrayScopes_[i].end()) {
+            /* A short-circuit-RHS `my @arr` (D196 arrays) is backed by an
+               entry-block alloca slot so reads outside the RHS block load
+               through a dominating value; every other declareArray caller
+               stores a plain SSA PerlArray*, returned unchanged. */
+            if (auto *ai = llvm::dyn_cast<llvm::AllocaInst>(it->second))
+                return builder_.CreateLoad(perlPtrTy_, ai, nm + ".ld");
+            return it->second;
+        }
     }
     if (nm == "INC" || nm == "main::INC" || nm == "::INC")   /* #11: the runtime @INC */
         return callRT("perl_get_inc_array", {});
@@ -3758,7 +3768,15 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         return av;
     }
     if (n.kind == NK::DerefHash) {
+        /* D319: a deref's operand is ALWAYS scalar context (real perl).
+           Emitting it in the surrounding list context made a
+           context-sensitive call return a PERL_LIST_RESULT wrapper,
+           which perl_deref_hash/perl_deref_array turn into an empty
+           container: `my %h = %{f()}` silently lost f's value. */
+        int savedCallCtx = callCtx_;
+        callCtx_ = 0;
         Value *ref = emitExpr(*n.left);
+        callCtx_ = savedCallCtx;
         Value *hv  = callRT("perl_deref_hash", {ref});
         freeIfOwned(ref);
         Value *av = callRT("perl_array_new", {});
@@ -4223,7 +4241,16 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
     }
     if (n.kind == NK::DerefArray ||
         (n.kind == NK::PostfixDeref && n.sval == "all_array")) {
+        /* D319: a deref's operand is ALWAYS scalar context (real perl).
+           Emitting it in the surrounding list context made a
+           context-sensitive call return a PERL_LIST_RESULT wrapper,
+           which perl_deref_array turns into an empty array:
+           `my @a = @{f()}` silently lost f's value (the first call;
+           later calls hit the cached branch and looked fine). */
+        int savedCallCtx = callCtx_;
+        callCtx_ = 0;
         Value *ref = emitExpr(*n.left);
+        callCtx_ = savedCallCtx;
         Value *av = derefTemp(ref, false);
         if (hasContainerTie_ && !noTieSync_)
             av = callRT("perl_array_tie_sync", {av});
@@ -5253,11 +5280,38 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         !(n.sval.size() > 7 && n.sval.substr(0, 7) == "SUPER::") &&
         !(n.left && n.left->kind == NK::StringLit &&
           specialInvocants.count(n.left->sval))) {
-        Value *obj = emitExpr(*n.left);
+        /* D313: scalar context for a call-like invocant, as in the
+           scalar/void MethodCall path — the inner call of a chain must not
+           inherit this list context or it hands the dispatch a LIST_RESULT. */
+        Value *obj;
+        if (n.left && isCallLikeForContext(*n.left)) {
+            int savedInvCtx = callCtx_;
+            callCtx_ = 0;
+            obj = emitExpr(*n.left);
+            callCtx_ = savedInvCtx;
+        } else {
+            obj = emitExpr(*n.left);
+        }
         Value *argsArr = callRT("perl_array_new", {});
         /* #11: list arguments spread here too (`map { Job->new(@$_) }`
            passed the element count), as in the scalar-context method path */
-        for (auto &arg : n.args) flattenArgInto(argsArr, *arg);
+        /* Zlib output buffer: borrow the caller's cell (write-back), same
+           as the scalar-context method path above. */
+        int zlibOutIdx = -1;
+        if (n.sval == "deflate" || n.sval == "inflate") zlibOutIdx = 1;
+        else if (n.sval == "flush") zlibOutIdx = 0;
+        for (size_t ai = 0; ai < n.args.size(); ai++) {
+            auto &arg = n.args[ai];
+            if (zlibOutIdx >= 0 && (int)ai == zlibOutIdx
+                && arg->kind != NK::ArrayVar && arg->kind != NK::HashVar
+                && arg->kind != NK::DerefArray && arg->kind != NK::DerefHash
+                && arg->kind != NK::ArrayLit) {
+                Value *v = emitExpr(*arg);
+                callRT("perl_array_push_borrow", {argsArr, v});
+                continue;
+            }
+            flattenArgInto(argsArr, *arg);
+        }
         auto *i32Ty = Type::getInt32Ty(ctx_);
         Value *one = ConstantInt::get(i32Ty, 1);
         callRT("perl_push_call_frame",
@@ -14338,10 +14392,25 @@ Value *CodeGen::emitBlockLast(const Node &n) {
         /* #11: `eval { my $f = getpwuid(0) }` — a block ending in a
            `my $x = EXPR` declaration is worth its value (a copy: the
            variable's cell is freed when the block's scope ends) */
+        /* `state $x = EXPR` is the same shape as `my $x = EXPR` and must
+           yield the same value: a sub whose last statement is a `state`
+           decl returns the assigned expression (perl: the last expr is the
+           return value). Without this, `sub singleton { state $loop =
+           shift->new }` (Mojo::IOLoop) returned undef, so
+           `->singleton->reactor` died "Can't call method on unblessed
+           reference". `my` keeps its initializer in left/right; `state`
+           stores it in left only (parser.cpp StateDecl), so the shared
+           (left||right) test covers both. The read-back below clones, which
+           for a blessed ref shares the underlying pval (perl_ref_identity),
+           keeping `==` identity — the singleton stays a singleton. */
+        auto isDeclWithInit = [](const Node *d) {
+            return (d->kind == NK::My || d->kind == NK::StateDecl) &&
+                   (d->left || d->right);
+        };
         const Node *myLast = nullptr;
-        if (isLast && work->kind == NK::My && (work->left || work->right)) myLast = work;
+        if (isLast && isDeclWithInit(work)) myLast = work;
         else if (isLast && work->kind == NK::ExprStmt && work->left &&
-                 work->left->kind == NK::My && (work->left->left || work->left->right))
+                 isDeclWithInit(work->left.get()))
             myLast = work->left.get();
         /* the statement form keeps a scalar's name without its sigil */
         if (myLast && !myLast->name.empty() && myLast->name[0] != '@' && myLast->name[0] != '%') {
@@ -15085,7 +15154,20 @@ void CodeGen::emitStmtInner(const Node &n) {
                            {av, builder_.CreateLoad(perlPtrTy_, bs->second),
                             ConstantInt::get(Type::getInt32Ty(ctx_), 0)});
                 } else {
-                    declareArray(nm, av);
+                    if (arrayHoisitNames_.count(nm)) {
+                        /* D196 (arrays): a short-circuit RHS `my @arr` backs
+                           the array with an entry-block PerlArray* slot so
+                           reads outside the RHS block (the if body) load
+                           through a dominating alloca instead of the SSA
+                           value defined only in the RHS block. */
+                        auto *arrSlot = createEntryAlloca(perlPtrTy_, nullptr,
+                                                          nm + ".arr");
+                        builder_.CreateStore(av, arrSlot);
+                        declareArray(nm, arrSlot);
+                        arrayHoisitNames_.erase(nm);
+                    } else {
+                        declareArray(nm, av);
+                    }
                     if (bs != blockStaticGv_.end()) builder_.CreateStore(av, bs->second);   /* D296 */
                     else if (!(n.ival & 1)) trackLexicalContainer(nm, av, false, &n);
                 }
@@ -15960,6 +16042,11 @@ void CodeGen::emitStmtInner(const Node &n) {
             } else if (br.cond->kind == NK::BinOp &&
                        (br.cond->sval == "&&" || br.cond->sval == "||" ||
                         br.cond->sval == "//")) {
+                collectMyDeclsInRhs(*br.cond, decls);
+            } else if (br.cond->kind == NK::DefinedFunc ||
+                       br.cond->kind == NK::ExistsFunc ||
+                       br.cond->kind == NK::ScalarFunc ||
+                       br.cond->kind == NK::UndefFunc) {
                 collectMyDeclsInRhs(*br.cond, decls);
             }
             for (auto *mn : decls) {
@@ -17752,6 +17839,21 @@ Value *CodeGen::emitExpr(const Node &n) {
         }
     }
     switch (n.kind) {
+    case NK::FlatBlock: {
+         /* The parser wraps an expression-position `local` as
+            FlatBlock [localStmt, value-readback] (see parsePrimary's
+            KW_LOCAL case). Run every element but the last as a statement
+            in the CURRENT scope — no scope push, so the `local`'s restore
+            lands on the enclosing block's exit, not here — then yield the
+            last element's value (the target read-back = the assigned
+            value). Statement-position FlatBlocks (list-form `my`/`local`,
+            chained `local`, bare blocks) never reach emitExpr, so this
+            case only serves the expression-position wrapper. */
+         for (size_t si = 0; si + 1 < n.args.size(); si++)
+             emitStmt(*n.args[si]);
+         if (n.args.empty()) return perlUndef();
+         return emitExpr(*n.args.back());
+     }
     case NK::Block: {
          /* D215 1b: `do { BLOCK }` is an expression whose value is the
             block's last value, evaluated in the CALLER's context — same as
@@ -18234,6 +18336,21 @@ Value *CodeGen::emitExpr(const Node &n) {
     }
 
     case NK::PosFunc: {
+        if (n.sval == "set") {
+            /* `pos = EXPR` — store onto $_ (the last matched string;
+               bareword pos is $_-tied, exactly what pos() reads). The
+               expression's value is EXPR (the assigned value). str is a
+               borrowed pointer (a slot load or the global $_ ref), matching
+               the read path below, which also does not free it. */
+            Value *str;
+            if (auto *slot = lookupVar("_"))
+                str = builder_.CreateLoad(perlPtrTy_, slot, "pos_set_slot");
+            else
+                str = callRT("perl_get_dollar_under", {});
+            Value *val = emitExpr(*n.left);
+            callRT("perl_set_pos_str", {str, val});
+            return val;
+        }
         Value *str;
         if (n.left) {
             str = emitExpr(*n.left);
@@ -19967,6 +20084,9 @@ Value *CodeGen::emitExpr(const Node &n) {
                 auto *fn    = builder_.GetInsertBlock()->getParent();
                 auto *rhsBB = BasicBlock::Create(ctx_, "sca.rhs", fn);
                 auto *endBB = BasicBlock::Create(ctx_, "sca.end", fn);
+                /* D196: hoist any `my` decl in the RHS (see the general
+                   case below) so its placeholder dominates the merge. */
+                hoistMyDeclsInRhs(*n.right);
                 builder_.CreateCondBr(test, endBB, rhsBB);
                 builder_.SetInsertPoint(rhsBB);
                 Value *rhsVal = emitExpr(*n.right);
@@ -19988,6 +20108,13 @@ Value *CodeGen::emitExpr(const Node &n) {
             auto *fn    = builder_.GetInsertBlock()->getParent();
             auto *rhsBB = BasicBlock::Create(ctx_, "sca.rhs", fn);
             auto *endBB = BasicBlock::Create(ctx_, "sca.end", fn);
+            /* D196 (same as the &&/||/`//` BinOp paths): hoist any `my` decl
+               in the RHS so its placeholder is allocated in THIS preheader
+               (dominating the sca.end merge) instead of inside rhsBB —
+               otherwise the scope-cleanup free in a non-rhsBB block fails
+               the dominance verify (Mojo::Content::MultiPart's
+               `${$self->{part_count} //= \my $count}++`). */
+            hoistMyDeclsInRhs(*n.right);
             Value *lhsVal = builder_.CreateLoad(perlPtrTy_, lhsPtr);
             Value *test;
             if (n.sval == "//")
@@ -22782,6 +22909,12 @@ Value *CodeGen::emitExpr(const Node &n) {
                 if (captureSigils[i] == '@') decl = lookupArray(nm);
                 else if (captureSigils[i] == '%') decl = lookupHash(nm);
                 else decl = lookupVar(nm);
+                /* A slot-backed (hoisted) array read returns a load from its
+                   entry-block alloca; declSeq_ is keyed by the alloca. */
+                if (decl) {
+                    if (auto *li = llvm::dyn_cast<llvm::LoadInst>(decl))
+                        decl = li->getPointerOperand();
+                }
                 auto it = decl ? declSeq_.find(decl) : declSeq_.end();
                 seq[i] = (1ULL << 32) + (it != declSeq_.end() ? it->second : 0);
             }
@@ -23176,7 +23309,26 @@ Value *CodeGen::emitExpr(const Node &n) {
     }
 
     case NK::MethodCall: {
-        Value *obj = emitExpr(*n.left);
+        /* D313: a method's invocant is a single value, so real Perl evaluates
+           it in SCALAR context even when the method call itself sits in list
+           or void context (`my @x = $o->a->b` calls `a` in scalar context; a
+           void chain `$o->a->b` likewise — verified with wantarray probes).
+           callCtx_ is a flat field with no invocant awareness, so without
+           this the inner call of a chain inherited the statement's list/void
+           context: a list-returning accessor (e.g. a Mojolicious `has`
+           default) handed the next dispatch a PERL_LIST_RESULT and the chain
+           died with "Can't call method ... on unblessed reference". Force
+           scalar around a call-like invocant; the method's own wantarray push
+           below still reads the restored statement context. */
+        Value *obj;
+        if (n.left && isCallLikeForContext(*n.left)) {
+            int savedInvCtx = callCtx_;
+            callCtx_ = 0;
+            obj = emitExpr(*n.left);
+            callCtx_ = savedInvCtx;
+        } else {
+            obj = emitExpr(*n.left);
+        }
         Value *argsArr = callRT("perl_array_new", {});
         /* The argument array is this call's own: free it after the call
            (its elements are clones). read/sysread push the caller's
@@ -23191,16 +23343,37 @@ Value *CodeGen::emitExpr(const Node &n) {
             if (objOwned)
                 callRT("perl_free_unless_returned", {obj, result});
         };
-        for (auto &arg : n.args) {
+        /* Compress::Raw::Zlib stream methods mutate their output buffer in
+           place (deflate/inflate write args[1], flush writes args[0]); pass
+           the caller's cell so the native XS write-back lands, exactly like
+           read/sysread's buffer. A list in that slot is not a buffer. */
+        int zlibOutIdx = -1;
+        if (n.sval == "deflate" || n.sval == "inflate") zlibOutIdx = 1;
+        else if (n.sval == "flush") zlibOutIdx = 0;
+
+        for (size_t ai = 0; ai < n.args.size(); ai++) {
+            auto &arg = n.args[ai];
             /* read/sysread mutate the buffer scalar in place. A list
                in that slot is not a buffer, so it still flattens. */
-            if ((n.sval == "read" || n.sval == "sysread") && arg == n.args[0]
+            if ((n.sval == "read" || n.sval == "sysread") && ai == 0
                 && arg->kind != NK::ArrayVar && arg->kind != NK::HashVar
                 && arg->kind != NK::DerefArray && arg->kind != NK::DerefHash
                 && arg->kind != NK::ArrayLit) {
                 Value *v = emitExpr(*arg);
                 /* #11: borrowed, so method dispatch passes the caller's
                    cell itself (a native read, IO::Zlib's, writes it) */
+                callRT("perl_array_push_borrow", {argsArr, v});
+                continue;
+            }
+            /* Zlib output buffer: borrow the caller's cell so the native
+               XS write-back (perl_assign) lands in the caller's variable.
+               argsAliased stays false, so releaseCallArgs still frees the
+               array but perl_array_free_except skips the borrowed cell. */
+            if (zlibOutIdx >= 0 && (int)ai == zlibOutIdx
+                && arg->kind != NK::ArrayVar && arg->kind != NK::HashVar
+                && arg->kind != NK::DerefArray && arg->kind != NK::DerefHash
+                && arg->kind != NK::ArrayLit) {
+                Value *v = emitExpr(*arg);
                 callRT("perl_array_push_borrow", {argsArr, v});
                 continue;
             }
@@ -24058,11 +24231,45 @@ bool CodeGen::isExplicitListKind(const Node &n) {
          if (n.left) collectMyDeclsInRhs(*n.left, out);
          return;
      }
-     /* Nested short-circuit operands are all in the same evaluation. */
-     if (n.kind == NK::BinOp &&
-         (n.sval == "&&" || n.sval == "||" || n.sval == "//")) {
+     /* A binary operator's operands are all evaluated as part of this RHS —
+        both the short-circuit `&&`/`||`//` (Mojo's `$x //= ...` style chains)
+        and any other operator (Mojo::JSON's `length((my $dummy = '') &
+        $value)` — the `&` operand holds a `my`). A `my` decl nested under
+        `&`, `+`, `.`, a comparison, etc. is evaluated in this RHS and must
+        be hoisted so its placeholder dominates the merge. */
+     if (n.kind == NK::BinOp) {
          if (n.left) collectMyDeclsInRhs(*n.left, out);
          if (n.right) collectMyDeclsInRhs(*n.right, out);
+     }
+     /* Named-unary / wrapper builtins hold a single operand expression in
+        `left` (length($x), chomp($x), ...). A `my` decl inside that operand
+        (Mojo::JSON's `length((my $dummy = '') & $value)`) is evaluated as
+        part of this RHS. The DefinedFunc/ExistsFunc/... group above covers
+        the common `defined(my $x = ...)`; LengthFunc reaches its operand
+        the same way. */
+     if (n.kind == NK::LengthFunc) {
+         if (n.left) collectMyDeclsInRhs(*n.left, out);
+         return;
+     }
+     /* Compound-assign (`//=` / `||=` / `&&=` / …): BOTH the target
+        (left) and the value (right) are evaluated as part of this RHS,
+        and the value is the short-circuit's RHS block (sca.rhs) — a `my`
+        nested there (Mojo::Content::MultiPart's
+        `${$self->{part_count} //= \my $count}++`) must be hoisted or its
+        placeholder is allocated inside sca.rhs and freed from a block it
+        doesn't dominate. */
+     if (n.kind == NK::CompoundAssign) {
+         if (n.left) collectMyDeclsInRhs(*n.left, out);
+         if (n.right) collectMyDeclsInRhs(*n.right, out);
+         return;
+     }
+     /* `\my $x` (RefScalar) and `${ EXPR }` (SymbolicDeref) are pure
+        expression wrappers — their operand is evaluated as part of this
+        RHS. A `my` under them (the `\my` above, or any decl inside `${}`)
+        is still part of the short-circuit RHS and must be hoisted. */
+     if (n.kind == NK::RefScalar || n.kind == NK::SymbolicDeref) {
+         if (n.left) collectMyDeclsInRhs(*n.left, out);
+         return;
      }
      for (const auto &a : n.args) collectMyDeclsInRhs(*a, out);
  }
@@ -24080,16 +24287,33 @@ bool CodeGen::isExplicitListKind(const Node &n) {
          hoist) doesn't wrongly reuse a placeholder that doesn't exist in its
          own scope. Names hoisted by the enclosing if/elsif condition's
          pre-hoist (ifCondHoistNames_) are preserved so this branch's my-decl
-         reuses the pre-if placeholder. */
+         reuses the pre-if placeholder.
+         A name still declared in the CURRENT scope (scopes_.back()) is also
+         preserved: its placeholder does exist and dominates here, so a
+         re-emission of the SAME short-circuit RHS (e.g. `${EXPR}++` evaluating
+         EXPR twice — Mojo::Content::MultiPart's `${... //= \my $count}++`)
+         must reuse it. Erasing it here left the second emission's `my` to
+         mint a fresh branch-local placeholder whose scope-exit free failed
+         the dominance verify. */
       for (auto it = myHoisitNames_.begin(); it != myHoisitNames_.end(); )
-          if (!ifCondHoistNames_.count(*it)) it = myHoisitNames_.erase(it);
+          if (!ifCondHoistNames_.count(*it) && !scopes_.back().count(*it))
+              it = myHoisitNames_.erase(it);
           else ++it;
       std::vector<const Node *> decls;
       collectMyDeclsInRhs(rhsNode, decls);
       llvm::Value *first = nullptr;
      for (const Node *mn : decls) {
          std::string nm = mn->name;
-         if (!nm.empty() && nm[0] == '$') nm = nm.substr(1);
+         if (nm.empty()) continue;
+         if (nm[0] == '@') {
+             /* Array: mark it so the NK::My array case backs it with an
+                entry-block PerlArray* slot (which dominates uses outside
+                this short-circuit RHS block) instead of a bare SSA value
+                that only the RHS block defines. */
+             arrayHoisitNames_.insert(nm.substr(1));
+             continue;
+         }
+         if (nm[0] == '$') nm = nm.substr(1);
          if (nm.empty()) continue;
          if (scopes_.back().count(nm)) continue;  /* already hoisted/declared */
          auto *alloca = createEntryAlloca(perlPtrTy_, nullptr, mn->name);
@@ -26155,6 +26379,15 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *r = callRT("perl_set_subname", {nameArg, codeArg});
         freeIfOwned(nameArg);
         return r;
+    }
+    /* ── Mojo::Util monkey_patch (native) ── Mojo::Util is native, so the
+       monkey_patch it re-exports from Mojo::BaseUtil has no inlined body;
+       dispatch the importMap'd name to perl_monkey_patch, which installs
+       each ($class::name => $sub) pair through perl_glob_assign. */
+    if (n.name == "Mojo::Util::monkey_patch" || n.name == "monkey_patch") {
+        Value *av = callRT("perl_array_new", {});
+        for (auto &a : n.args) pushExprValue(av, *a);
+        return callRT("perl_monkey_patch", {av});
     }
     /* ── File::Spec / File::Spec::Functions / File::Spec::Unix ──
        Method calls (File::Spec->catfile) are intercepted in the MethodCall

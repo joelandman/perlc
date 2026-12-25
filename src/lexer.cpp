@@ -119,6 +119,18 @@ Token Lexer::readNumber() {
         while (isxdigit(peek())) pos_++;
         return {TK::INT, src_.substr(start, pos_ - start), line_};
     }
+    /* Perl 5.14+ binary literal: 0b10000000 / 0B10000000. Without this the
+       generic digit loop below lexes the leading `0` alone and leaves
+       `b10000000` as a bareword — Mojo::WebSocket's `0b10000000` FIN-bit
+       mask was a hard parse error. Readability underscores are consumed and
+       stripped, matching the decimal path. */
+    if (peek() == '0' && (peek(1) == 'b' || peek(1) == 'B')) {
+        pos_ += 2;
+        while (peek() == '0' || peek() == '1' || peek() == '_') pos_++;
+        std::string btxt = src_.substr(start, pos_ - start);
+        std::string clean; for (char c : btxt) if (c != '_') clean += c;
+        return {TK::INT, clean, line_};
+    }
     while (isdigit(peek()) || peek() == '_') pos_++;
     if (peek() == '.' && isdigit(peek(1))) {
         isFloat = true; pos_++;
@@ -1373,8 +1385,19 @@ std::vector<Token> Lexer::tokenize() {
                         so `//` after it is defined-or, not an empty regex bind. */
                     case TK::PLUS_PLUS: case TK::MINUS_MINUS:
                         return true;
-                    default: return false;
+                    default: break;
                 }
+                /* A keyword used as a METHOD NAME — `$obj->not // []` — is a
+                   value (the method's result), so a following `//` is
+                   defined-or, not an empty-regex bind. The token before the
+                   method name is `->`. (Mojo::UserAgent::Proxy's
+                   `@{$_[0]->not // []}`: `not` lexes as KW_NOT, which is not
+                   in the value list above, so `//` lexed as a regex and the
+                   deref's `}` was never matched.) This does NOT touch a bare
+                   `not /re/` (no `->` before `not`), which stays a regex. */
+                if (toks.size() >= 2 && toks[toks.size() - 2].kind == TK::ARROW)
+                    return true;
+                return false;
             }();
             pos_++; /* consume '/' */
             if (afterValue) {

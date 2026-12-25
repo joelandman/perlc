@@ -263,7 +263,12 @@ private:
     NodePtr     parseAmpSubTest(int line, bool hasParen, bool isExists);
     NodePtr     parseAnonSubBody(int line, const std::string &proto,
                                  NodePtr sigPrefix = nullptr);
-    NodePtr parseStringInterp(const std::string &raw, int line);
+    /* regexMode: scanning a REGEX pattern (interpRegexPattern) rather than a
+       double-quoted string. In a regex `$` is the end-of-string anchor, so
+       `$` + punctuation (`$)` `$(` `$!` ...) and the format special vars are
+       literal text, never interpolations (D315). Strings keep Perl's real
+       special-variable behavior. */
+    NodePtr parseStringInterp(const std::string &raw, int line, bool regexMode = false);
     NodePtr parseSubscript(NodePtr base, int line); /* chains ->[]/->{}  */
     NodePtr parseHashKeySingle(); /* $h{"a","b"} multi-dim-emulation key */
     /* D120: subscript group(s) inside interpolated strings — see

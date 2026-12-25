@@ -95,6 +95,7 @@ static void traceModuleLoad(const char *kind, const std::string &modName,
     std::cerr << '\n';
 }
 
+
 /* D261: compile-time use/require searches the same host @INC tail as
    runtime require (D254). -I, PERL5LIB, script dir, and lib/ stay in
    front. Empty vendor* values are skipped. */
@@ -1396,7 +1397,14 @@ static void rewriteMojoHas(std::vector<Token> &result)
                 if (knd == TK::LPAREN || knd == TK::LBRACE || knd == TK::LBRACKET) depth++;
                 else if (knd == TK::RPAREN || knd == TK::RBRACE || knd == TK::RBRACKET) depth--;
                 else if (knd == TK::SEMI && depth == 0) { semiIdx = p; break; }
-                else if (knd == TK::FATARROW && depth == 0) arrowIdx = p;
+                /* The FIRST top-level `=>` separates the attr name(s) from the
+                   default; anything after it is an option (`has parent => undef,
+                   weak => 1`). Taking the LAST one made `weak => 1`'s `1` the
+                   "default", so the emitted accessor stored/returned 1 for an
+                   unset attribute (the Mojolicious::Routes::Route `parent`
+                   bug). `=>` inside a default's sub/hash body sits at depth
+                   >= 1 and is never seen here. */
+                else if (knd == TK::FATARROW && depth == 0 && arrowIdx == std::string::npos) arrowIdx = p;
             }
             if (semiIdx == result.size()) { out.push_back(t); k++; continue; }
 
@@ -1427,15 +1435,39 @@ static void rewriteMojoHas(std::vector<Token> &result)
             std::vector<std::string> names;
             std::string defaultExpr;      /* non-empty only for a constant default */
             bool hasDefault = false, isCodeDefault = false;
+            size_t codeBodyStart = 0, codeBodyEnd = 0;  /* code-default body token range */
 
             if (result[k + 1].kind == TK::LBRACKET) {
-                /* array-of-names: has ['a','b'] => V  -> one accessor each */
+                /* array-of-names: has ['a','b'] / [qw(a b)] => V -> one
+                   accessor each. The contents sit INSIDE the array's [ ], so
+                   skip the opening bracket and scan at bracket depth 0,
+                   breaking at the matching ']'. A qw() list lexes to ONE
+                   TK::QWORDS token whose text is the raw space-joined words
+                   (lexer.cpp), so split it; plain STRING/IDENT names are
+                   taken as-is and commas/punctuation ignored. (The old scan
+                   started AT the '[' so every content token was at depth >=1
+                   and the d==0 name check never matched — the array form never
+                   collected a name and fell through as unclassifiable.) */
                 int d = 0;
-                for (size_t p = k + 1; p < semiIdx; p++) {
+                for (size_t p = k + 2; p < semiIdx; p++) {
                     TK knd = result[p].kind;
                     if (knd == TK::LBRACKET || knd == TK::LPAREN || knd == TK::LBRACE) { d++; continue; }
-                    if (knd == TK::RBRACKET || knd == TK::RPAREN || knd == TK::RBRACE) { if (--d == 0) break; continue; }
-                    if (d == 0 && isNameTok(result[p])) {
+                    if (knd == TK::RBRACKET || knd == TK::RPAREN || knd == TK::RBRACE) {
+                        if (d == 0) break;   /* the array's own closing bracket */
+                        d--; continue;
+                    }
+                    if (d != 0) continue;
+                    if (result[p].kind == TK::QWORDS) {
+                        const std::string &w = result[p].text;
+                        size_t i = 0;
+                        while (i < w.size()) {
+                            while (i < w.size() && isspace((unsigned char)w[i])) i++;
+                            size_t j = i;
+                            while (j < w.size() && !isspace((unsigned char)w[j])) j++;
+                            if (j > i) names.push_back(w.substr(i, j - i));
+                            i = j;
+                        }
+                    } else if (isNameTok(result[p])) {
                         names.push_back(result[p].text);
                     }
                 }
@@ -1474,7 +1506,13 @@ static void rewriteMojoHas(std::vector<Token> &result)
                            token — a parse error on Mojo/Log.pm's `has handle`)
                            and glued adjacent IDENTs together (`STDERR unless`
                            became `STDERRunless`). Emitting the tokens as-is
-                           preserves strings, `->`, and word boundaries. */
+                           preserves strings, `->`, and word boundaries.
+                           The default sub is named per attribute name and is
+                           emitted in the accessor loop below (makeMojoAccessor
+                           references __mojo_default__<its own name>), so a
+                           multi-name `has [qw(a b)] => sub {...}` gets one
+                           default sub per name instead of all but the first
+                           referencing an undefined sub. */
                         size_t bodyStart = valStart + 1;
                         if (bodyStart < semiIdx && result[bodyStart].kind == TK::LBRACE) {
                             int d = 0;
@@ -1484,14 +1522,8 @@ static void rewriteMojoHas(std::vector<Token> &result)
                                 if (knd == TK::LBRACE || knd == TK::LPAREN || knd == TK::LBRACKET) d++;
                                 else if (knd == TK::RBRACE || knd == TK::RPAREN || knd == TK::RBRACKET) { if (--d == 0) { bodyEnd = p; break; } }
                             }
-                            std::string hdrSrc = "sub __mojo_default__" + names.front() + " {";
-                            std::vector<Token> hdrToks = Lexer(hdrSrc).tokenize();
-                            if (!hdrToks.empty() && hdrToks.back().kind == TK::EOF_TOK) hdrToks.pop_back();
-                            for (auto &tok : hdrToks) out.push_back(tok);
-                            for (size_t p = bodyStart + 1; p < bodyEnd; p++)
-                                out.push_back(result[p]);
-                            out.push_back({TK::RBRACE, "}", 0});
-                            out.push_back({TK::SEMI, ";", 0});
+                            codeBodyStart = bodyStart + 1;
+                            codeBodyEnd = bodyEnd;
                             isCodeDefault = true;
                             hasDefault = true;
                         }
@@ -1499,6 +1531,16 @@ static void rewriteMojoHas(std::vector<Token> &result)
                 }
                 /* emit one accessor per name */
                 for (const std::string &nm : names) {
+                    if (isCodeDefault) {
+                        std::string hdrSrc = "sub __mojo_default__" + nm + " {";
+                        std::vector<Token> hdrToks = Lexer(hdrSrc).tokenize();
+                        if (!hdrToks.empty() && hdrToks.back().kind == TK::EOF_TOK) hdrToks.pop_back();
+                        for (auto &tok : hdrToks) out.push_back(tok);
+                        for (size_t p = codeBodyStart; p < codeBodyEnd; p++)
+                            out.push_back(result[p]);
+                        out.push_back({TK::RBRACE, "}", 0});
+                        out.push_back({TK::SEMI, ";", 0});
+                    }
                     std::vector<Token> acc = makeMojoAccessor(nm, defaultExpr,
                                                               hasDefault, isCodeDefault);
                     for (auto &tok : acc) out.push_back(tok);
@@ -1846,6 +1888,19 @@ static std::vector<Token> inlineModules(
             /* helper: load and inline one file into modTokens */
             auto tryInlineFile = [&](const std::string &fullPath) -> bool {
                 if (access(fullPath.c_str(), R_OK) != 0) return false;
+                /* Snapshot `loaded` BEFORE this require's subtree is marked.
+                   If the parse probe below fails, the whole expansion is
+                   discarded, so every module this require newly marked must be
+                   rolled back too — not just modName. Leaving a subtree member
+                   marked `loaded` would make a later `use` of it silently skip
+                   inlining (thinking it is already loaded) even though its code
+                   was thrown away here: the silent missing-module failure mode
+                   (Mojo::UserAgent's IOLoop/Poll/JSON bodies vanishing). The
+                   diff `loaded - preLoaded` at failure is exactly this
+                   require's subtree additions (minus any a nested probe already
+                   rolled back); names present in both predate this require and
+                   stay. */
+                std::set<std::string> preLoaded = loaded;
                 loaded.insert(modName);
                 traceModuleLoad("require", modName, fullPath, "inlining");
                 std::string src = readFile(fullPath);
@@ -1873,8 +1928,16 @@ static std::vector<Token> inlineModules(
                     try {
                         Parser tp(std::move(probe));
                         (void)tp.parseProgram();
-                    } catch (const std::exception &) {
+                    } catch (const std::exception &e) {
+                        /* Roll back the WHOLE subtree this require marked, not
+                           just modName: the expansion is discarded, so any later
+                           `use` of a subtree member must re-inline it (with its
+                           dependencies) rather than silently skip it as already
+                           loaded. See the preLoaded snapshot above. */
                         loaded.erase(modName);   /* the runtime require must try it */
+                        for (auto it = loaded.begin(); it != loaded.end(); )
+                            if (!preLoaded.count(*it)) it = loaded.erase(it);
+                            else ++it;
                         return true;             /* found, deliberately not inlined */
                     }
                 }
@@ -2451,10 +2514,6 @@ static std::vector<Token> inlineModules(
                 if (!name.empty() && name[0] == '\x01') name = name.substr(1);
                 if (name.empty() || name[0] == ':') continue;
                 importMap[currentPackage][name] = modName + "::" + name;
-            }
-            if (getenv("PERLC_DEBUG_IMPORTS")) {
-                fprintf(stderr, "FcntlImport: %s -> %zu names\n", modName.c_str(), names.size());
-                for (auto &name : names) fprintf(stderr, "  [%s]\n", name.c_str());
             }
             continue;
         }

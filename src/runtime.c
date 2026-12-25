@@ -3294,6 +3294,7 @@ PerlValue *perl_clone(const PerlValue *src) {
         ((PerlQrRegex *)src->pval)->refcount++;
     } else if (src->tag == PERL_XS_PTR) {
         perl_digest_retain(v);
+        perl_zlib_retain(v);
     }
     return v;
 }
@@ -3398,6 +3399,8 @@ HOTX void perl_free(PerlValue *v) {
     if (v->tag == PERL_XS_PTR && v->blessed_class &&
         strncmp(v->blessed_class, "Digest::", 8) == 0)
         perl_digest_free_pv(v);
+    if (v->tag == PERL_XS_PTR)
+        perl_zlib_free_pv(v);
     if (v->tag == PERL_QR && v->pval) {
         PerlQrRegex *qr = (PerlQrRegex *)v->pval;
         if (qr->refcount > 0 && --qr->refcount == 0) {
@@ -4223,6 +4226,7 @@ HOTX void perl_assign(PerlValue *dst, const PerlValue *src) {
         ((PerlCplxRow *)src->pval)->refcount++;
     } else if (src && src->tag == PERL_XS_PTR) {
         perl_digest_retain((PerlValue *)src);
+        perl_zlib_retain((PerlValue *)src);
     }
     /* Release old value */
     if (dst->tag == PERL_REF_SCALAR && dst->pval)
@@ -4317,6 +4321,8 @@ HOTX void perl_assign(PerlValue *dst, const PerlValue *src) {
     }
     if (dst->tag == PERL_XS_PTR)
         perl_digest_free_pv(dst);
+    if (dst->tag == PERL_XS_PTR)
+        perl_zlib_free_pv(dst);
     if (dst->blessed_class) { free(dst->blessed_class); dst->blessed_class = NULL; }
     if (!src) {
         dst->tag = PERL_UNDEF; dst->ival = 0; dst->matchpos = 0;
@@ -9129,10 +9135,17 @@ static PerlValue *perl_mojo_base_new(PerlValue *obj, PerlArray *args)
 {
     PerlValue *target;
     PerlHash *hv;
-    /* `ref $class || $class` — for a string invocant the class IS the string;
-       obj is the class for a class method `Cat->new`, args the ctor args */
-    const char *cls = (obj && obj->tag == PERL_STRING && obj->sval)
-                          ? perl_to_string(obj) : "";
+    /* `ref $class || $class`: a blessed-ref invocant (`$self->new`, e.g.
+       Mojo::Path::merge's `$self->new($path)`) blesses into its own class;
+       a string invocant (`Cat->new`) blesses into the string. obj is the
+       invocant, args the ctor args (not including the invocant). */
+    const char *cls;
+    if (obj && obj->blessed_class)
+        cls = obj->blessed_class;
+    else if (obj && obj->tag == PERL_STRING && obj->sval)
+        cls = perl_to_string(obj);
+    else
+        cls = "";
 
     if (args && args->len > 1) {
         /* @_ > 1: flat key/value list {@_} (odd tail yields an undef-valued
@@ -10443,6 +10456,11 @@ static int enc_is_encoding_obj(const PerlValue *obj);
 static PerlValue *enc_get_encoding(PerlValue *namev);
 
 static int perl_isa_dfs_match(const char *class_name, const char *want, int depth);
+/* D312: re-entrancy guard for the bareword-sub fallback in
+   perl_dispatch_method (a sub returning a string naming another sub could
+   otherwise recurse forever). Thread-local like the other runtime TLS. */
+static __thread int s_bareword_fb = 0;
+
 PerlValue *perl_dispatch_method(PerlValue *obj, const char *method, PerlArray *args) {
     {
         PerlValue *io = perl_io_method(obj, method, args);
@@ -10456,10 +10474,15 @@ PerlValue *perl_dispatch_method(PerlValue *obj, const char *method, PerlArray *a
        inherits the base-class constructor: bless a fresh hash from the
        ctor args (perl_mojo_base_new). Dispatched here, by ISA match, so
        `SubClass->new(...)` reaches it the way it reaches a real inherited
-       method. Called as a class method, so obj is a PERL_STRING class name. */
+       method. Called as a class method, so obj is a PERL_STRING class name.
+       Only when no `new` is resolvable through the method table (the class
+       itself or an ancestor): a class that defines its OWN `new` — Mojo::Path
+       and Mojo::URL parse their ctor arg via SUPER::new->parse — must reach
+       that sub through normal dispatch, not be blessed here. */
     if (obj && obj->tag == PERL_STRING && obj->sval &&
         strcmp(method, "new") == 0 &&
-        perl_isa_dfs_match(obj->sval, "Mojo::Base", 0)) {
+        perl_isa_dfs_match(obj->sval, "Mojo::Base", 0) &&
+        !perl_find_method(obj->sval, "new")) {
         return perl_mojo_base_new(obj, args);
     }
     /* D97: Math::BigInt class methods — intercept before DBI/threads checks.
@@ -10794,11 +10817,8 @@ PerlValue *perl_dispatch_method(PerlValue *obj, const char *method, PerlArray *a
     /* D231: dyn closure before the static table (latest wins). */
     {
         PerlValue *code = dyn_find_method(class_name, method, 0);
-        if (code) {
-            /* Same leak as the static fn() call below. perl_array_free
-               would free a callee that returns $_[0]. */
+        if (code)
             return call_method_code(code, obj, args);
-        }
     }
     PerlSubFnCtx fn = perl_find_method(class_name, method);
     if (!fn && method && strcmp(method, "VERSION") == 0) {
@@ -10888,6 +10908,34 @@ PerlValue *perl_dispatch_method(PerlValue *obj, const char *method, PerlArray *a
             s_autoload_pv.sval = strdup(autoload_name);
             s_autoload_pv.slen = (long long)strlen(autoload_name);
         } else {
+            /* D312: `name->method` where `name` is a bareword that is a sub
+               installed at RUNTIME by a custom import — Mojolicious::Lite's
+               `monkey_patch($caller, app => sub {$app})` is the shape that
+               hit it. Real perl compiles `name->method` as `name()->method`
+               when the name has a CV when the expression is compiled (perl
+               prefers a sub over a same-named package); perlc emits the
+               import() call as runtime code at the top of the program, so
+               the parser could not know `app` is a sub and built a plain
+               class-method call on the string "app". When the invocant is a
+               plain string, neither the method nor an AUTOLOAD exists, and
+               the string names a sub at runtime, apply perl's preference:
+               call the sub with NO arguments (a bareword before `->` is
+               always called empty; the method receives the call's own args)
+               and dispatch the method on its result. A genuine missing
+               method on a real package still warns exactly as before (the
+               sub lookup fails). s_bareword_fb guards the one pathological
+               loop: a sub that returns a string naming another sub (or
+               itself) — the fallback runs at most one level deep. */
+            if (obj && obj->tag == PERL_STRING && !s_bareword_fb) {
+                PerlArray *noargs = perl_array_new();
+                PerlValue *subrv = NULL;
+                s_bareword_fb = 1;
+                int called = dyn_call_if(class_name, noargs, 0, &subrv);
+                s_bareword_fb = 0;
+                perl_array_free(noargs);
+                if (called)
+                    return perl_dispatch_method(subrv, method, args);
+            }
             /* Real perl WARNS and returns undef for a missing method — it does
                not die. Emitting (not exit'ing) lets the caller return undef,
                which is what makes DESTROY-on-a-blessed-object-without-DESTROY
@@ -10957,6 +11005,13 @@ PerlValue *perl_dispatch_method_super(PerlValue *obj, const char *caller_pkg,
     for (int i = 0; i < np && !fn; i++)
         fn = perl_find_method(parents[i], method);
     if (!fn) {
+        /* Mojo::Base constructor: a subclass's SUPER::new reaches the base
+           ctor. The real Mojo::Base::new sub is not in the method table
+           (perl_dispatch_method simulates it with perl_mojo_base_new), so a
+           "new" that no parent registers resolves that way before giving up. */
+        if (strcmp(method, "new") == 0 &&
+            perl_isa_dfs_match(caller_pkg, "Mojo::Base", 0))
+            return perl_mojo_base_new(obj, args);
         fprintf(stderr, "Can't locate SUPER method \"%s\" starting from \"%s\"\n",
                 method, caller_pkg);
         exit(255);

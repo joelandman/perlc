@@ -1,10 +1,16 @@
 #include "parser.h"
 #include "lexer.h"
+#include <iterator>
 #include <stdexcept>
 #include <sstream>
 #include <cstdlib>
 #include <cctype>
 #include <cerrno>
+
+/* Defined next to Parser::looksLikeBareCallArg (which now delegates to
+   it); forward-declared here because the hash-key-context branch in
+   parsePrimary asks about the token AFTER a not-yet-advanced name. */
+static bool bareCallArgStarts(TK k);
 
 /* Named low-precedence/word operators that, following a `$fh IDENT`
    sequence in print/say/printf's filehandle-detection heuristic, indicate
@@ -64,6 +70,28 @@ static NodePtr makeLogicalXor(NodePtr lhs, NodePtr rhs, int line) {
 }
 
 Parser::Parser(std::vector<Token> tokens) : toks_(std::move(tokens)) {
+    /* D317: `, =>` is just `,`. A fat arrow immediately after a comma is a
+       no-op separator — real perl parses `f("a", => "b")` exactly as
+       `f("a", "b")` (the `=>` produces no value and quotes nothing; a leading
+       `=>` with no preceding comma is a syntax error, and the comma keeps the
+       bareword before it a sub call: `f(a, => b)` == `f(a(), b)`). Mojo's own
+       code writes `$app->helper('reply.exception', => sub { ... })`, which hit
+       a hard "unexpected token '=>'" because every list loop here consumes a
+       separator with `match(COMMA) || match(FATARROW)` and then chokes on the
+       stray `=>` starting the next element. Dropping the redundant `=>` lets
+       every one of those loops parse the shape uniformly; done here (the one
+       place every token stream — main file, inlined modules, probes — passes
+       through) so no individual call site needs touching. */
+    {
+        std::vector<Token> kept;
+        kept.reserve(toks_.size());
+        for (size_t i = 0; i < toks_.size(); i++) {
+            if (toks_[i].kind == TK::FATARROW && !kept.empty() && kept.back().kind == TK::COMMA)
+                continue;   /* redundant `=>` right after `,` */
+            kept.push_back(toks_[i]);
+        }
+        toks_ = std::move(kept);
+    }
     /* D299f: a sub the program defines (`sub max { ... }`) wins over the
        List::Util names the lexer makes keywords. Per package (linear
        `package NAME` tracking): those tokens become plain identifiers. */
@@ -389,8 +417,20 @@ void Parser::appendNativeWrappers(NodeList &stmts) {
     Parser p(lex.tokenize());
     p.setProtoMap(protoMap_);
     auto prog = p.parseProgram();
+    /* Insert at the FRONT, not the back. These wrapper subs are
+       position-independent (registered in the entry block, referenced by
+       name from codegen), but appending them AFTER the file's own trailing
+       `1;` makes a SubDef the program's LAST statement — and emitBlockLast
+       captures no value from a trailing sub declaration, so a `do FILE` /
+       `require` of the file returned undef instead of the `1;`. Real perl's
+       `do FILE` on `1; sub f{};` returns 1 (a declaration does not reset
+       the block value), so front-insertion — which keeps the file's real
+       last statement last — is also the semantically correct placement. */
+    NodeList wrappers;
     for (auto &st : prog->args)
-        if (st && st->kind == NK::SubDef) stmts.push_back(std::move(st));
+        if (st && st->kind == NK::SubDef) wrappers.push_back(std::move(st));
+    stmts.insert(stmts.begin(), std::make_move_iterator(wrappers.begin()),
+                 std::make_move_iterator(wrappers.end()));
 }
 
 /* D125: `use MODULE ...` / `use PRAGMA ...` / `no PRAGMA ...` — the whole
@@ -597,6 +637,39 @@ NodePtr Parser::parseUseNoStmt() {
                             !check(TK::SEMI) && !check(TK::EOF_TOK)) {
                             methodName = cur().text; advance();
                         }
+                    } else if (check(TK::KW_SUB) &&
+                               pos_ + 1 < toks_.size() &&
+                               toks_[pos_ + 1].kind == TK::LBRACE) {
+                        /* anonymous-sub overload value, `sub { BODY }` —
+                           Mojo::File's `'""' => sub { ${$_[0]} }`, Path::Tiny,
+                           most of Mojo. The overload dispatch calls the handler
+                           BY NAME (perl_call_named_sub), so compile the block as
+                           a generated named sub in this package and register that
+                           name. Previously `sub` was grabbed as the method name
+                           and the block was orphaned: the overload registered a
+                           nonexistent sub, so stringification returned empty (or
+                           a multi-statement body was a parse error). */
+                        advance(); /* consume KW_SUB */
+                        consume(TK::LBRACE, "{");
+                        ++subDepth_;
+                        NodeList ovlBody;
+                        while (!check(TK::RBRACE) && !check(TK::EOF_TOK))
+                            ovlBody.push_back(parseStmt());
+                        --subDepth_;
+                        consume(TK::RBRACE, "}");
+                        static int s_anonOvlSeq = 0;
+                        std::string genName =
+                            "__PERLC_ANON_OVL_" + std::to_string(++s_anonOvlSeq);
+                        std::string subName = genName;
+                        if (!currentPackage_.empty() && currentPackage_ != "main")
+                            subName = currentPackage_ + "::" + genName;
+                        auto ovlSub = std::make_unique<Node>();
+                        ovlSub->kind = NK::SubDef;
+                        ovlSub->name = subName;
+                        ovlSub->line = line;
+                        ovlSub->body = makeBlock(std::move(ovlBody), line);
+                        stmts.push_back(std::move(ovlSub));
+                        methodName = subName;
                     } else if (check(TK::IDENT) || check(TK::STRING) ||
                                (cur().text.size() > 0 &&
                                 !check(TK::FATARROW) && !check(TK::COMMA) &&
@@ -3107,6 +3180,24 @@ NodePtr Parser::parseLowNot() {
             advance();
             return makeStr(key, line);
         }
+        /* Hash-key context: a STANDALONE `not` is the literal string key
+           "not" (real Perl: $h{not}, $h{not} // [], @{$_[0]->not // []} —
+           Mojo's generated accessors are named after keywords like
+           `not`/`and`). parsePrimary already skips its unary-not dispatch
+           in key context (inKeyContext_ guard) and its string-key path
+           returns "not"; but parseLowNot runs BEFORE parsePrimary in the
+           parseExpr chain (parseLowOr -> parseLowAnd -> parseLowNot), so
+           without this guard it ate the KW_NOT as `!` and left the closing
+           `}` unconsumed ("unexpected token '}'"). A `not` that IS followed
+           by an operand starter is still the unary operator ($h{not 0} is
+           !0 as the key, verified against real Perl); the standalone form
+           falls through to parsePrimary's string-key path. */
+        if (inKeyContext_) {
+            TK nk = pos_ + 1 < toks_.size() ? toks_[pos_ + 1].kind : TK::EOF_TOK;
+            if (nk == TK::RBRACE || nk == TK::COMMA || nk == TK::SEMI ||
+                nk == TK::FATARROW || nk == TK::EOF_TOK)
+                return parseAssign();   /* standalone: string key "not" */
+        }
         int line = cur().line; advance();
         return makeUnary("!", parseLowNot(), line);
     }
@@ -4047,7 +4138,7 @@ NodePtr Parser::interpRegexPattern(const std::string &patternIn, int line,
                 if (c == '$' && n2 == '$' && i + 2 < pattern.size() &&
                     (pattern[i+2] == 'w' || pattern[i+2] == 's'))
                     continue;
-                return parseStringInterp(pattern, line);
+                return parseStringInterp(pattern, line, /*regexMode=*/true);
             }
         }
     }
@@ -4246,6 +4337,30 @@ NodePtr Parser::parsePrimary() {
         return makeUnary("!", parseLowNot(), line);
     }
 
+    /* `local` in expression position — real Perl's `local` is a named
+       unary usable wherever a term is expected, and its value is the
+       value assigned to the target (Mojo::JSON's
+       `die ... unless length(local $_ = shift);`). Parse the whole local
+       statement through the existing statement path and wrap it in an
+       UNSCOPED FlatBlock [stmt, value-readback]: the statement runs the
+       save+assign (restoring on the enclosing block's exit, exactly like
+       a statement-position `local` — a `do {}` Block would wrongly
+       restore at the expression's end), and the readback (stmtValueExpr:
+       a read of the target) yields the assigned value. `local => 1`
+       stays a bareword hash key. */
+    if (!inKeyContext_ && check(TK::KW_LOCAL) &&
+        !(pos_ + 1 < toks_.size() && toks_[pos_ + 1].kind == TK::FATARROW)) {
+        NodePtr lstmt = parseStmt();
+        NodePtr value = lstmt ? stmtValueExpr(*lstmt, line) : nullptr;
+        if (!value)
+            throw std::runtime_error(parseErrPrefix(line) +
+                                     "unexpected 'local' in expression position");
+        auto fb = std::make_unique<Node>(); fb->kind = NK::FlatBlock; fb->line = line;
+        fb->args.push_back(std::move(lstmt));
+        fb->args.push_back(std::move(value));
+        return fb;
+    }
+
     /* D136 (part 2): inside a hash subscript key context ($h{all}),
        ANY bareword-ish token — keyword or identifier — is the string
        key, whatever follows (`my @a = @{ $r->{all} };` previously died
@@ -4304,6 +4419,32 @@ NodePtr Parser::parsePrimary() {
                     (toks_[pos_ + 1].kind == TK::COLON && pos_ + 2 < toks_.size() &&
                      toks_[pos_ + 2].kind == TK::COLON))) {
             /* D299b: `$h{f(...)}` / `$h{Class->m}` is an expression, not a key */
+        } else if (cur().kind == TK::IDENT && pos_ + 1 < toks_.size() &&
+                   bareCallArgStarts(toks_[pos_ + 1].kind) &&
+                   (resolveImport(cur().text) != nullptr ||
+                    declaredSubs_.count(cur().text) != 0 ||
+                    declaredSubs_.count(currentPackage_ + "::" + cur().text) != 0 ||
+                    declaredSubs_.count("main::" + cur().text) != 0 ||
+                    /* recordNativeUse registers a native module's imported
+                       names in g_nativeDefined as "Pkg::name" (NOT importMap
+                       — Carp's croak is there, not in resolveImport), so a
+                       native import is a known sub under the caller's
+                       package too. */
+                    (nativeDefined_ &&
+                     (nativeDefined_->count(cur().text) != 0 ||
+                      nativeDefined_->count(currentPackage_ + "::" + cur().text) != 0)))) {
+            /* `$h{croak 'msg'}` / `$h{f $x}` — a KNOWN sub (imported via
+               importMap, declared somewhere in the file, or native) followed
+               by an argument starter is a call, exactly the non-key-context
+               rule (parsePrimary's looksLikeBareCallArg branch; verified
+               against real perl that `foo + 1` / `foo [1]` / `foo {a=>1}`
+               after a known sub are calls, not binary/ref ops). Previously
+               only LPAREN/ARROW/`::` fell through (D299b), so
+               `croak 'Handle is closed'` in a key — Mojo::Reactor::Poll's
+               `$self->{io}{fileno($handle) // croak 'Handle is closed'}` —
+               became the string key "croak" and the argument was left over
+               ("expected } but got 'Handle is closed'"). Unknown names keep
+               the string-key fallback above (real Perl errors on those). */
         } else {
             std::string key = cur().text;
             advance();
@@ -4449,7 +4590,11 @@ NodePtr Parser::parsePrimary() {
     if (check(TK::INT)) {
         std::string text = cur().text; advance();
         try {
-            long long v = std::stoll(text, nullptr, 0);
+            long long v;
+            if (text.size() > 2 && text[0] == '0' && (text[1] == 'b' || text[1] == 'B'))
+                v = std::stoll(text.substr(2), nullptr, 2);   /* 0b binary (5.14+) */
+            else
+                v = std::stoll(text, nullptr, 0);
             return makeInt(v, line);
         } catch (...) {
             /* D78/D103: literal too large for long long (int64). Real Perl
@@ -5617,6 +5762,29 @@ NodePtr Parser::parsePrimary() {
                 n->left = parseHashKeySingle();
                 consume(TK::RBRACE, "}");
             }
+            if (hasParen) consume(TK::RPAREN, ")");
+            return n;
+        }
+        /* `delete <expr>->{key}` / `delete <expr>->[idx]` where the base is a
+           general expression (a function call like `shift`/`pop`, a method
+           chain, etc.), not a bare `$`/`@`/`%` variable. Real Perl deletes the
+           element the subscript names on the expression's value; perlc models
+           this as sval="expr" with the subscript chain (an ArrowDeref) in
+           n->left — the same shape `delete $ref->{key}` produces — so codegen
+           derefs the base and deletes the key. Found in Mojo::Reactor::Poll's
+           `delete shift->{running}` (the `consume(SCALAR,"$")` below only
+           handled `$`-rooted bases). */
+        if (!check(TK::SCALAR) && !check(TK::ARRAY) && !check(TK::HASH) &&
+            !check(TK::STAR)) {
+            auto expr = parsePostfix();
+            /* The argument must name an element (a subscript chain); a bare
+               call/literal is not deletable. */
+            if (!expr || expr->kind != NK::ArrowDeref)
+                throw std::runtime_error(parseErrPrefix(line) +
+                    "delete argument is not a HASH or ARRAY element");
+            auto n = std::make_unique<Node>(); n->kind = NK::DeleteFunc;
+            n->line = line; n->sval = "expr"; n->name = "";
+            n->left = std::move(expr);
             if (hasParen) consume(TK::RPAREN, ")");
             return n;
         }
@@ -6992,6 +7160,23 @@ NodePtr Parser::parsePrimary() {
 
     /* pos($str) or pos */
     if (check(TK::KW_POS)) {
+        /* `pos = EXPR` — assignment to the special variable (Mojo::JSON's
+           `pos = $pos + pos($str);` in the surrogate-pair path). Bareword
+           `pos` is tied to `$_` (the last matched string), exactly what
+           bareword `pos()` reads, so the set goes through the same target.
+           Mark the node as a set (sval "set") and carry EXPR in n.left;
+           codegen stores it onto $_ and yields EXPR (the assigned value —
+           unused on JSON.pm's `or ... , _throw` path, but the standard
+           assignment semantics). `pos($str)` / `pos`-with-arg keep the
+           read path below. */
+        if (pos_ + 1 < toks_.size() && toks_[pos_ + 1].kind == TK::ASSIGN) {
+            advance(); /* pos */
+            advance(); /* = */
+            auto n = std::make_unique<Node>(); n->kind = NK::PosFunc; n->line = line;
+            n->sval = "set";
+            n->left = parseLowNot();
+            return n;
+        }
         advance(); bool hp = match(TK::LPAREN);
         NodePtr arg;
         /* #11: a named unary — `pos $glob == length $glob` is
@@ -7126,9 +7311,14 @@ NodePtr Parser::parsePrimary() {
         /* #11: `BLOCK_SIZE->($n)` — a known sub before `->(` is called
            first, then its result is called (perl's rule for a sub that
            exists when the code is compiled); `Class->method` stays a
-           class name */
+           class name. A bareword sub before `->method` (no parens, e.g.
+           `curfile->sibling`, `myfunc->meth`) is also called first and
+           the method dispatched on its result — perl prefers the sub over
+           a same-named package here (verified: a name that is both a sub
+           and a package dispatches the sub). */
         if (check(TK::ARROW) && (peek(1).kind == TK::LPAREN || peek(1).kind == TK::LBRACE ||
-                                 peek(1).kind == TK::LBRACKET)) {   /* also `CONST->{k}` / `->[i]` */
+                                 peek(1).kind == TK::LBRACKET ||
+                                 peek(1).kind == TK::IDENT)) {   /* also `CONST->{k}` / `->[i]` */
             const std::string *imp = resolveImport(nm);
             std::string q = imp ? *imp : nm.find("::") != std::string::npos ? nm
                                        : currentPackage_ + "::" + nm;
@@ -7372,12 +7562,13 @@ NodePtr Parser::parsePrimary() {
         "unexpected token '" + cur().text + "' (this may be due to advanced Perl syntax in an imported module)");
 }
 
-bool Parser::looksLikeBareCallArg() const {
-    /* Tokens that can start a call argument after a bareword sub name.
-       Deliberately excludes binary operators, SEMI, closers, FATARROW
-       (hash key), and bare IDENT used as string (print FOO style is
-       handled by print's own parser). */
-    TK k = toks_[pos_].kind;
+/* Tokens that can start a call argument after a bareword sub name.
+   Deliberately excludes binary operators, SEMI, closers, FATARROW
+   (hash key), and bare IDENT used as string (print FOO style is
+   handled by print's own parser). Static so the hash-key-context
+   branch (which has not advanced past the name yet) can ask about
+   the NEXT token. */
+static bool bareCallArgStarts(TK k) {
     switch (k) {
     case TK::STRING: case TK::INT: case TK::FLOAT:
     case TK::SCALAR: case TK::ARRAY: case TK::HASH:
@@ -7389,6 +7580,11 @@ bool Parser::looksLikeBareCallArg() const {
     case TK::KW_UC: case TK::KW_LC: case TK::KW_UCFIRST: case TK::KW_LCFIRST:
     case TK::KW_CHR: case TK::KW_ORD: case TK::KW_HEX: case TK::KW_OCT:
     case TK::KW_LENGTH: case TK::KW_DEFINED: case TK::KW_REF:
+    /* D314: `delete` starts an expression, so it can be a bareword
+       call's argument: `url_unescape delete($self->{path})` (Mojo::Path's
+       _parse). Without it the imported/native call parsed as 0-arg and the
+       delete ran only for its side effect, losing its value. */
+    case TK::KW_DELETE:
     case TK::KW_SHIFT: case TK::KW_POP: case TK::KW_KEYS: case TK::KW_VALUES:
     case TK::KW_JOIN: case TK::KW_SPLIT: case TK::KW_SORT:
     case TK::KW_MAP: case TK::KW_GREP: case TK::KW_REVERSE:
@@ -7398,6 +7594,10 @@ bool Parser::looksLikeBareCallArg() const {
     default:
         return false;
     }
+}
+
+bool Parser::looksLikeBareCallArg() const {
+    return bareCallArgStarts(toks_[pos_].kind);
 }
 
 /* W23: inside a hash-key context (inKeyContext_), decide whether the
@@ -7443,6 +7643,24 @@ bool Parser::inKeyBuiltinFollowedByArg() const {
     case TK::KW_PACK: case TK::KW_UNPACK:
     case TK::KW_CHOMP: case TK::KW_CHOP:
     case TK::KW_POS:
+    /* The IO/process/dir builtins below all have parsePrimary dispatches
+       that are NOT guarded by inKeyContext_ (unlike push/unshift/print/
+       say/printf, whose dispatches bail out in key context, so they must
+       stay off this list), and real Perl parses `$h{stat(@_)}` /
+       `$h{fileno($fh)}` / `$h{eof}`-with-args as the call, not a string
+       key. KW_FILENO was the one blocking Mojo::Reactor::Poll's
+       `$self->{io}{fileno($handle) // croak ...}` key ("expected } but
+       got '('": the keyword fell to the string-key path below and the
+       `(` was left unconsumed). */
+    case TK::KW_EVAL: case TK::KW_BLESS:
+    case TK::KW_OPEN: case TK::KW_CLOSE: case TK::KW_EOF:
+    case TK::KW_UNLINK: case TK::KW_DIE: case TK::KW_WARN:
+    case TK::KW_SPLICE: case TK::KW_SYSTEM:
+    case TK::KW_MKDIR: case TK::KW_RENAME: case TK::KW_CHMOD:
+    case TK::KW_OPENDIR: case TK::KW_READDIR: case TK::KW_CLOSEDIR:
+    case TK::KW_SEEK: case TK::KW_TELL: case TK::KW_BINMODE:
+    case TK::KW_STAT: case TK::KW_LSTAT: case TK::KW_GLOB:
+    case TK::KW_READ: case TK::KW_FILENO: case TK::KW_TRUNCATE:
         isBuiltin = true;
         break;
     default:
@@ -7465,8 +7683,6 @@ bool Parser::inKeyBuiltinFollowedByArg() const {
 NodePtr Parser::parseBareCall(std::string name, int line) {
     /* D36: foo ARG, ARG2  — list-operator style, no parentheses.
        ival=1 marks bareword-style call (unknown name → compile error). */
-    if (getenv("PERLC_DEBUG_BARE"))
-        fprintf(stderr, "BARECALL: '%s' line %d\n", name.c_str(), line);
     const std::string *it = resolveImport(name);
     if (it) name = *it;
     const std::string *pr = lookupProto(name);
@@ -7649,7 +7865,7 @@ NodePtr Parser::parseSubscriptGroup(const std::string &raw, size_t &i, int line,
     return node;
 }
 
-NodePtr Parser::parseStringInterp(const std::string &raw, int line) {
+NodePtr Parser::parseStringInterp(const std::string &raw, int line, bool regexMode) {
     /* scan raw for $var / ${var} / $1-$9 / $@ / $0 / $arr[i] / $hash{k}
        and @arr and split into string + expression fragments */
     std::vector<NodePtr> parts;
@@ -7687,6 +7903,33 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line) {
         if (raw[i] == '\x02' && i + 1 < raw.size()) {   /* #11: also \{ \[ \- \: */
             cur_s += raw[i+1];
             i += 2;
+            continue;
+        }
+        /* D316: regex-pattern interpolation. A backslash-escaped \@ or \$
+           is a LITERAL sigil — PCRE2 keeps the backslash and the sigil must
+           NOT interpolate (e.g. Mojo::Loader's /^Can't locate \Q..\E in
+           \@INC/). Double-quoted strings get this from the lexer's D51
+           \x02 marker, but a regex pattern keeps its backslashes (the lexer
+           passes every \X pair through verbatim), so detect the escape
+           here. Only an ODD run of backslashes escapes the following char:
+           a `\\` pair is a literal backslash, so `\\@arr` still
+           interpolates @arr after the literal backslash. */
+        if (regexMode && raw[i] == '\\') {
+            size_t j = i;
+            while (j < raw.size() && raw[j] == '\\') j++;
+            if (((j - i) & 1) && j < raw.size() && (raw[j] == '$' || raw[j] == '@')) {
+                /* escaped literal sigil: keep the backslashes for PCRE2,
+                   emit the sigil as text, no interpolation. */
+                for (size_t k = i; k <= j; k++) cur_s += raw[k];
+                i = j + 1;
+                continue;
+            }
+            /* even run (or a non-sigil after an odd run): the whole
+               backslash run is literal; emit it and rescan the following
+               char fresh, so `\\@arr` interpolates @arr and `\d` stays a
+               PCRE2 class. */
+            for (size_t k = i; k < j; k++) cur_s += raw[k];
+            i = j;
             continue;
         }
         /* #11: "$@->{code}" / "$@->[0]" — an exception object's fields:
@@ -7732,6 +7975,12 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line) {
            script's `version->parse("$]")->normal`. */
         if (raw[i] == '$' && i + 1 < raw.size()) {
             char nc = raw[i+1];
+            /* D315: regex-pattern interpolation — `$` is the end-of-string
+               anchor, so `$` + punctuation and the format special vars are
+               literal text here (a double-quoted string keeps them as Perl's
+               real special variables). Match/interp vars ($& $+ $0 $$ $#
+               ${ $1-9 $name @arr) are untouched and still interpolate. */
+            if (!regexMode) {
             if (nc == '.' || nc == ',' || nc == '!' || nc == '/' || nc == ']' || nc == '|' ||
                 nc == '?' || nc == ')' || nc == '(' || nc == '<' || nc == '>') {   /* D299h: "$?"; #11: "$)" "$(" "$<" "$>" */
                 flush();
@@ -7756,6 +8005,7 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line) {
                     i += 2; continue;
                 }
             }
+            }   /* end !regexMode (D315) */
             if (nc == '&') {
                 flush();
                 parts.push_back(makeScalar("&", line));

@@ -3,7 +3,10 @@
 **Target:** `/tmp/mojo_app/app.pl` — a `Mojolicious::Lite` server app.
 **Goal:** compile it into a self-contained static binary by recursively
 inlining every `.pm` in its dependency tree through `inlineModules()`.
-**Status:** app compiles fully. Gates green. Two commits pushed to `main`.
+**Status:** app compiles fully. Gates green. **The runtime side is now the
+frontier** — §10 found the `import()` blocker; §11 (2026-12-25) records the
+boot-progress session: the app now gets deep into the Mojo bootstrap and is
+blocked on exactly one thing, `fieldhash %dyn_methods` (see §11.4).
 
 ---
 
@@ -222,3 +225,161 @@ app COMPILE (`-signatures` etc. accepted); it does **not** call `import()`.
 This is a **multi-session framework-port effort**, not a one-line fix. The
 compile side is done; the runtime side (import execution + the Mojo stack)
 is the remaining work, and it is tracked by `docs/mojo_metaprogramming_plan.md`.
+
+---
+
+## 11. Boot-progress session (2026-12-25) — D312…D319, and the `%` rule
+
+**Status at the end of this session:**
+
+| Check | Result |
+|---|---|
+| `make test-all` | **981/981 PASS, 0 FAIL** + `D271_OK` `D276_OK` `D259_OK` `USE_IF_WARN_OK` (re-verified on the exact tree being committed) |
+| App compile | `perlc app.pl -o bin` → exit 0, 4.85 MB ELF, ~100 s at `-O0` |
+| App boot | **Blocked on one thing:** `Illegal modulus zero at .../Mojo/DynamicMethods.pm line 34` — `fieldhash %dyn_methods` (§11.4) |
+
+Everything below is in the commit that accompanies this section (the tree
+was clean against `f7d4ae1` before it).
+
+### 11.1 What this session fixed (genuine defects, one at a time)
+
+Compile side (the module chain):
+
+| Fix | Where | What |
+|---|---|---|
+| `has parent => undef, weak => 1` | `main.cpp` `rewriteMojoHas` | the rewrite took the LAST `=>`; it must take the FIRST top-level one (the attr-name/value separator). |
+| **D318** `--do-lib` return value | `parser.cpp:420` | native wrapper SubDefs are now **front-inserted** (`stmts.insert(stmts.begin(), …)`) so the file's trailing `1;` stays the last statement; the 6 previously-failing modules all `do`/`require` to 1. Tests: `tests/d318_*`. |
+| **D317** `, =>` separator | `parser.cpp` | token-stream normalization drops a `FATARROW` whose previous kept token is a `COMMA` (Mojo writes `foo(1, => 2)`-style padding in generated code paths). |
+| **D314** `delete` as bareword-call arg | `parser.cpp` `bareCallArgStarts` | added `TK::KW_DELETE` — `delete $h{k}` can start a call argument. |
+| **D315** `$`-anchor after an interpolated var in a regex | `parser.cpp` `parseStringInterp` | new `regexMode` flag: in a REGEX pattern, `$` before punctuation (an end-anchor after `$var`, incl. inside groups and `\Q..\E`) stays an anchor/literal — it must NOT be read as a `$`-punctuation special (`$)`, `$(`, `$<`, …), which are special only in double-quoted STRINGS. Real vars (`$name`, `$1`, `&$`) still interpolate. Tests: `tests/d315_*`. |
+| **D316** escaped sigils in regex | same | regex-mode backslash-run parity: an ODD run of `\` before `$`/`@` makes the sigil literal (the backslashes are kept for PCRE2); an even run interpolates. What `Mojo::Loader::load_class`'s `/^Can't locate … in \@INC/` relies on. Double-quoted strings unaffected (the lexer's D51 `\x02` marker already handles those). Tests: `tests/d316_*`. |
+| `0b10000000` binary literal | `lexer.cpp` `readNumber` | Mojo::WebSocket's FIN-bit mask was a hard parse error (`0` alone + bareword `b1000…`). Underscores consumed/stripped like the decimal path. |
+| `->not // []` | `lexer.cpp` afterValue | a keyword used as a METHOD NAME (`$obj->not`) is a value, so a following `//` is defined-or, not an empty-regex bind (Mojo::UserAgent::Proxy). A bare `not /re/` is untouched. |
+| expression-position `local`, `pos = EXPR`, `delete <expr>->{key}`, known-sub hash-key calls (`$h{fileno($fh) // croak …}`), standalone `not` as a string key | `parser.cpp` | assorted Mojo-shaped parse gaps. |
+| short-circuit-RHS `my` hoist (D196 extension) | `parser.cpp`/`codegen.cpp` | `${$self->{part_count} //= \my $count}++` (Mojo::Content::MultiPart) — hoist `my` decls in `&&`/`||`/`//`/compound-assign RHS, named-unary wrappers, RefScalar/SymbolicDeref paths. |
+| **D313** chain context | `codegen.cpp` (both `MethodCall` sites) | a method's invocant is a single value: force `callCtx_ = 0` around `emitExpr(*n.left)` when the invocant is call-like, so `$obj->meth->other` doesn't leak list context into `meth`. |
+| **D319** deref-operand context | `codegen.cpp` `emitArrayPtr` | a deref's operand is ALWAYS scalar context (real perl): force `callCtx_ = 0` around the operand at the `DerefHash`/`DerefArray`/`PostfixDeref` sites. Fixed the app's `HeaderCondition`/plugin boot error. Verified: deref1/4/5, mapfirst/2, mini1 all IDENTICAL to perl. |
+
+Runtime / native side:
+
+| Fix | Where | What |
+|---|---|---|
+| **Compress::Raw::Zlib native XS layer** | `native_stdlib.c` (`nst_zlib_dispatch`, ~1k lines) | decision: keep the XS-backed `.pm` inlined and implement ONLY the XS layer natively (dispatch gated on `Compress::Raw::Zlib*` classes, before user-sub lookup). Stream struct mirrors `Zlib.xs`'s `di_stream`; cleanup via the free hook, not UNTIE; output-buffer args borrow the caller's cell (`perl_array_push_borrow`) so write-back lands in the Perl variable. |
+| `perl_monkey_patch` | `native_stdlib.c` | `Mojo::Util::monkey_patch` is native and the re-export has no inlined body; registers `"${class}::${name}"` via `perl_glob_assign` (the latest-wins dyn_sub table). |
+| `perl_mojo_base_new` | `runtime.c:9134` | Mojo::Base constructor interception, guarded by `!perl_find_method(obj->sval, "new")` so real classes are untouched; honors `ref $class || $class`. |
+| **D312** bareword-arrow | `runtime.c` | `name->method` where `name` is a plain-string invocant, the method+AUTOLOAD is missing, and the string names a sub at runtime → call the sub with NO args and dispatch on its result. Re-entrancy guard `s_bareword_fb` (thread-local). |
+| `url_escape $pattern` | `native_stdlib.c` (`url_cls_parse`) | the second arg is the BODY of a character class: ranges, negation (`^`), perl truthiness for the default safe set. |
+| `class_to_path` | `native_stdlib.c` (`util_class_to_path_pv`) | was missing from the `perl_util_call` dispatch. |
+
+### 11.2 D320: the `%`-sigil heuristic — tried, broke two tests, REVERTED
+
+The app's next blocker after §11.1 was `Mojo/DynamicMethods.pm:34`:
+
+```perl
+state $setup = do { fieldhash %dyn_methods; 1 };
+```
+
+`fieldhash %dyn_methods` lexed as `fieldhash % dyn_methods` — the `%` lost
+its sigil and the line parsed as string modulo → `Illegal modulus zero` at
+boot. **D320** was a lexer heuristic ("`IDENT` + `%` + identifier-start →
+HASH sigil"); it fixed `takehash %h` but **broke `tests/d71_modulo_negative.pl`
+(line 104, `$arr[$i % scalar(@arr)]` → "expected ] but got '%'") and
+`tests/fasta.pl` (line 57, `$n % LINELENGTH` → "expected ) but got '%'")**.
+It was reverted; this tree is the clean pre-D320 baseline (d71/fasta compile,
+`takehash %h` broken again — expected).
+
+### 11.3 The `%` disambiguation rule — verified against real perl 5.44
+
+**Token-level fact that explains everything:** `$name` lexes as TWO tokens,
+`SCALAR("$")` + `IDENT("name")` (`lexer.cpp:1213-1216`). So the `%`-afterValue
+switch (`lexer.cpp:1346`) sees an `IDENT` even for `$var %` — which is why
+`$a % $b` works today despite `TK::SCALAR` being absent from the switch.
+
+Real-perl behavior, measured this session (`/tmp/hc/pctrule2-6.pl`):
+
+| Shape | Real perl | Notes |
+|---|---|---|
+| `f %h` and `f % h` (bareword sub + hash var, space or no space) | **call with flattened hash** | `f %h` ≡ `f(%h)` |
+| `f % 2` (proto-less sub + int) | **still a call** | deparses to `g(%2)`; `g` receives NO args; the expression's value is `g`'s return. `% 2` is NOT modulo. |
+| `gp % 2` (sub with empty prototype `()`) | modulo | prototype changes the parse |
+| `f() % 2` (explicit parens) | modulo | |
+| `PI % 2`, `CA % CB` (constant % anything) | modulo | constants are inlined at parse time via the symbol table |
+| `$n % $L`, `$n % LC`, `7 % 3`, `$arr[$i % scalar(@arr)]` | modulo | |
+
+**Why D320 broke d71/fasta:** its rule keyed only on "`%` followed by
+identifier-start" and never checked the left side. In `$i % scalar(…)` and
+`$n % LINELENGTH` the IDENT before `%` is the name of a **sigil-prefixed**
+scalar (`$i` = SCALAR + IDENT("i")); the rule misfired and turned `%` into a
+HASH sigil mid-subscript.
+
+**The fix shape (not yet implemented):** in the IDENT case of the `%`
+afterValue switch, first check whether the IDENT is sigil-prefixed — if the
+token before it is `SCALAR`/`ARRAY`, `%` is ALWAYS modulo (`$n % X`,
+`@a[0] % X`). Only a **standalone** bareword (prev token is `{`, `=`, `;`,
+`(`, …) plus `%` plus identifier-start (skipping spaces) becomes a HASH
+sigil. That fixes `fieldhash %dyn_methods` / `f %h` / `f % h` while keeping
+d71/fasta/`$n % LINELENGTH` intact.
+
+**Known remaining divergence (accept + document, or solve at parser level):**
+`CONST % CONST` (bareword constant % bareword constant, e.g. `CA % CB`) —
+real perl says modulo (constants inlined via the symbol table); a
+lexer-only rule must say HASH. Rare in real code. If it ever matters, the
+parser can disambiguate with `use constant` knowledge (`g_constTokens`,
+already used by `UseIfFolder`), since the lexer cannot see the symbol table.
+Also pre-existing and unchanged: `f % 2` for a proto-less sub — real perl
+calls `f` and ignores `% 2`; perlc computes `f() % 2`. Pathological code;
+not worth chasing.
+
+### 11.4 The one remaining boot blocker: FieldHash
+
+- Only user in the whole tree: `Mojo/DynamicMethods.pm:34` (`fieldhash`).
+- `Hash/Util/FieldHash.pm` is XS-backed (`use builtin qw(reftype)`,
+  `XSLoader::load()`, XS `_fieldhash`). perlc has **no `builtin` pragma and
+  no native fieldhash** (verified: zero hits in `main.cpp`,
+  `native_subs.h`, `codegen.cpp`).
+- XS weak-key semantics cannot be replicated; a no-op `fieldhash` that
+  returns its hash argument is acceptable for boot (the app never relies on
+  weak-key eviction).
+- Plan (in order):
+  1. Land the §11.3 lexer sigil-check fix so `fieldhash %dyn_methods`
+     parses as a call-with-hash (this also fixes the general `f %h` shape).
+  2. Add `Hash::Util::FieldHash` (+ `builtin`) to the PRAGMAS skip-lists
+     (`main.cpp` ~264 and ~1586) so the XS `.pm` is not inlined, an entry in
+     `native_subs.h`, a codegen dispatch, and a runtime `fieldhash` that
+     returns its hash arg.
+  3. Re-gate (`make test-all` + `make test-opt2`), recompile the app,
+     boot-check until it binds `:8080`.
+
+### 11.5 Remaining runtime items (after the app boots)
+
+From earlier sessions, all still open:
+
+- `push @{"${caller}::ISA"}` silent no-op (`Mojolicious/Base.pm:44`,
+  `DynamicMethods.pm:27`).
+- `Mojo::UserAgent::Server->app` dispatch failure.
+- `"${$r}"` interpolated deref.
+- WebSocket compressed-path write-back.
+- Optional require-probe `croak` false negative (`Mojo::Server::Prefork`/Poll.pm:19).
+- Non-POD-after-`=cut` bug (TF3/TF4/TF5 fixtures).
+- General trailing-declaration (T3) `emitBlockLast` divergence.
+
+### 11.6 Harness / environment notes for the next session
+
+- Boot-check: `/tmp/bootcheck.sh` (starts `/tmp/app_bin_clean`, checks
+  `:8080`, tears down by explicit PID — **never `pkill -f`**; the wrapper
+  self-matches `pgrep -f` otherwise). App sources: `/tmp/mojo_app/`.
+- `%`-rule repros: `/tmp/hc/pctrule2.pl` … `pctrule6.pl` (run under real
+  perl; the outputs are quoted in §11.3).
+- `PERL5LIB` is pushed into `g_extraLibDirs` BEFORE `-I` args
+  (`main.cpp` ~3372 vs ~3407) — to shadow a module for instrumentation, put
+  the patched dir FIRST in `PERL5LIB`.
+- Known divergences that are NOT defects (never diff these): perlc links
+  system zlib 1.3.1 vs perl's 1.3.2; `state` needs no feature pragma in
+  perlc; perlc's `has` rewrite omits `weaken` for weak attrs (leak-only);
+  perlc `can('new')` returns false for Mojo classes; perlc require-failure
+  `$@` is `Can't locate X.pm in @INC at line 0.\n`; double-quoted test
+  strings containing `@INC` interpolate in BOTH perlc and perl.
+- `tests/d71_modulo_negative.pl`'s `large_neg`/`large_pos` checks fail under
+  **real perl too** (perl's own output contains `UNEXPECTED FAILURES:
+  large_neg,large_pos`) — a pre-existing test characteristic, not a
+  regression. A harness failure there means a perlc compile error.
