@@ -1555,6 +1555,9 @@ void CodeGen::declareRuntime() {
     RT("perl_local_save",       voidTy, pv);
     RT("perl_local_save_array", voidTy, PointerType::getUnqual(ctx_));
     RT("perl_local_save_hash",  voidTy, PointerType::getUnqual(ctx_));
+    RT("perl_local_save_hash_slice", voidTy, av, av, av);  /* local @h{KEYS} */
+    RT("perl_local_save_env",         voidTy, pv, pv);     /* local $ENV{K} */
+    RT("perl_local_save_env_slice",   voidTy, av, av);     /* local @ENV{K} */
     RT("perl_get_autoload_name", pv);
     RT("perl_set_pos_str",      voidTy, pv, pv);
     RT("perl_runtime_require",  pv, i8p);
@@ -12510,6 +12513,7 @@ bool CodeGen::mapParBodyPurity(const Node &s, const std::string &aliasBare,
             st.kind == NK::PrintStmt || st.kind == NK::SayStmt || st.kind == NK::WarnStmt ||
             st.kind == NK::PrintfStmt || st.kind == NK::LockStmt ||
             st.kind == NK::LocalStmt || st.kind == NK::LocalArray || st.kind == NK::LocalHash ||
+            st.kind == NK::LocalHashSlice ||
             st.kind == NK::EvalBlock || st.kind == NK::Call || st.kind == NK::MethodCall ||
             st.kind == NK::CallCodeRef || st.kind == NK::PushStmt || st.kind == NK::PopExpr ||
             st.kind == NK::ShiftExpr || st.kind == NK::UnshiftStmt || st.kind == NK::UnshiftStmt2 ||
@@ -13943,7 +13947,7 @@ static bool foreachSetsGlobal(const Node &n) {
 static bool hasLocalStmt(const Node &n) {
     if (foreachAliasesUs(n) || foreachSetsGlobal(n)) return true;   /* D299f/h: local entries */
     if (n.kind == NK::LocalStmt || n.kind == NK::LocalArray || n.kind == NK::LocalHash ||
-        n.kind == NK::LocalGlob) return true;
+        n.kind == NK::LocalHashSlice || n.kind == NK::LocalGlob) return true;
     /* D2026-11-06: lock() pushes its auto-unlock entry onto the SAME
        local/lock stack (perl_lock_shared → LOCAL_LOCK_PV; restored by
        perl_local_restore_to), so any scope that saves/restores that stack
@@ -14783,6 +14787,10 @@ void CodeGen::emitStmt(const Node &n) {
     }
 }
 
+/* Forward decl: the `my`-decl collector used by hoistMyDeclsInRhs is defined
+   far below; case NK::If's pre-if hoist needs it for short-circuit conds. */
+static void collectMyDeclsInRhs(const Node &n, std::vector<const Node *> &out);
+
 void CodeGen::emitStmtInner(const Node &n) {
     bool labelish = (n.kind == NK::LabelStmt) ||
         (!n.sval.empty() && (n.kind == NK::While || n.kind == NK::For ||
@@ -15102,6 +15110,24 @@ void CodeGen::emitStmtInner(const Node &n) {
             /* n.name may carry a '$' prefix when parsed in expression context */
             std::string nm = n.name;
             if (!nm.empty() && nm[0] == '$') nm = nm.substr(1);
+            /* D196/D-dominator: a `my` whose placeholder a short-circuit
+               preheader (hoistMyDeclsInRhs) or the enclosing if/elsif
+               condition's pre-hoist (case NK::If) already allocated must
+               reuse that slot — even when this decl would otherwise take
+               the file-scope `asGlobal` path. Creating the global here
+               would orphan the hoisted, trackPv'd placeholder whose
+               scope-exit free then fails to dominate. */
+            if (myHoisitNames_.count(nm) && (n.ival & 1) == 0) {
+                if (Value *slot = lookupVar(nm)) {
+                    Value *pv = builder_.CreateLoad(perlPtrTy_, slot, nm);
+                    if (n.right) {
+                        Value *init = emitExpr(*n.right);
+                        callRT("perl_assign", {pv, init});
+                        freeIfOwned(init);
+                    }
+                    break;
+                }
+            }
             bool isShared = (n.ival & 1) != 0;
             if (isShared) {
                 /* threads::shared variable: Phase-2 layout.  The cell IS the
@@ -15898,6 +15924,10 @@ void CodeGen::emitStmtInner(const Node &n) {
             break;
         auto *fn   = builder_.GetInsertBlock()->getParent();
         auto *merge = BasicBlock::Create(ctx_, "if.end", fn);
+        /* Save the enclosing if-condition-hoist names so a nested if inside
+           a branch restores them on the way out (the pre-hoist below adds
+           this if's names; hoistMyDeclsInRhs preserves them meanwhile). */
+        auto savedIfCondHoist = ifCondHoistNames_;
 
         /* D-dominator: hoist `my $var` declared in an IF/ELSEIF condition into
            the pre-header (the block we're currently inserting into, before any
@@ -15915,17 +15945,48 @@ void CodeGen::emitStmtInner(const Node &n) {
         std::vector<const Node *>     hoistedCondNodes;
         std::vector<const Node *>     hoistedCondRhs; /* nullptr == no init */
         for (auto &br : n.branches) {
-            if (!br.cond || br.cond->kind != NK::My) continue;
-            if (br.cond->name.empty() || br.cond->name[0] != '$') continue;
-            std::string nm = br.cond->name.substr(1);
-            auto *alloca = createEntryAlloca(perlPtrTy_, nullptr, br.cond->name);
-            Value *pv = perlUndef();
-            builder_.CreateStore(pv, alloca);
-            trackPv(pv);
-            declareVar(nm, alloca);
-            hoistedCondPv.push_back(pv);
-            hoistedCondNodes.push_back(br.cond.get());
-            hoistedCondRhs.push_back(br.cond->right.get());
+            if (!br.cond) continue;
+            /* Collect this branch condition's `my` decls: either a direct
+               `my $x = RHS` condition, or decls nested inside a short-circuit
+               BinOp condition (`elsif ($c && (my $p = ...))`). Hoist their
+               placeholders here (the pre-if block, which dominates every
+               branch and the merge) so a decl emitted inside a branch has a
+               scope-exit free that dominates the if.end merge. */
+            std::vector<const Node *> decls;
+            bool directMy = br.cond->kind == NK::My
+                            && !br.cond->name.empty() && br.cond->name[0] == '$';
+            if (directMy) {
+                decls.push_back(br.cond.get());
+            } else if (br.cond->kind == NK::BinOp &&
+                       (br.cond->sval == "&&" || br.cond->sval == "||" ||
+                        br.cond->sval == "//")) {
+                collectMyDeclsInRhs(*br.cond, decls);
+            }
+            for (auto *mn : decls) {
+                std::string nm = mn->name;
+                if (nm.empty() || nm[0] != '$') continue;  /* scalars only */
+                nm = nm.substr(1);
+                /* Always allocate: a branch `my $x` shadows any outer $x (and a
+                   second branch's `my $x` is a distinct binding), matching the
+                   pre-existing directMy behavior. */
+                auto *alloca = createEntryAlloca(perlPtrTy_, nullptr, mn->name);
+                Value *pv = perlUndef();
+                builder_.CreateStore(pv, alloca);
+                trackPv(pv);
+                declareVar(nm, alloca);
+                ifCondHoistNames_.insert(nm);
+                if (directMy) {
+                    hoistedCondPv.push_back(pv);
+                    hoistedCondNodes.push_back(mn);
+                    hoistedCondRhs.push_back(mn->right.get());
+                } else {
+                    /* Nested in a BinOp: the branch emits the BinOp normally
+                       and the my-decl reuses this placeholder via
+                       myHoisitNames_ (preserved across the clear in
+                       hoistMyDeclsInRhs). */
+                    myHoisitNames_.insert(nm);
+                }
+            }
         }
         /* D299f: the same for `elsif (open my $fh, ...)`: an elsif condition
            is emitted in the previous branch's else block, so declaring $fh
@@ -16000,6 +16061,15 @@ void CodeGen::emitStmtInner(const Node &n) {
             }
             /* else: loop continues into next branch from elseBB */
         }
+
+        /* Clean up this if's condition-hoist names (those not belonging to an
+           enclosing if) so a later `my` of the same name in this scope doesn't
+           reuse a placeholder whose scope has ended. */
+        for (auto it = ifCondHoistNames_.begin(); it != ifCondHoistNames_.end(); )
+            if (!savedIfCondHoist.count(*it)) {
+                myHoisitNames_.erase(*it);
+                it = ifCondHoistNames_.erase(it);
+            } else ++it;
 
         builder_.SetInsertPoint(merge);
         break;
@@ -17128,11 +17198,21 @@ void CodeGen::emitStmtInner(const Node &n) {
            env name, hooked into the same depth counter subs already
            use to unwind ordinary locals; `local $ENV{...}` is a niche
            enough real-world pattern that this narrower fix (stopping
-           the complete no-op) was judged the right scope for now. */
+           the complete no-op) was judged the right scope for now.
+           SUPERSEDED (hash-slice local work): the call below is now
+           perl_local_save_env — a LOCAL_ENV save-stack entry per key —
+           so `local $ENV{...}` IS restored on scope exit after all. */
         if (n.sval == "hash_elem" && n.name == "ENV" && n.right) {
             Value *key = emitExpr(*n.right);
             Value *rhs = n.left ? emitExpr(*n.left) : perlUndef();
-            callRT("perl_env_set", {key, rhs});
+            /* D160 upgrade: perl_local_save_env pushes a LOCAL_ENV save-stack
+               entry (the prior value, NULL when unset) before setenv, so the
+               variable is restored when the enclosing block/sub exits — the
+               "parallel save-stack keyed by env name" this note always said a
+               full fix needed, now realized (same stack every other local
+               uses). Plain (non-local) `$ENV{K} = VAL` still uses
+               perl_env_set with no save. */
+            callRT("perl_local_save_env", {key, rhs});
             freeIfOwned(key);
             break;
         }
@@ -17244,29 +17324,89 @@ void CodeGen::emitStmtInner(const Node &n) {
         auto *fn  = builder_.GetInsertBlock()->getParent();
         auto *ptrTy = perlPtrTy_;
         auto *i8Ty  = Type::getInt8Ty(ctx_);
-        /* module-level globals: the PerlValue* and an init flag */
-        std::string gname = "state.ptr." + std::to_string(stateSeq_);
-        std::string gflag = "state.init." + std::to_string(stateSeq_++);
+        /* `state @a` / `state %h`: the sigil is part of name ("@a"/"%h"),
+           the same convention NK::My uses. The container lives in a
+           per-callsite global (like the scalar PerlValue* below) and is
+           re-declared into the current scope on every pass, so the
+           initializer runs once and later calls share one container —
+           real perl's state semantics (perlsub, Persistent Private
+           Variables). Found via Mojo::DynamicMethods' `state %dyn_methods;`. */
+        bool isArr  = !n.name.empty() && n.name[0] == '@';
+        bool isHash = !n.name.empty() && n.name[0] == '%';
+        std::string nm = (isArr || isHash) ? n.name.substr(1) : n.name;
+        /* module-level globals: the PerlValue / PerlArray / PerlHash
+           pointer and an init flag */
+        std::string gname = std::string(isArr ? "state.arr." : isHash ? "state.hash." : "state.ptr.")
+                            + std::to_string(stateSeq_);
+        std::string gflag = std::string(isArr ? "state.ainit." : isHash ? "state.hinit." : "state.init.")
+                            + std::to_string(stateSeq_++);
         auto *gptr = new GlobalVariable(*mod_, ptrTy, false,
             GlobalValue::InternalLinkage, ConstantPointerNull::get(ptrTy), gname);
         auto *ginit = new GlobalVariable(*mod_, i8Ty, false,
             GlobalValue::InternalLinkage, ConstantInt::get(i8Ty, 0), gflag);
-        /* local alloca holds the same PerlValue* as the global */
-        auto *slot = createEntryAlloca(ptrTy, nullptr, ("$" + n.name).c_str());
-        declareVar(n.name, slot);
         auto *initBB = BasicBlock::Create(ctx_, "state.init", fn);
         auto *doneBB = BasicBlock::Create(ctx_, "state.done", fn);
         Value *flag = builder_.CreateLoad(i8Ty, ginit);
         Value *isInited = builder_.CreateICmpNE(flag, ConstantInt::get(i8Ty, 0));
         builder_.CreateCondBr(isInited, doneBB, initBB);
         builder_.SetInsertPoint(initBB);
-        Value *initVal = n.left ? emitExpr(*n.left) : callRT("perl_alloc_undef", {});
+        Value *initVal = nullptr;
+        if (isArr) {
+            if (n.left) {
+                callCtx_ = 1;
+                Value *rhsArr = emitArrayPtr(*n.left);
+                callCtx_ = 0;
+                if (rhsArr) {
+                    /* D99: a borrowed RHS (a plain @var, @$ref, ->@*)
+                       aliases storage that does not outlive the call —
+                       copy it into a fresh array, exactly like
+                       `my @b = @a` does. */
+                    NK rk = n.left->kind;
+                    bool borrowed = (rk == NK::ArrayVar || rk == NK::DerefArray ||
+                                      (rk == NK::PostfixDeref && n.left->sval == "all_array"));
+                    if (borrowed) {
+                        initVal = callRT("perl_array_new", {});
+                        callRT("perl_array_promote_refs", {rhsArr});
+                        extendFromList(initVal, rhsArr);
+                    } else {
+                        initVal = rhsArr;
+                    }
+                }
+            }
+            if (!initVal) initVal = callRT("perl_array_new", {});
+        } else if (isHash) {
+            initVal = callRT("perl_hash_new", {});
+            if (n.left) {
+                Value *listArr = emitArrayPtr(*n.left);
+                if (!listArr) {
+                    listArr = callRT("perl_array_new", {});
+                    pushExprValue(listArr, *n.left);
+                }
+                callRT("perl_hash_from_list", {initVal, listArr});
+                /* the hash holds copies; a borrowed @arr stays */
+                if (isFreshArrayValue(listArr))
+                    callRT("perl_array_free", {listArr});
+            }
+        } else {
+            initVal = n.left ? emitExpr(*n.left) : callRT("perl_alloc_undef", {});
+        }
         builder_.CreateStore(initVal, gptr);
         builder_.CreateStore(ConstantInt::get(i8Ty, 1), ginit);
         builder_.CreateBr(doneBB);
         builder_.SetInsertPoint(doneBB);
         Value *finalPtr = builder_.CreateLoad(ptrTy, gptr);
-        builder_.CreateStore(finalPtr, slot);
+        if (isArr) {
+            /* no trackLexicalContainer: the global owns the container for
+               the program's lifetime, not the enclosing scope */
+            declareArray(nm, finalPtr);
+        } else if (isHash) {
+            declareHash(nm, finalPtr);
+        } else {
+            /* local alloca holds the same PerlValue* as the global */
+            auto *slot = createEntryAlloca(ptrTy, nullptr, ("$" + nm).c_str());
+            declareVar(nm, slot);
+            builder_.CreateStore(finalPtr, slot);
+        }
         break;
     }
 
@@ -17942,16 +18082,21 @@ Value *CodeGen::emitExpr(const Node &n) {
             if (n.sval == "my" && !slot) {
                 /* D299: `open(my $fh, ...)` declares $fh like `my $fh;`
                    (a file-scope one is the global a named sub reads, a
-                   scope's one is freed at exit) */
-                auto decl = std::make_unique<Node>();
-                decl->kind = NK::My; decl->name = n.name; decl->line = n.line;
-                emitStmt(*decl);
-                synthNodes_.push_back(std::move(decl));
+                   scope's one is freed at exit). Check lookupVar first:
+                   a short-circuit RHS hoist (D196/hoistMyDeclsInRhs) may
+                   already have declared the placeholder in the preheader. */
                 slot = lookupVar(n.name);
                 if (!slot) {
-                    slot = createEntryAlloca(perlPtrTy_, nullptr, n.name);
-                    builder_.CreateStore(perlUndef(), slot);
-                    declareVar(n.name, slot);
+                    auto decl = std::make_unique<Node>();
+                    decl->kind = NK::My; decl->name = n.name; decl->line = n.line;
+                    emitStmt(*decl);
+                    synthNodes_.push_back(std::move(decl));
+                    slot = lookupVar(n.name);
+                    if (!slot) {
+                        slot = createEntryAlloca(perlPtrTy_, nullptr, n.name);
+                        builder_.CreateStore(perlUndef(), slot);
+                        declareVar(n.name, slot);
+                    }
                 }
             } else if (n.sval != "my") {
                 slot = lookupVar(n.name);
@@ -18162,6 +18307,90 @@ Value *CodeGen::emitExpr(const Node &n) {
                 builder_.CreateStore(newHV, slot);
             }
         }
+        return perlUndef();
+    }
+
+    case NK::LocalHashSlice: {
+        /* local @h{KEYS} [= VALUES] / local @{$r}{KEYS} [= VALUES] —
+           per-element localization through the local stack (one entry per
+           key; perl_local_save_hash_slice / perl_local_save_env_slice).
+           Found via Mojolicious/Routes/Match.pm
+           (`local @{$self->{captures} //= {}}{keys %$captures} = values
+           %$captures;`), Mojo/Controller.pm (`local @{$stash}{keys %$args}`
+           — the bare form localizes each element to undef) and Mojo/
+           Server.pm (`local @ENV{qw(...)} = (1, undef)` — %ENV's storage
+           is the OS environment, D160). */
+        bool isEnv = n.name == "ENV" && !n.cond;
+        Value *hv = nullptr;
+        if (isEnv) {
+            /* %ENV: no backing PerlHash — the runtime saves/restores the
+               OS environment directly (LOCAL_ENV stack entries). */
+        } else if (n.cond) {
+            Value *refVal = emitExpr(*n.cond);
+            hv = callRT("perl_deref_hash", {refVal});
+            freeDerefSource(refVal);
+        } else {
+            hv = lookupHash(n.name);
+            if (!hv) {
+                /* undeclared package %name: the glob registry slot, with a
+                   fresh hash stored when the slot is still empty (real
+                   perl autovivifies the container). */
+                if (Value *slot = undeclaredPackageSlot(n.name, true)) {
+                    hv = builder_.CreateLoad(perlPtrTy_, slot, "lhs.slot");
+                    auto *fn2 = builder_.GetInsertBlock()->getParent();
+                    auto *initBB = BasicBlock::Create(ctx_, "lhs.init", fn2);
+                    auto *doneBB = BasicBlock::Create(ctx_, "lhs.done", fn2);
+                    builder_.CreateCondBr(
+                        builder_.CreateIsNull(hv), initBB, doneBB);
+                    builder_.SetInsertPoint(initBB);
+                    Value *newHV = callRT("perl_hash_new", {});
+                    builder_.CreateStore(newHV, slot);
+                    builder_.CreateBr(doneBB);
+                    builder_.SetInsertPoint(doneBB);
+                    PHINode *phi = builder_.CreatePHI(perlPtrTy_, 2, "lhs.hv");
+                    phi->addIncoming(newHV, initBB);
+                    phi->addIncoming(hv, doneBB);
+                    hv = phi;
+                } else break;
+            }
+        }
+        /* keys: one PerlValue* per key. Three shapes, mirroring the regular
+           HashSlice codegen above: an ArrayLit key spec spreads into its
+           elements, a list-producing key expr (@h{@ks} / @h{keys %c})
+           contributes its whole array, anything else is one key. (qw specs
+           are already spread into StringLit args at parse time, D137.) */
+        Value *keysAv = callRT("perl_array_new", {});
+        for (auto &k : n.args) {
+            if (k->kind == NK::ArrayLit) {
+                for (auto &kk : k->args) pushExprValue(keysAv, *kk);
+            } else if (Value *kav = emitArrayPtr(*k)) {
+                extendFromList(keysAv, kav);
+            } else {
+                pushExprValue(keysAv, *k);
+            }
+        }
+        /* values: list context when the RHS yields a list, else one scalar;
+           absent (bare `local @h{...}`) leaves valsAv null -> undef per key */
+        Value *valsAv = nullptr;
+        if (n.left) {
+            valsAv = callRT("perl_array_new", {});
+            Value *src = emitArrayPtr(*n.left);
+            if (src) extendFromList(valsAv, src);
+            else pushListOrScalar(valsAv, emitExpr(*n.left));
+        }
+        /* the bare form (`local @h{...}` with no `= VALUES`) passes a null
+           vals array — the runtime localizes every key to undef */
+        Value *valsArg = valsAv
+            ? valsAv
+            : ConstantPointerNull::get(PointerType::getUnqual(ctx_));
+        if (isEnv) {
+            callRT("perl_local_save_env_slice", {keysAv, valsArg});
+        } else {
+            callRT("perl_local_hold_hash", {hv});   /* D294: alive until restore */
+            callRT("perl_local_save_hash_slice", {hv, keysAv, valsArg});
+        }
+        callRT("perl_array_free", {keysAv});
+        if (valsAv) callRT("perl_array_free", {valsAv});
         return perlUndef();
     }
 
@@ -19713,6 +19942,45 @@ Value *CodeGen::emitExpr(const Node &n) {
                lvalue (not just the specific kinds now implemented in
                emitLValue — this reordering is the general, defensive
                half of the fix, independent of which kinds it supports). */
+            /* %ENV has no backing PerlHash — it reads and writes the OS
+               environment through perl_env_get/perl_env_set — so
+               emitLValue() cannot resolve a $ENV{KEY} lvalue and the
+               generic path below would resolve to nullptr and silently do
+               nothing. Handle the short-circuit forms here the same way the
+               plain Assign path does (case NK::Assign's `n.left->name ==
+               "ENV"`). Found via a Mojolicious::Lite bootstrap:
+               `$ENV{MOJO_EXE} ||= (caller)[1]` left MOJO_EXE unset, so the
+               later path($ENV{MOJO_EXE}) died "Invalid path". */
+            if (n.left->kind == NK::HashElem && n.left->name == "ENV") {
+                Value *key = emitExpr(*n.left->left);
+                Value *cur = callRT("perl_env_get", {key});
+                auto *i32Ty = Type::getInt32Ty(ctx_);
+                Value *test;
+                if (n.sval == "//")
+                    test = builder_.CreateICmpNE(callRT("perl_defined", {cur}),
+                                                 ConstantInt::get(i32Ty, 0));
+                else {
+                    Value *b = callRT("perl_is_true", {cur});
+                    test = builder_.CreateICmpNE(b, ConstantInt::get(i32Ty, 0));
+                    if (n.sval == "&&") test = builder_.CreateNot(test); /* assign when false */
+                }
+                auto *fn    = builder_.GetInsertBlock()->getParent();
+                auto *rhsBB = BasicBlock::Create(ctx_, "sca.rhs", fn);
+                auto *endBB = BasicBlock::Create(ctx_, "sca.end", fn);
+                builder_.CreateCondBr(test, endBB, rhsBB);
+                builder_.SetInsertPoint(rhsBB);
+                Value *rhsVal = emitExpr(*n.right);
+                callRT("perl_env_set", {key, rhsVal});
+                freeIfOwned(rhsVal);   /* env_set dup'd it; this temp is ours */
+                builder_.CreateBr(endBB);
+                builder_.SetInsertPoint(endBB);
+                /* result: the value now in the environment (the set above is
+                   the only thing that could have changed it) */
+                Value *result = callRT("perl_env_get", {key});
+                callRT("perl_free", {cur});
+                freeIfOwned(key);
+                return result;
+            }
             rmwTarget_ = true;
             Value *lhsPtr = emitLValue(*n.left);
             rmwTarget_ = false;
@@ -23759,7 +24027,18 @@ bool CodeGen::isExplicitListKind(const Node &n) {
      hoisted — a my inside a nested Block/Sub body keeps its own scope. */
   static void collectMyDeclsInRhs(const Node &n,
                                  std::vector<const Node *> &out) {
-     if (n.kind == NK::My) { out.push_back(&n); return; }
+     if (n.kind == NK::My) {
+         out.push_back(&n);
+         /* The initializer may contain further `my` decls (e.g.
+            `my $path = $INC{my $file = ...}`) — recurse so they are hoisted too. */
+         if (n.right) collectMyDeclsInRhs(*n.right, out);
+         return;
+     }
+     /* `open my $fh, ...` / `opendir my $dh, ...` declare a variable inline;
+        hoist the placeholder like a plain `my` so scope cleanup dominates. */
+     if ((n.kind == NK::OpenFunc || n.kind == NK::OpendirFunc) && n.sval == "my") {
+         out.push_back(&n); return;
+     }
      if (n.kind == NK::Assign) {   /* (my $x = EXPR) / my $x=, ...= */
          if (n.left) collectMyDeclsInRhs(*n.left, out);
          if (n.right) collectMyDeclsInRhs(*n.right, out);
@@ -23770,6 +24049,12 @@ bool CodeGen::isExplicitListKind(const Node &n) {
      if (n.kind == NK::DefinedFunc || n.kind == NK::ExistsFunc ||
          n.kind == NK::UndefFunc || n.kind == NK::ScalarFunc ||
          n.kind == NK::SortFunc) {
+         if (n.left) collectMyDeclsInRhs(*n.left, out);
+         return;
+     }
+     /* Hash/array subscript: $h{my $k = ...} / $a[my $i = ...] — the
+        subscript expression is evaluated as part of the RHS. */
+     if (n.kind == NK::HashElem || n.kind == NK::ArrayElem) {
          if (n.left) collectMyDeclsInRhs(*n.left, out);
          return;
      }
@@ -23793,8 +24078,12 @@ bool CodeGen::isExplicitListKind(const Node &n) {
       /* D196: per-short-circuit — clear any names hoisted by a *previous*
          short-circuit so a later, independently-scoped `my` (same name, no
          hoist) doesn't wrongly reuse a placeholder that doesn't exist in its
-         own scope. */
-      myHoisitNames_.clear();
+         own scope. Names hoisted by the enclosing if/elsif condition's
+         pre-hoist (ifCondHoistNames_) are preserved so this branch's my-decl
+         reuses the pre-if placeholder. */
+      for (auto it = myHoisitNames_.begin(); it != myHoisitNames_.end(); )
+          if (!ifCondHoistNames_.count(*it)) it = myHoisitNames_.erase(it);
+          else ++it;
       std::vector<const Node *> decls;
       collectMyDeclsInRhs(rhsNode, decls);
       llvm::Value *first = nullptr;
@@ -23804,6 +24093,10 @@ bool CodeGen::isExplicitListKind(const Node &n) {
          if (nm.empty()) continue;
          if (scopes_.back().count(nm)) continue;  /* already hoisted/declared */
          auto *alloca = createEntryAlloca(perlPtrTy_, nullptr, mn->name);
+         /* Allocate the undef placeholder + store here (the short-circuit
+            preheader, the block we're inserting into before any condbr).
+            For an elsif the enclosing NK::If hoists the condition's `my`
+            decls to a dominating pre-if block (see case NK::If). */
          Value *pv = perlUndef();
          builder_.CreateStore(pv, alloca);
          trackPv(pv);

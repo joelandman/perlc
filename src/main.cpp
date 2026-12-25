@@ -1347,6 +1347,11 @@ static std::vector<Token> makeMojoAccessor(const std::string &name,
 static void rewriteMojoHas(std::vector<Token> &result)
 {
     if (g_mojoBasePkgs.empty()) return;   /* nothing to do */
+    if (getenv("PERLC_DBG_HAS")) {
+        fprintf(stderr, "DBG_HAS: pkgs =");
+        for (auto &p : g_mojoBasePkgs) fprintf(stderr, " [%s]", p.c_str());
+        fprintf(stderr, "\n");
+    }
 
     std::vector<Token> out;
     out.reserve(result.size());
@@ -1371,6 +1376,12 @@ static void rewriteMojoHas(std::vector<Token> &result)
         bool stmtStart = out.empty() || out.back().kind == TK::SEMI ||
                          out.back().kind == TK::LBRACE ||
                          out.back().kind == TK::RBRACE;
+        if (getenv("PERLC_DBG_HAS")) {
+            if (t.kind == TK::IDENT && (t.text == "has" || t.text == "attr"))
+                fprintf(stderr, "DBG_HAS: tok='%s' pkg='%s' stmtStart=%d inSet=%d\n",
+                        t.text.c_str(), pkg.c_str(), (int)stmtStart,
+                        (int)(g_mojoBasePkgs.count(pkg) > 0));
+        }
         if (stmtStart && t.kind == TK::IDENT &&
             (t.text == "has" || t.text == "attr") &&
             g_mojoBasePkgs.count(pkg) > 0) {
@@ -1389,6 +1400,25 @@ static void rewriteMojoHas(std::vector<Token> &result)
             }
             if (semiIdx == result.size()) { out.push_back(t); k++; continue; }
 
+            /* An attr name may be lexed as a KEYWORD: perlc's lexer makes
+               `format` TK::KW_FORMAT (format/write support), so
+               `has format => sub {...}` (Mojo/Log.pm) missed the
+               STRING/IDENT-only name scan below, fell through as
+               "unclassifiable", and the parser then died on the `=>`.
+               Real perl's `has` takes any bareword name. Accept any
+               identifier-shaped token (letters/digits/underscore, leading
+               letter); punctuation/number/operator tokens stay rejected.
+               makeMojoAccessor's `sub <name> { ... }` re-lexes such names
+               fine (verified: `sub format { ... }` parses). */
+            auto isNameTok = [](const Token &tk) {
+                if (tk.kind == TK::STRING || tk.kind == TK::IDENT) return true;
+                if (tk.text.empty()) return false;
+                if (!isalpha((unsigned char)tk.text[0]) && tk.text[0] != '_') return false;
+                for (char c : tk.text)
+                    if (!isalnum((unsigned char)c) && c != '_') return false;
+                return true;
+            };
+
             /* names span = [k+1, arrowIdx or semiIdx) */
             size_t namesEnd = (arrowIdx != std::string::npos) ? arrowIdx : semiIdx;
             size_t valStart = (arrowIdx != std::string::npos) ? arrowIdx + 1 : std::string::npos;
@@ -1405,12 +1435,12 @@ static void rewriteMojoHas(std::vector<Token> &result)
                     TK knd = result[p].kind;
                     if (knd == TK::LBRACKET || knd == TK::LPAREN || knd == TK::LBRACE) { d++; continue; }
                     if (knd == TK::RBRACKET || knd == TK::RPAREN || knd == TK::RBRACE) { if (--d == 0) break; continue; }
-                    if (d == 0 && (result[p].kind == TK::STRING || result[p].kind == TK::IDENT)) {
+                    if (d == 0 && isNameTok(result[p])) {
                         names.push_back(result[p].text);
                     }
                 }
                 ok = !names.empty();
-            } else if (result[k + 1].kind == TK::STRING || result[k + 1].kind == TK::IDENT) {
+            } else if (isNameTok(result[k + 1])) {
                 /* single name: has 'name'  or  has name => V */
                 names.push_back(result[k + 1].text);
                 ok = true;
@@ -1436,8 +1466,15 @@ static void rewriteMojoHas(std::vector<Token> &result)
                         hasDefault = true;
                         defaultExpr = std::string(dq ? "\"" : "'") + esc + (dq ? "\"" : "'");
                     } else if (vt == TK::KW_SUB || vt == TK::BACKSLASH) {
-                        /* code-ref default: extract the following {...} block
-                           body and wrap it as `sub __mojo_default__NAME { body }` */
+                        /* code-ref default: wrap the following {...} block as
+                           `sub __mojo_default__NAME { body }`. The body is the
+                           ORIGINAL token stream, not a text re-lex: the old
+                           raw-text concatenation dropped STRING tokens' quotes
+                           (`open('>>')` re-lexed as `open(>>)` — the shift
+                           token — a parse error on Mojo/Log.pm's `has handle`)
+                           and glued adjacent IDENTs together (`STDERR unless`
+                           became `STDERRunless`). Emitting the tokens as-is
+                           preserves strings, `->`, and word boundaries. */
                         size_t bodyStart = valStart + 1;
                         if (bodyStart < semiIdx && result[bodyStart].kind == TK::LBRACE) {
                             int d = 0;
@@ -1447,12 +1484,13 @@ static void rewriteMojoHas(std::vector<Token> &result)
                                 if (knd == TK::LBRACE || knd == TK::LPAREN || knd == TK::LBRACKET) d++;
                                 else if (knd == TK::RBRACE || knd == TK::RPAREN || knd == TK::RBRACKET) { if (--d == 0) { bodyEnd = p; break; } }
                             }
-                            std::string src = "sub __mojo_default__" + names.front() + " { ";
-                            for (size_t p = bodyStart + 1; p < bodyEnd; p++) src += result[p].text;
-                            src += " }";
-                            std::vector<Token> defToks = Lexer(src).tokenize();
-                            if (!defToks.empty() && defToks.back().kind == TK::EOF_TOK) defToks.pop_back();
-                            for (auto &tok : defToks) out.push_back(tok);
+                            std::string hdrSrc = "sub __mojo_default__" + names.front() + " {";
+                            std::vector<Token> hdrToks = Lexer(hdrSrc).tokenize();
+                            if (!hdrToks.empty() && hdrToks.back().kind == TK::EOF_TOK) hdrToks.pop_back();
+                            for (auto &tok : hdrToks) out.push_back(tok);
+                            for (size_t p = bodyStart + 1; p < bodyEnd; p++)
+                                out.push_back(result[p]);
+                            out.push_back({TK::RBRACE, "}", 0});
                             out.push_back({TK::SEMI, ";", 0});
                             isCodeDefault = true;
                             hasDefault = true;
@@ -2777,6 +2815,57 @@ static std::vector<Token> inlineModules(
                 modTokens.push_back({TK::RPAREN, ")", 0});
                 modTokens.push_back({TK::SEMI, ";", 0});
             }
+            /* The real Mojo::Base (Base.pm's import, module branch) does
+               `require(class_to_path($flag)) unless $flag->can('new')` —
+               the base class's .pm and its whole dependency tree load
+               before the caller's body runs. perlc used to only push the
+               name onto @ISA, so `use Mojo::Base 'Mojolicious'` left
+               Mojolicious.pm unloaded and Mojolicious::Lite->new (Lite's
+               import bootstrap) died "Can't locate object method new".
+               Inline the base class here exactly like a normal `use`
+               does — minus the import() call, since a `require` never
+               runs import(). */
+            if (!baseClass.empty() && baseClass != "Mojo::Base" &&
+                !loaded.count(baseClass)) {
+                std::string basePath = baseClass;
+                for (char &c : basePath) if (c == ':') c = '/';
+                while (basePath.find("//") != std::string::npos)
+                    basePath.replace(basePath.find("//"), 2, "/");
+                basePath += ".pm";
+                std::vector<std::string> baseDirs = {
+                    baseDir, baseDir + "/lib", "lib", "lib/lib/perl5", "."
+                };
+                baseDirs.insert(baseDirs.begin(),
+                                g_extraLibDirs.begin(), g_extraLibDirs.end());
+                appendHostIncDirs(baseDirs);
+                bool baseFound = false;
+                for (auto &dir : baseDirs) {
+                    std::string fullPath = dir + "/" + basePath;
+                    if (access(fullPath.c_str(), R_OK) != 0) continue;
+                    baseFound = true;
+                    loaded.insert(baseClass);
+                    traceModuleLoad("use", baseClass, fullPath,
+                                    "inlining (Mojo::Base base class)");
+                    Lexer baseLexer(readFile(fullPath), fullPath);
+                    auto baseToks = baseLexer.tokenize();
+                    if (!baseToks.empty() && baseToks.back().kind == TK::EOF_TOK)
+                        baseToks.pop_back();
+                    auto baseExpanded = inlineModules(baseToks, dirOf(fullPath),
+                                                      loaded, importMap, constMap,
+                                                      parser, /*isMainScript=*/false,
+                                                      /*explicitImportNames=*/{});
+                    placeExpanded(std::move(baseExpanded));
+                    break;
+                }
+                if (!baseFound && baseClass.find("::") != std::string::npos) {
+                    traceModuleLoad("use", baseClass, "", "not found");
+                    std::string incList;
+                    for (auto &d : baseDirs)
+                        incList += (incList.empty() ? "" : " ") + d;
+                    throw std::runtime_error("Can't locate " + basePath +
+                                             " in @INC (searched: " + incList + ")");
+                }
+            }
             continue;
         }
 
@@ -2903,6 +2992,62 @@ static std::vector<Token> inlineModules(
                 g_hasCustomImport.insert(modName).second
                     ? hasCustomImport(modToks)
                     : (g_hasCustomImport.count(modName) != 0);
+
+            /* Import-chain execution: real Perl runs `Module->import(ARGS)`
+               when it compiles `use Module ARGS;`. perlc inlines the module
+               body but used to skip the import() call, so a module whose
+               bootstrap lives in import() (Mojolicious::Lite's route-verb
+               monkey_patch, a custom DSL import) never ran and the runtime
+               subs it installs never existed. Emit the call here, in the
+               package that wrote the `use`, appended to modTokens right
+               after the module body so it runs at the top of the program
+               (perlc's compile-time-import model) with `caller` resolving to
+               that package. Gated to modules with their own `sub import`:
+               Exporter-based modules keep the existing compile-time
+               importMap behavior, and native/pragma modules never reach this
+               branch. */
+            if (customImport && isMainScript) {
+                /* Carry the `use` statement's own line onto every synthetic
+                   token. Two things depend on it: (1) real perl's caller()
+                   inside import() reports the line of the `use` that pulled
+                   the module in, and the emitted method call's frame records
+                   the node line; (2) the parser's per-source-file warnings
+                   marker (parseProgram) only inserts the "back to the main
+                   script" marker for a token with line > 0 — without a real
+                   line these synthetic tokens (file == nullptr) leave
+                   warnFile_ pointing at the inlined module, so curFile() and
+                   caller()[1] resolve to the module's .pm instead of the
+                   script that wrote the `use`. Walk back from the statement's
+                   SEMI to its `use` keyword for the line. */
+                int useLine = 0;
+                {
+                    size_t ui = useEnd;
+                    while (ui > 0 && tokens[ui].kind != TK::KW_USE) ui--;
+                    if (ui < tokens.size() && tokens[ui].kind == TK::KW_USE)
+                        useLine = tokens[ui].line;
+                }
+                if (useLine <= 0) useLine = 1;
+                modTokens.push_back({TK::KW_PACKAGE, "package", useLine});
+                modTokens.push_back({TK::IDENT,
+                    currentPackage.empty() ? std::string("main") : currentPackage, useLine});
+                modTokens.push_back({TK::SEMI, ";", useLine});
+                modTokens.push_back({TK::IDENT, modName, useLine});
+                modTokens.push_back({TK::ARROW, "->", useLine});
+                modTokens.push_back({TK::IDENT, "import", useLine});
+                modTokens.push_back({TK::LPAREN, "(", useLine});
+                for (size_t ai = 0; ai < explicitImports.size(); ai++) {
+                    std::string a = explicitImports[ai];
+                    if (!a.empty() && a[0] == '\x01') a = a.substr(1);
+                    if (a.size() >= 2 &&
+                        ((a.front() == '\'' && a.back() == '\'') ||
+                         (a.front() == '"'  && a.back() == '"')))
+                        a = a.substr(1, a.size() - 2);
+                    if (ai) modTokens.push_back({TK::COMMA, ",", useLine});
+                    modTokens.push_back({TK::STRING, a, useLine});
+                }
+                modTokens.push_back({TK::RPAREN, ")", useLine});
+                modTokens.push_back({TK::SEMI, ";", useLine});
+            }
 
             std::vector<std::string> importList;
             /* Exporter mechanism phase 1b: `:tag` / `:all` import specs.
@@ -3265,6 +3410,19 @@ int main(int argc, char **argv) {
         std::vector<Token> dummyTokens;
         Parser parser(std::move(dummyTokens));
         auto expanded = inlineModules(tokens, dirOf(inputFile), loaded, importMap, &constMap, &parser);
+
+        if (getenv("PERLC_DBG_HAS")) {
+            for (size_t p = 0; p < expanded.size(); p++) {
+                if (expanded[p].kind == TK::IDENT &&
+                    (expanded[p].text == "has" || expanded[p].text == "attr")) {
+                    fprintf(stderr, "DBG_HAS-FINAL: pos=%zu line=%d ctx:", p, expanded[p].line);
+                    for (size_t q = (p > 6 ? p - 6 : 0); q < p + 8 && q < expanded.size(); q++)
+                        fprintf(stderr, " <%s:%s>", expanded[q].kind == TK::IDENT ? "id" : "?",
+                                expanded[q].text.c_str());
+                    fprintf(stderr, "\n");
+                }
+            }
+        }
 
         /* parse */
         parser = Parser(std::move(expanded));

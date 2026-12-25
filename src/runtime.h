@@ -1005,6 +1005,15 @@ long long  perl_tr(PerlValue *str, const char *search, const char *replace, cons
 int  perl_local_save_depth(void);              /* current save-stack depth */
 void perl_local_save(PerlValue *pv);           /* save current state of *pv */
 void perl_local_restore_to(int depth);         /* restore all saved since depth */
+void perl_local_save_array(PerlArray **slot);  /* local @arr: save the slot */
+void perl_local_save_hash(PerlHash **slot);    /* local %h: save the slot */
+/* `local @h{KEYS} [= VALUES]` — per-element save/restore (one stack entry
+   per key; missing values localize to undef). */
+void perl_local_save_hash_slice(PerlHash *hv, PerlArray *keys, PerlArray *vals);
+/* `local @ENV{KEYS}` / `local $ENV{KEY} = VAL` — %ENV's storage is the OS
+   environment; each element gets a LOCAL_ENV save-stack entry. */
+void perl_local_save_env(PerlValue *key, PerlValue *val);
+void perl_local_save_env_slice(PerlArray *keys, PerlArray *vals);
 
 /* ── special global variables (Tier 2) ───────────────────────────────────── */
 PerlValue *perl_get_dollar_dot(void);      /* $.  — current input line number  */

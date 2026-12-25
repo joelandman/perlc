@@ -168,7 +168,7 @@ private:
     }
     static std::string processEscapes(const std::string &in, bool &wide); /* D154: heredoc bodies */
     Token readHeredoc();
-    Token readIdent();
+    Token readIdent(bool keywordize = true);
     Token readRegex();
     Token readRegexDelim(char open, char close, bool paired);
     Token readSubst();

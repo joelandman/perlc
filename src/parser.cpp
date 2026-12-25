@@ -937,10 +937,20 @@ NodePtr Parser::parseStmtInner() {
     if (check(TK::KW_MY) || check(TK::KW_OUR)) return parseMy();
     if (check(TK::KW_STATE)) {
         advance(); /* consume 'state' */
-        consume(TK::SCALAR, "$");
+        /* `state @a` / `state %h` — real perl's state declares arrays and
+           hashes just like scalars (perlsub "Persistent Private Variables";
+           the feature must be in scope, which perlc always has). The sigil
+           goes into name, the same convention NK::My uses ("@a"/"%h");
+           codegen keeps the container in a per-callsite global so the
+           initializer runs once and later calls see the same container.
+           Found via Mojo::DynamicMethods' `state %dyn_methods;`. */
+        std::string sigil;
+        if (check(TK::ARRAY))     { sigil = "@"; advance(); }
+        else if (check(TK::HASH)) { sigil = "%"; advance(); }
+        else consume(TK::SCALAR, "$");
         std::string varName = cur().text; advance();
         auto n = std::make_unique<Node>(); n->kind = NK::StateDecl;
-        n->name = varName; n->line = line;
+        n->name = sigil + varName; n->line = line;
         if (match(TK::ASSIGN))
             n->left = parseLowNot();
         return parseModifier(std::move(n), line);
@@ -1071,9 +1081,60 @@ NodePtr Parser::parseStmtInner() {
             fb->args = std::move(stmts); fb->line = line;
             return fb;
         }
+        /* Key-list parser shared by the two `local @h{KEYS}` slice forms
+           below: a comma-separated list, with a qw(...) spec spread into
+           individual string keys (D137, same as the regular hash-slice
+           parsers). inKeyContext_ makes bareword keys auto-quote like
+           real perl's $h{foo} / @h{foo}. */
+        auto parseLocalSliceKeys = [&](Node &slice, int line) {
+            bool savedKey = inKeyContext_;
+            inKeyContext_ = true;
+            while (!check(TK::RBRACE) && !check(TK::EOF_TOK)) {
+                if (check(TK::QWORDS)) {
+                    std::istringstream ss(cur().text);
+                    std::string w;
+                    while (ss >> w) slice.args.push_back(makeStr(w, line));
+                    advance();
+                } else {
+                    slice.args.push_back(parseExpr());
+                }
+                if (!match(TK::COMMA)) break;
+            }
+            inKeyContext_ = savedKey;
+        };
         if (check(TK::ARRAY)) {  /* local @arr */
             advance();
+            /* local @{$EXPR}{KEYS} [= VALUES] — a hash slice on a derefed
+               ref (Mojolicious/Routes/Match.pm: `local @{$self->{captures}
+               //= {}}{keys %$captures} = values %$captures;`). The base
+               expr is stored in n.cond; the keys in n.args. */
+            if (check(TK::LBRACE)) {
+                advance();
+                auto inner = parseExpr();
+                consume(TK::RBRACE, "}");
+                consume(TK::LBRACE, "{");
+                auto n = std::make_unique<Node>(); n->kind = NK::LocalHashSlice;
+                n->line = line;
+                n->cond = std::move(inner);
+                parseLocalSliceKeys(*n, line);
+                consume(TK::RBRACE, "}");
+                if (match(TK::ASSIGN)) n->left = parseLowNot();
+                return parseModifier(std::move(n), line);
+            }
             std::string arrName = cur().text; advance();
+            /* local @NAME{KEYS} [= VALUES] — a hash slice on a named hash
+               (Mojo/Server.pm: `local @ENV{qw(MOJO_APP_LOADER MOJO_EXE)} =
+               (1, undef);`). */
+            if (check(TK::LBRACE)) {
+                advance();
+                auto n = std::make_unique<Node>(); n->kind = NK::LocalHashSlice;
+                n->line = line;
+                n->name = arrName;
+                parseLocalSliceKeys(*n, line);
+                consume(TK::RBRACE, "}");
+                if (match(TK::ASSIGN)) n->left = parseLowNot();
+                return parseModifier(std::move(n), line);
+            }
    auto n = std::make_unique<Node>(); n->kind = NK::LocalArray;
         n->name = arrName; n->line = line;
         if (match(TK::ASSIGN)) n->left = parseLowNot();
@@ -2175,7 +2236,10 @@ NodePtr Parser::parseMy() {
    Does not consume `;`. List form `my ($a,$b)` is left to the later
    LPAREN handler — this returns nullptr for that shape. */
 NodePtr Parser::parseDeclExpr() {
-    if (inKeyContext_) return nullptr;
+    /* No inKeyContext_ bail-out here: `$h{my $k = expr}` is a real
+       declaration-as-key (see parsePrimary's early dispatch above), and
+       the sigil check below already returns nullptr for the bare
+       `$h{my}`/`$h{our}` string-key shapes. */
     if (!check(TK::KW_MY) && !check(TK::KW_OUR)) return nullptr;
     TK sig = peek(1).kind;
     if (sig != TK::SCALAR && sig != TK::ARRAY && sig != TK::HASH) return nullptr;
@@ -2195,7 +2259,20 @@ NodePtr Parser::parseDeclExpr() {
         advance(); advance();
         n->ival |= 1;
     }
-    if (match(TK::ASSIGN)) n->right = parseAssign();
+    if (match(TK::ASSIGN)) {
+        /* The initializer is a full expression, not a key: real Perl parses
+           `$h{my $k = class_to_path $class}`'s RHS as an ordinary
+           expression, so a bareword sub call there (`class_to_path $class`,
+           Mojo/Home.pm's `$INC{my $file = class_to_path $class}`) must not
+           hit the hash-key bareword auto-quote. Clear inKeyContext_ for the
+           RHS only — the declaration itself stays in key context so the
+           surrounding {key} machinery (comma continuation, `}` stop) is
+           unaffected. */
+        bool savedKey = inKeyContext_;
+        inKeyContext_ = false;
+        n->right = parseAssign();
+        inKeyContext_ = savedKey;
+    }
     return n;
 }
 
@@ -2741,6 +2818,16 @@ NodePtr Parser::stmtValueExpr(Node &stmt, int line) {
     case NK::WarnStmt:  case NK::RequireStmt:
         return makeInt(1, line);           /* perlc's print/warn never fail */
     case NK::StateDecl:
+        /* `state @a`/`state %h` in a low-or/and chain value position:
+           array → element count, hash → key count (the scalar-context
+           values of the containers), mirroring LocalArray/LocalHash. */
+        if (!stmt.name.empty() && stmt.name[0] == '@')
+            return scalarOfArray(stmt.name.substr(1), nullptr);
+        if (!stmt.name.empty() && stmt.name[0] == '%') {
+            auto k = std::make_unique<Node>(); k->kind = NK::KeysFunc;
+            k->name = stmt.name.substr(1); k->line = line;
+            return k;
+        }
         return makeScalar(stmt.name, line);
     case NK::LocalGlob:
         if (stmt.name == "_") return makeScalar("_", line);
@@ -2783,7 +2870,8 @@ NodePtr Parser::parseModifier(NodePtr stmt, int line) {
            unscoped FlatBlock, not a Block (which restores on exit). */
         NK sk = stmt ? stmt->kind : NK::Block;
         bool isLocal = sk == NK::LocalStmt || sk == NK::LocalArray ||
-                       sk == NK::LocalHash || sk == NK::LocalGlob;
+                       sk == NK::LocalHash || sk == NK::LocalGlob ||
+                       sk == NK::LocalHashSlice;
         NodeList body; body.push_back(std::move(stmt));
         auto n = std::make_unique<Node>(); n->kind = NK::If; n->line = line;
         if (neg) n->sval = "unless"; /* D215: see parseIf */
@@ -3222,8 +3310,6 @@ NodePtr Parser::parseBinding() {
         bool negated = check(TK::NBIND);
         int line = cur().line; advance();
         if (check(TK::SUBST)) {
-            if (negated) throw std::runtime_error(parseErrPrefix(line) +
-                "!~ s/// doesn't make sense");
             std::string txt = cur().text; advance();
             size_t s1 = txt.find('\x01'), s2 = txt.find('\x01', s1 + 1);
             auto n = std::make_unique<Node>(); n->kind = NK::RegexSubst; n->line = line;
@@ -3234,6 +3320,17 @@ NodePtr Parser::parseBinding() {
             if (NodePtr interp = interpRegexPattern(n->sval, line, txt.substr(s2 + 1)))
                 n->right = std::move(interp);   /* pattern built at runtime */
             lhs = std::move(n);
+            if (negated) {
+                /* Real perl accepts `$x !~ s///` (Mojo/Template.pm's
+                   `$line !~ s/\\\\$/\\\n/`): the substitution still runs,
+                   and the expression's value negates s///'s result —
+                   "" when nothing matched (→ 1), the count otherwise
+                   (→ ""). Verified against 5.44. perlc's s/// already
+                   returns ""/count exactly like perl, so wrapping in `!`
+                   reproduces the semantics; the old hard rejection was
+                   wrong. */
+                lhs = makeUnary("!", std::move(lhs), line);
+            }
         } else if (check(TK::REGEX)) {
             std::string txt = cur().text; advance();
             size_t sep = txt.find('\x01');
@@ -3256,13 +3353,19 @@ NodePtr Parser::parseBinding() {
                 lhs = std::move(n);
             }
         } else if (check(TK::TR)) {
-            if (negated) throw std::runtime_error(parseErrPrefix(line) +
-                "!~ tr/// doesn't make sense");
             std::string txt = cur().text; advance();
             auto n = std::make_unique<Node>(); n->kind = NK::TrOp; n->line = line;
             n->left = std::move(lhs);
             n->sval = txt; /* search\x01replace\x01flags */
             lhs = std::move(n);
+            if (negated) {
+                /* Same as `!~ s///` above: real perl accepts `$x !~
+                   tr///` (the translation runs, the count is negated —
+                   verified against 5.44). perlc's tr/// returns the
+                   count (0 when nothing translated, falsy), so `!`
+                   reproduces the semantics. */
+                lhs = makeUnary("!", std::move(lhs), line);
+            }
         } else {
             /* W28: the pattern side of =~/!~ may be ANY expression —
                real Perl compiles the RHS's string value as a regex at
@@ -4165,6 +4268,20 @@ NodePtr Parser::parsePrimary() {
        Perl does for a *known sub*; unknown barewords there are a real
        Perl compile error we can't model yet, so the previous
        string-fallback behavior stays for IDENT. */
+    /* `$h{my $k = expr}` / `$h{our $k}` / `$h{my $k}` — a declaration as
+       a hash key: real perl parses the declaration and uses its value as
+       the key, declaring the variable in the enclosing scope (verified
+       directly: `$h{my $k = "a"}` keys the hash and sets $k; `$h{my $k}`
+       yields an undef key and declares $k). Found via Mojo::Home's
+       `$INC{my $file = class_to_path $class}`. Without this the
+       bareword auto-quote below swallows `my`/`our` as a string key
+       ("expected } but got '$'"). Bare `$h{my}`/`$h{our}` (no sigil
+       after) keep the string-key behavior — parseDeclExpr returns
+       nullptr for them. */
+    if (inKeyContext_ && (check(TK::KW_MY) || check(TK::KW_OUR)) &&
+        (peek(1).kind == TK::SCALAR || peek(1).kind == TK::ARRAY ||
+         peek(1).kind == TK::HASH))
+        return parseDeclExpr();
     if (inKeyContext_ && !cur().text.empty() &&
         (cur().kind == TK::IDENT ||
          (cur().kind != TK::SCALAR && cur().kind != TK::ARRAY &&
@@ -4257,8 +4374,10 @@ NodePtr Parser::parsePrimary() {
 
     /* D191: our/my as an assignment term (`our $a = our $b = 7`).
        After the fat-arrow autoquote above, so `our => 1` stays a string
-       key. Hash-key context already returned at the top of parsePrimary,
-       so `$h{our}` is unaffected. */
+       key. In hash-key context the declaration-as-key shapes
+       (`$h{my $k = expr}`) were dispatched earlier in parsePrimary;
+       bare `$h{our}`/`$h{my}` fall through to the string-key path
+       because the sigil check in parseDeclExpr rejects them. */
     if (NodePtr decl = parseDeclExpr()) return decl;
 
     /* do { BLOCK } — block in expression context, returns last value */

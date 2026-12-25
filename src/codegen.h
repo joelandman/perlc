@@ -468,6 +468,13 @@ private:
         emission reuses those placeholders instead of minting a branch-local
         one its scope-cleanup free would then fail to dominate. */
      std::unordered_set<std::string> myHoisitNames_;
+     /* Names of `my` decls hoisted by an if/elsif condition's pre-if hoist
+        (case NK::If), including those nested inside a short-circuit BinOp
+        condition (e.g. `elsif ($c && (my $p = ...))`). Preserved across
+        hoistMyDeclsInRhs's per-short-circuit myHoisitNames_ clear so the
+        branch's own my-decl emission reuses the pre-if placeholder (whose
+        scope-exit free then dominates the if.end merge). */
+     std::unordered_set<std::string> ifCondHoistNames_;
      /* D223: scalar `my` placeholders hoisted to the enclosing block's
         entry so a `goto` that jumps past the declaration still dominates
         the scope-exit perl_free. Parallel to myHoisitNames_, but not

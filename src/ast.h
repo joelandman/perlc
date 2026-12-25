@@ -106,6 +106,10 @@ enum class NK {
     LocalStmt,    /* local $x [= expr] – name=var_name, left=init(opt)               */
     LocalArray,   /* local @arr [= expr] – name=arr_name, left=init(opt)             */
     LocalHash,    /* local %h   [= expr] – name=hash_name, left=init(opt)            */
+    LocalHashSlice,/* local @h{KEYS} [= vals] / local @{$r}{KEYS} [= vals] —
+                     per-element local; name=hash_name (empty for the deref
+                     form), cond=base-ref expr (deref form), args=key exprs,
+                     left=value-list expr (opt; absent or short -> undef)   */
     StateDecl,    /* state $x [= expr] – name=var_name, left=init(opt)               */
     WantarrayFunc,/* wantarray()       – no children                                  */
     CallerFunc,   /* caller()          – no children                                  */

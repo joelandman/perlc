@@ -585,6 +585,10 @@ static SharedMutex *get_or_install_mutex(PerlValue *pv) {
 #define LOCAL_HOLD_AV 6   /* D294: a share of a refcounted array, released on restore */
 #define LOCAL_HOLD_HV 7   /* D294: same for a hash */
 #define LOCAL_US_ALIAS 8  /* D299f: restore the global $_ alias (foreach) */
+#define LOCAL_ENV    9   /* save/restore one %ENV element (the OS environment
+                            is the storage — there is no backing PerlHash,
+                            D160). ptr2 = key name (owned), saved2 = prior
+                            value (owned, NULL when the var was unset). */
 typedef struct {
     int type;
     PerlValue *ptr;   /* LOCAL_SCALAR: target PerlValue* */
@@ -676,6 +680,14 @@ void perl_local_restore_to(int depth) {
             perl_array_release((PerlArray *)e->ptr);
         } else if (e->type == LOCAL_HOLD_HV) {
             perl_hash_release((PerlHash *)e->ptr);
+        } else if (e->type == LOCAL_ENV) {
+            /* D160/slice-local: restore one %ENV element. saved2 NULL means
+               the variable was unset before the local — unsetenv it back. */
+            char *name  = (char *)e->ptr2;
+            char *saved = (char *)e->saved2;
+            if (saved) setenv(name, saved, 1);
+            else       unsetenv(name);
+            free(name); free(saved);
         } else if (e->type == LOCAL_LOCK_AV) {
             pthread_mutex_unlock(((PerlArray *)e->ptr)->mu);
         } else if (e->type == LOCAL_LOCK_HV) {
@@ -747,6 +759,67 @@ void perl_local_save_hash(PerlHash **slot) {
     s_local_stack[s_local_depth].ptr2   = slot;
     s_local_stack[s_local_depth].saved2 = *slot;
     s_local_depth++;
+}
+
+/* `local @h{KEYS} [= VALUES]` / `local @{$r}{KEYS} [= VALUES]` — per-element
+   save/restore through the ordinary local stack (one LOCAL_SCALAR entry per
+   key, restored by perl_local_restore_to). Each key's cell is resolved
+   through perl_hash_lvalue_sv (autovivifying, D41-identical); a missing
+   value element localizes to undef, matching real perl (`local @h{qw(a b)}
+   = (9)` leaves b undef). Found via Mojolicious/Routes/Match.pm and
+   Mojo/Controller.pm. */
+void perl_local_save_hash_slice(PerlHash *hv, PerlArray *keys, PerlArray *vals) {
+    if (!hv || !keys) return;
+    for (long long i = 0; i < keys->len; i++) {
+        PerlValue *cell = perl_hash_lvalue_sv(hv, keys->elems[i]);
+        if (!cell) continue;
+        perl_local_save(cell);
+        const PerlValue *v = (vals && i < vals->len) ? vals->elems[i] : NULL;
+        if (v) perl_assign(cell, v);
+        else {
+            PerlValue undef_v = { .tag = PERL_UNDEF };
+            perl_assign(cell, &undef_v);
+        }
+    }
+}
+
+/* `local @ENV{KEYS} [= VALUES]` / `local $ENV{KEY} = VAL` — %ENV's storage
+   is the OS environment itself (getenv/setenv; there is no backing
+   PerlHash — D160). Each element gets one LOCAL_ENV entry: the prior value
+   (NULL when unset) is restored on scope exit, so `local $ENV{FOO} = "x"`
+   now unwinds like every other local instead of leaking (the D160 note's
+   "parallel save-stack keyed by env name", realized here). */
+void perl_local_save_env(PerlValue *key, PerlValue *val) {
+    if (!key) return;
+    char *k = perl_to_string_dup(key);
+    const char *cur = getenv(k);
+    int pushed = 0;
+    if (s_local_depth < LOCAL_STACK_MAX) {
+        LocalEntry *e = &s_local_stack[s_local_depth];
+        e->type   = LOCAL_ENV;
+        e->ptr    = NULL;
+        memset(&e->saved, 0, sizeof e->saved);
+        e->ptr2   = k;                    /* ownership moves to the stack */
+        e->saved2 = cur ? strdup(cur) : NULL;
+        s_local_depth++;
+        pushed = 1;
+    }
+    /* The setenv happens even when the stack overflowed — the save is
+       simply lost, matching perl_local_save's overflow behaviour. An undef
+       value stringifies to "" (perl_to_string_dup), the same as plain
+       `$ENV{K} = undef` already does through perl_env_set. */
+    PerlValue undef_v = { .tag = PERL_UNDEF };
+    char *v = perl_to_string_dup(val ? val : &undef_v);
+    setenv(k, v, 1);
+    free(v);
+    if (!pushed) free(k);
+}
+
+void perl_local_save_env_slice(PerlArray *keys, PerlArray *vals) {
+    if (!keys) return;
+    for (long long i = 0; i < keys->len; i++)
+        perl_local_save_env(keys->elems[i],
+                            (vals && i < vals->len) ? vals->elems[i] : NULL);
 }
 
 /* ── eval / $@ support ───────────────────────────────────────────────────── */

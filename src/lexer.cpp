@@ -286,7 +286,7 @@ void Lexer::appendEscape(char esc, std::string &raw, bool &wide) {
     }
 }
 
-Token Lexer::readIdent() {
+Token Lexer::readIdent(bool keywordize) {
     /* D46: do NOT swallow a lone ':' (ternary / labels). Only absorb
        package separators as the two-char sequence '::'. Previously
        `while (... || peek()==':')` turned `$y:"str"` into IDENT "y:"
@@ -299,8 +299,16 @@ Token Lexer::readIdent() {
         while (isalnum((unsigned char)peek()) || peek() == '_' || (unsigned char)peek() >= 0x80) pos_++;
     }
     std::string text = src_.substr(start, pos_ - start);
-    auto it = KEYWORDS.find(text);
-    if (it != KEYWORDS.end()) return {it->second, text, line_};
+    /* keywordize=false: the word is a variable name right after a sigil
+       ($last / @next / %redo), which is never a keyword in Perl. Lexing
+       it as one broke the `/`-and-`%` regex-vs-value heuristic: `$last //
+       1` left KW_LAST as the previous token, so `//` lexed as an empty
+       regex (regex allowed after a keyword) instead of defined-or — a
+       hard parse error. */
+    if (keywordize) {
+        auto it = KEYWORDS.find(text);
+        if (it != KEYWORDS.end()) return {it->second, text, line_};
+    }
     return {TK::IDENT, text, line_};
 }
 
@@ -1119,7 +1127,18 @@ std::vector<Token> Lexer::tokenize() {
 
         /* identifiers and keywords (D299b: a UTF-8 letter starts one too) */
         if (isalpha(c) || c == '_' || (unsigned char)c >= 0x80) {
-            Token t = readIdent();
+            /* A word IMMEDIATELY after a sigil ($x / @x / %x, no gap) is a
+               variable name, never a keyword — see readIdent's keywordize
+               note. The adjacency check (src_[pos_-1], the same pattern
+               the subNameCtx guard below uses) excludes `$@ if $@`: there
+               `$@` is SCALAR+ARRAY and the `if` that follows is a fresh
+               keyword, not the name of a variable called "@"-something. */
+            bool afterSigil = !toks.empty() && pos_ > 0 &&
+                (src_[pos_ - 1] == '$' || src_[pos_ - 1] == '@' ||
+                 src_[pos_ - 1] == '%') &&
+                (toks.back().kind == TK::SCALAR || toks.back().kind == TK::ARRAY ||
+                 toks.back().kind == TK::HASH);
+            Token t = readIdent(!afterSigil);
             /* __END__ / __DATA__: stop the program; remaining text is <DATA>.
                In the main file both tokens create the DATA handle (perlmod). */
             if (t.text == "__END__" || t.text == "__DATA__") {
