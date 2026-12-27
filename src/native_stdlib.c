@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>   /* D332: TCP_NODELAY */
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <limits.h>
@@ -678,6 +679,12 @@ PerlValue *perl_socket_const(const char *name) {
     C(SOL_SOCKET); C(SO_REUSEADDR); C(SO_KEEPALIVE); C(SO_LINGER);
     C(SO_BROADCAST); C(SO_OOBINLINE); C(SO_SNDBUF); C(SO_RCVBUF);
     C(SO_ERROR); C(SO_TYPE);
+#ifdef SO_RCVTIMEO
+    C(SO_RCVTIMEO);
+#endif
+#ifdef SO_SNDTIMEO
+    C(SO_SNDTIMEO);
+#endif
 #ifdef SO_REUSEPORT
     C(SO_REUSEPORT);
 #endif
@@ -688,6 +695,12 @@ PerlValue *perl_socket_const(const char *name) {
 #endif
     C(MSG_OOB); C(MSG_PEEK); C(MSG_DONTROUTE);
     C(IPPROTO_TCP); C(IPPROTO_UDP); C(IPPROTO_IP);
+#ifdef TCP_NODELAY
+    C(TCP_NODELAY);
+#endif
+#ifdef TCP_KEEPALIVE
+    C(TCP_KEEPALIVE);
+#endif
 #undef C
     if (strcmp(n, "INADDR_ANY") == 0)
         return perl_alloc_string_len("\0\0\0\0", 4);
@@ -1074,8 +1087,28 @@ PerlValue *perl_io_method(PerlValue *obj, const char *method, PerlArray *args) {
     else if (obj && obj->blessed_class)
         cls = obj->blessed_class;
     /* Do not steal Text::CSV->print / getline etc. */
-    if (!nst_is_io_class(cls) && !(obj && obj->tag == PERL_FILEHANDLE))
+    if (!nst_is_io_class(cls) && !(obj && obj->tag == PERL_FILEHANDLE) &&
+        !(obj && obj->tag == PERL_REF_SCALAR && !obj->blessed_class && nst_fp(obj)))
         return NULL;
+
+    /* D329: a method call on a glob ref. Real Perl's `\*STDERR` dispatches
+       via the glob's shared IO slot (a blessed IO::File), so
+       `$globref->print(...)` writes to the handle. perlc represents
+       `\*NAME` as a scalar ref wrapping the PERL_FILEHANDLE, so unwrap to
+       that handle and let every IO operation below act on the real
+       filehandle: the reads already unwrapped (nst_fp / fh_as_handle), but
+       close/autoflush/open's in-place rebinding needs the handle itself.
+       A blessed ref keeps its class and is left to normal dispatch. */
+    if (obj && obj->tag == PERL_REF_SCALAR && !obj->blessed_class && obj->pval) {
+        PerlValue *u = obj;
+        int depth = 0;
+        while (u && u->tag == PERL_REF_SCALAR && u->pval && depth < 4) {
+            u = (PerlValue *)u->pval;
+            depth++;
+        }
+        if (u && u->tag == PERL_FILEHANDLE)
+            obj = u;
+    }
 
     if (cls && nst_is_io_class(cls) && strcmp(method, "new") == 0) {
         if (strcmp(cls, "IO::Socket::INET") == 0 || strcmp(cls, "IO::Socket::IP") == 0 ||
@@ -1167,13 +1200,17 @@ PerlValue *perl_io_method(PerlValue *obj, const char *method, PerlArray *args) {
         return perl_alloc_int(1);
     }
     if (strcmp(method, "printf") == 0) {
-        /* fall back to concatenating sprintf via print of first+rest as raw */
+        /* perl_printf_fh (the builtin `printf $fh, ...` path): the old
+           "print the format raw, then print the args raw" fallback emitted
+           `%s=%d\nanswer42` instead of `answer=42\n`. perl_printf_fh takes
+           the args EXCLUDING the format (args[0] is the format here), and
+           both the builtin and the method return 1. */
         if (args && args->len) {
-            PerlValue *fmt = args->elems[0];
-            perl_print_fh(obj, fmt);
+            PerlArray *rest = perl_array_new();
             long long i;
-            for (i = 1; i < args->len; i++)
-                perl_print_fh(obj, args->elems[i]);
+            for (i = 1; i < args->len; i++) perl_array_push(rest, args->elems[i]);
+            perl_printf_fh(obj, args->elems[0], rest);
+            perl_array_free(rest);
         }
         if (obj && (obj->flags & PV_FLAG_AUTOFLUSH) && fp) fflush(fp);
         return perl_alloc_int(1);
@@ -1223,8 +1260,17 @@ PerlValue *perl_io_method(PerlValue *obj, const char *method, PerlArray *args) {
         char *tmp;
         size_t got;
         if (!fp || !buf || want < 0) return perl_alloc_undef();
-        tmp = malloc((size_t)want);
-        got = fread(tmp, 1, (size_t)want, fp);
+        tmp = malloc((size_t)want + 1);
+        /* D331: real Perl's $fh->sysread / $fh->read is sysread(2): one
+           read that returns however many bytes are available (short reads
+           are normal, 0 at EOF, undef on error) — NOT fread's "fill the
+           whole count or block to EOF". fread made every read short of
+           the requested count hang: Mojo::IOLoop::Stream's 128 KiB chunk
+           reads on an idle pipe never returned, and Prefork's reader
+           sysread(4 MiB) never returned either. Matches the function
+           form's perl_sysread_fh, which already used read(2). */
+        got = read(fileno(fp), tmp, (size_t)want);
+        if (got < 0) { free(tmp); return perl_alloc_undef(); }
         {
             long long oldn = 0;
             char *old = perl_to_string_dup_len(buf, &oldn);
@@ -4948,6 +4994,78 @@ static PerlValue *util_class_to_path_pv(PerlValue *v) {
     return r;
 }
 
+/* D344: a hash entry's key as a PerlValue, mirroring runtime.c's static
+   hash_key_pv (wide/Latin-1 flags). _options only ever sees option-name
+   keys, but the flags must survive for a byte-identical result. */
+static PerlValue *util_entry_key_pv(const PerlHashEntry *e) {
+    const char *k = e->key ? e->key : "";
+    PerlValue *r = perl_alloc_string(k);
+    if (e->wide) r->flags |= PV_FLAG_UTF8;
+    return r;
+}
+
+/* D344: Mojo::Util::_options — the option-list normalizer used by
+   Mojolicious::Routes::Route::to (`my ($shortcut, %defaults) =
+   Mojo::Util::_options(@_)`, where the CODE-ref action lives in
+   %defaults{cb}) and Routes::Match::new. Real body:
+
+       return ref $_[0] eq 'HASH' ? (undef, %{shift()}) : @_ if @_ == 1;
+       return shift, @_ if @_ % 2;
+       return ref $_[1] eq 'HASH' ? (shift, %{shift()}) : (undef, @_);
+
+   Returns a NEW PerlArray* (caller frees): the option name (or undef)
+   first, then the key/value pairs. perl_array_push clones each element,
+   so the source args and hash keep their own shares; a hashref value
+   clones as a share of the same PerlHash, so the route's `cb` CODE ref
+   survives the copy intact. Without this, Route::to saw an empty
+   %defaults, `cb` never reached the pattern's defaults, the match stack
+   field had no `cb`, and every inline route fell through to _render →
+   "Template not found" instead of running the action. */
+PerlArray *perl_util_options_list(PerlArray *args) {
+    PerlArray *out = perl_array_new();
+    long long n = args ? args->len : 0;
+    PerlValue *e0 = (n > 0) ? args->elems[0] : NULL;
+    PerlValue *e1 = (n > 1) ? args->elems[1] : NULL;
+    int e0_hash = (e0 && e0->tag == PERL_REF_HASH && e0->pval);
+    int e1_hash = (e1 && e1->tag == PERL_REF_HASH && e1->pval);
+
+    /* one arg: a hashref spreads to (undef, %hash), anything else is the list */
+    if (n == 1) {
+        if (e0_hash) {
+            perl_array_push(out, perl_alloc_undef());
+            PerlHash *h = (PerlHash *)e0->pval;
+            for (int b = 0; b < PERL_HASH_BUCKETS; b++)
+                for (PerlHashEntry *en = h->buckets[b]; en; en = en->next) {
+                    perl_array_push(out, util_entry_key_pv(en));
+                    perl_array_push(out, en->val);
+                }
+        } else {
+            for (long long i = 0; i < n; i++) perl_array_push(out, args->elems[i]);
+        }
+        return out;
+    }
+    /* odd count: `shift, @_` — the list unchanged */
+    if (n % 2) {
+        for (long long i = 0; i < n; i++) perl_array_push(out, args->elems[i]);
+        return out;
+    }
+    /* even count: (name, %hash) when the second arg is a hashref, else
+       (undef, @all) */
+    if (e1_hash) {
+        perl_array_push(out, args->elems[0]);
+        PerlHash *h = (PerlHash *)e1->pval;
+        for (int b = 0; b < PERL_HASH_BUCKETS; b++)
+            for (PerlHashEntry *en = h->buckets[b]; en; en = en->next) {
+                perl_array_push(out, util_entry_key_pv(en));
+                perl_array_push(out, en->val);
+            }
+    } else {
+        perl_array_push(out, perl_alloc_undef());
+        for (long long i = 0; i < n; i++) perl_array_push(out, args->elems[i]);
+    }
+    return out;
+}
+
 /* perl_util_call(name, args) — Mojo::Util native dispatch. `name` is the
    bare function name (as emitted by codegen for an imported call) or a
    fully-qualified `Mojo::Util::name`; the module qualifier, if any, is
@@ -4998,6 +5116,123 @@ PerlValue *perl_util_call(const char *name, PerlArray *args) {
         return perl_b64_encode(a0, eol);
     }
     if (strcmp(bare, "b64_decode") == 0)      return perl_b64_decode(a0);
+
+    /* Mojo::Util::steady_time / MONOTONIC (D335): the reactor's monotonic
+       clock. Real Mojo::Util computes MONOTONIC = !!clock_gettime(CLOCK_MONOTONIC)
+       (always true on Linux) and steady_time = clock_gettime(CLOCK_MONOTONIC)
+       in that case. perlc treats Mojo::Util as a native module, so the .pm's
+       monkey_patch never runs and these two names would otherwise fall through
+       to undef — breaking every Mojo::Reactor/IOLoop/Server timer deadline. */
+    if (strcmp(bare, "MONOTONIC") == 0) {
+        PerlValue *t = perl_hires_clock_gettime(perl_hires_clock_monotonic());
+        return (t && t->tag != PERL_UNDEF) ? perl_alloc_int(1)
+                                           : perl_alloc_string_len("", 0);
+    }
+    if (strcmp(bare, "steady_time") == 0)
+        return perl_hires_clock_gettime(perl_hires_clock_monotonic());
+
+    /* Mojo::Util::_stash($name, $object, ...) — the stash accessor every
+       Mojolicious controller/app delegates to (Controller::stash is
+       `Mojo::Util::_stash(stash => @_)`). Real perl's body:
+
+           my ($name, $object) = (shift, shift);
+           return $object->{$name} //= {}                      unless @_;
+           return $object->{$name}{$_[0]}                      unless @_ > 1 || ref $_[0];
+           my $values = ref $_[0] ? $_[0] : {@_};
+           @{$object->{$name}}{keys %$values} = values %$values;
+           return $object;
+
+       $object is the blessed invocant (a controller/app: a blessed hash);
+       the stash lives in $object->{$name} ("stash"). Returns are BORROWED:
+       the compiled-sub return epilogue clones (a container ref clones as a
+       share of the same PerlHash, so `$c->stash->{x}=1` and the hashref form
+       of the set both reach the real stash). The set path mutates the real
+       stash in place and returns the invocant; a hashref first arg sets from
+       that hash, otherwise the remaining args are key/value pairs (an odd
+       tail stores undef, like {@_}). A non-hash $object yields undef rather
+       than perl's croak — _stash is internal, and lenient keeps a weird
+       invocant from taking the process down. */
+    if (strcmp(bare, "_stash") == 0) {
+        PerlValue *obj = a1;
+        PerlHash *outer = (obj && obj->tag == PERL_REF_HASH && obj->pval)
+                              ? (PerlHash *)obj->pval : NULL;
+        if (!outer) return perl_alloc_undef();
+        /* Guarantee $object->{$name} is a hash ref (perl's element access
+           autovivifies on every path below). */
+        PerlHash *inner = perl_hash_autoviv_hash_sv(outer, a0);
+        if (!inner) return perl_alloc_undef();
+        long long nrest = (args && args->len > 2) ? args->len - 2 : 0;
+
+        if (nrest == 0)
+            /* hash: the stash cell itself ($object->{$name} //= {}) */
+            return perl_hash_get_sv_ref(outer, a0);
+
+        if (nrest == 1 && args->elems[2]->tag < PERL_REF_SCALAR)
+            /* get: $object->{$name}{$_[0]} */
+            return perl_hash_get_sv_ref(inner, args->elems[2]);
+
+        if (args->elems[2]->tag == PERL_REF_HASH && args->elems[2]->pval) {
+            /* set from a hashref: copy every key/value into the stash */
+            PerlHash *vals = (PerlHash *)args->elems[2]->pval;
+            if (vals->tie == NULL && vals->mu == NULL) {
+                for (int b = 0; b < PERL_HASH_BUCKETS; b++)
+                    for (PerlHashEntry *e = vals->buckets[b]; e; e = e->next)
+                        perl_hash_set_str(inner, e->key, e->val);
+            } else {
+                /* tied/shared values hash: go through the key API */
+                for (int b = 0; b < PERL_HASH_BUCKETS; b++)
+                    for (PerlHashEntry *e = vals->buckets[b]; e; e = e->next) {
+                        PerlValue *kv = perl_alloc_string(e->key);
+                        perl_hash_set_sv(inner, kv, e->val);
+                        perl_free(kv);
+                    }
+            }
+            return obj;
+        }
+        /* set from key/value pairs ({@_}) */
+        for (long long i = 0; i < nrest; i += 2) {
+            PerlValue *v;
+            if (i + 1 < nrest) {
+                v = args->elems[3 + i];   /* the value: key at 2+i, value at 3+i */
+            } else {
+                v = perl_alloc_undef();   /* odd tail: the last key gets undef */
+            }
+            perl_hash_set_sv(inner, args->elems[2 + i], v);
+            if (i + 1 >= nrest) perl_free(v);
+        }
+        return obj;
+    }
+
+    /* D344: _options in scalar context — perl yields the list's last
+       element. The list-context form is intercepted in codegen's
+       emitArrayPtr (perl_util_options_list returns the whole list). */
+    if (strcmp(bare, "_options") == 0) {
+        PerlArray *l = perl_util_options_list(args);
+        PerlValue *r = (l && l->len > 0) ? perl_clone(l->elems[l->len - 1])
+                                         : perl_alloc_undef();
+        perl_array_free(l);
+        return r;
+    }
+
+    /* D328: Mojo::Util::_readable($timeout_ms, $fd). Real body:
+       `!!(IO::Poll::_poll(@_[0, 1], my $m = POLLIN | POLLPRI) > 0)` —
+       POLLIN(1)|POLLPRI(2) = 3. Mojo::IOLoop::Stream::is_readable and
+       Mojo::Server::Prefork::_wait (the master's heartbeat loop) call
+       this; the old fall-through returned undef, so _wait's `return
+       unless _readable(...)` bailed every pass and the master never saw
+       a heartbeat. The revents write-back lands on throwaway clones
+       (perl_array_push clones), which is all _readable needs. */
+    if (strcmp(bare, "_readable") == 0) {
+        PerlArray *pargs = perl_array_new();
+        perl_array_push(pargs, a0);   /* timeout, ms */
+        perl_array_push(pargs, a1);   /* fd */
+        perl_array_push(pargs, perl_alloc_int(3));
+        PerlValue *n = perl_io_poll(pargs);
+        perl_array_free(pargs);
+        long long ready = n ? perl_to_int(n) : -1;
+        perl_free(n);
+        return perl_alloc_bool(ready > 0 ? 1 : 0);
+    }
 
     return perl_alloc_undef();
 }

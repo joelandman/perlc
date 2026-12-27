@@ -1226,6 +1226,24 @@ NodePtr Parser::parseStmtInner() {
            global $_. Same runtime treatment as `local $_`. */
         if (check(TK::STAR)) {
             advance();
+            /* D324: `local *{EXPR} [= VALUE]` — a computed-typeglob local
+               (Mojolicious/Plugin/EPRenderer.pm:38 `local *{"${ns}::_C"} =
+               sub {$c};`, loaded unconditionally by Mojolicious's
+               build_plugins). The name is an expression, stored in n.cond;
+               codegen reuses D192's computed-glob assign (perl_glob_assign_sv).
+               perlc's typeglob model has no save/restore for computed globs,
+               so the assignment happens but the scope-exit restore does not —
+               the D160 `local $ENV{...}` precedent for a local that assigns
+               without restoring. */
+            if (check(TK::LBRACE)) {
+                advance(); /* { */
+                auto n = std::make_unique<Node>(); n->kind = NK::LocalGlob;
+                n->cond = parseExpr();
+                consume(TK::RBRACE, "}");
+                n->line = line;
+                if (match(TK::ASSIGN)) n->left = parseLowNot();
+                return parseModifier(std::move(n), line);
+            }
             std::string globName = "_";
             if (check(TK::IDENT)) { globName = cur().text; advance(); }
             auto n = std::make_unique<Node>(); n->kind = NK::LocalGlob;
@@ -7382,6 +7400,37 @@ NodePtr Parser::parsePrimary() {
         if (looksLikeBareCallArg()) {
             return parseBareCall(nm, line);
         }
+        /* D323: a DECLARED sub followed by a bareword IDENT is a bareword
+           call: `md5_sum encode('UTF-8', $x)` (Mojolicious::Plugin::
+           EPLRenderer's _render). bareCallArgStarts deliberately excludes
+           IDENT (the `print FOO bar` string style), and the D36 switch
+           below treats IDENT-after as "the bareword is a string", so this
+           shape used to parse as the STRING "md5_sum" with `encode(...)`
+           left over — a silent misparse at statement level (the assignment
+           got the literal name), a hard "expected : but got 'encode'"
+           inside a ternary. Real perl 5.44 verified: with foo a declared
+           sub, `foo bar`, `foo bar()` and `foo + bar` all evaluate as
+           foo(bar()) — the trailing bareword is a zero-arg call.
+           declaredSubs_ is fully populated by the pre-pass at the top of
+           parse, so forward references are covered too. */
+        if (check(TK::IDENT)) {
+            const std::string *impD = resolveImport(nm);
+            std::string q = impD ? *impD
+                          : nm.find("::") != std::string::npos ? nm
+                          : currentPackage_ + "::" + nm;
+            if (declaredSubs_.count(q) ||
+                (!impD && declaredSubs_.count("main::" + nm)) ||
+                /* D323b: a native module's imported function is a call too —
+                   `md5_sum encode('UTF-8', $x)` (EPLRenderer). recordNativeUse
+                   registers imports ONLY in g_nativeDefined/g_nativeTarget
+                   (not the parser's importMap_), so resolveImport is null and
+                   the D154 block above skips; without this, D228's native
+                   check below fires and emits a ZERO-ARG call, leaving the
+                   `encode(...)` argument as a stray statement (the assignment
+                   silently got md5_sum()'s value). Same set D228 consults. */
+                (nativeDefined_ && nativeDefined_->count(currentPackage_ + "::" + nm)))
+                return parseBareCall(nm, line);
+        }
         /* In key context (hash subscript), barewords are strings */
         if (inKeyContext_) {
             return makeStr(nm, line);
@@ -8181,13 +8230,87 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line, bool regexMo
                 auto innerToks = innerLex.tokenize();
                 parts.push_back(Parser::parseExprFromTokens(std::move(innerToks)));
             } else {
-                std::string vname;
-                while (i < raw.size() && raw[i] != '}') vname += raw[i++];
-                if (i < raw.size()) i++; /* skip } */
-                /* ${name} ends the scalar. A following [idx] or {key} is
-                   literal text ("${termpat}[:|]"), unlike $name[idx] and
-                   ${name[idx]}. */
-                parts.push_back(makeScalar(vname, line));
+                /* D333: ${...} content is a simple variable name OR a full
+                   expression. perl: "${name}" is just $name (braces are
+                   disambiguation, NO deref), but "${EXPR}" where EXPR is not
+                   a bare name ("${$r}", "${$_[0]}", "${ $r }") evaluates EXPR
+                   and derefs the result as a SCALAR ref ("${$r}" == "$$r").
+                   The old code took everything up to the first '}' as a
+                   variable NAME, so "${$_[0]}" became a scalar literally
+                   named "$_[0]" (undef) — this is what made
+                   Mojo::File::to_string ("${$_[0]}") return "" and break
+                   Prefork's pid_file. Extract with brace-depth matching (so a
+                   nested "${ $h{k} }" survives), trim, then a clean identifier
+                   (optionally ::-qualified) is the variable; anything else is
+                   an expression to deref. */
+                std::string inner;
+                int depth = 1;
+                while (i < raw.size() && depth > 0) {
+                    char c = raw[i];
+                    if (c == '{') depth++;
+                    else if (c == '}') { if (--depth == 0) { i++; break; } }
+                    inner += c; i++;
+                }
+                size_t bb = 0, ee = inner.size();
+                while (bb < ee && isspace((unsigned char)inner[bb])) bb++;
+                while (ee > bb && isspace((unsigned char)inner[ee-1])) ee--;
+                std::string t = inner.substr(bb, ee - bb);
+                /* D343: ${^NAME} control scalars — the same "^NAME" scalar
+                   the lexer fuses for the code form (${^PREMATCH}, ${^MATCH},
+                   ${^POSTMATCH}, ${^ENCODING}, ${^GLOBAL_PERIOD}). Without
+                   this the inner "^NAME" falls to the expression-deref
+                   branch below, where a leading "^" does not lex (hard parse
+                   error on any string-interpolated caret var). */
+                if (t.size() > 1 && t[0] == '^') {
+                    bool caretForm = true;
+                    for (size_t q = 1; q < t.size(); q++)
+                        if (!(isalnum((unsigned char)t[q]) || t[q] == '_' || t[q] == '.')) {
+                            caretForm = false; break;
+                        }
+                    if (caretForm) {
+                        parts.push_back(makeScalar(t, line));
+                        continue;
+                    }
+                }
+                auto isIdStart = [](char c){ return isalpha((unsigned char)c) || c == '_'; };
+                auto isIdChar  = [](char c){ return isalnum((unsigned char)c) || c == '_'; };
+                bool simple = true;
+                {
+                    size_t p = 0, n = t.size();
+                    if (p < n && t[p] == ':') {                 /* leading :: */
+                        if (p + 1 >= n || t[p+1] != ':') simple = false;
+                        else p += 2;
+                    }
+                    if (simple) {
+                        if (p >= n || !isIdStart(t[p])) simple = false;
+                        else {
+                            while (p < n && isIdChar(t[p])) p++;
+                            while (p + 1 < n && t[p] == ':' && t[p+1] == ':') {
+                                p += 2;
+                                if (p >= n || !isIdStart(t[p])) { simple = false; break; }
+                                while (p < n && isIdChar(t[p])) p++;
+                            }
+                            if (simple && p != n) simple = false;
+                        }
+                    }
+                }
+                if (simple) {
+                    /* ${name} ends the scalar. A following [idx] or {key} is
+                       literal text ("${termpat}[:|]"), unlike $name[idx] and
+                       ${name[idx]}. */
+                    parts.push_back(makeScalar(t, line));
+                } else {
+                    /* ${EXPR} — evaluate EXPR, deref the SCALAR ref it yields
+                       (same NK::DerefScalar shape the $$word path builds). */
+                    Lexer innerLex(t);
+                    auto innerToks = innerLex.tokenize();
+                    NodePtr exprNode = Parser::parseExprFromTokens(std::move(innerToks));
+                    auto d = std::make_unique<Node>();
+                    d->kind = NK::DerefScalar;
+                    d->left = std::move(exprNode);
+                    d->line = line;
+                    parts.push_back(std::move(d));
+                }
             }
             continue;
         }

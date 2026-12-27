@@ -614,6 +614,7 @@ PerlValue *perl_umask_val(PerlValue *mode);
 PerlValue *perl_pipe_fh(PerlValue *r, PerlValue *w);
 PerlValue *perl_socket_fh(PerlValue *fh, PerlValue *domain, PerlValue *type, PerlValue *proto);
 PerlValue *perl_bind_fh(PerlValue *fh, PerlValue *addr);
+PerlValue *perl_setsockopt_fh(PerlValue *fh, PerlValue *lvl, PerlValue *optname, PerlValue *optval);
 PerlValue *perl_listen_fh(PerlValue *fh, PerlValue *backlog);
 PerlValue *perl_connect_fh(PerlValue *fh, PerlValue *addr);
 PerlValue *perl_accept_fh(PerlValue *new_fh, PerlValue *listen_fh);
@@ -686,6 +687,7 @@ PerlValue *perl_symbol_qualify(PerlValue *name, PerlValue *pkg);
 PerlValue *perl_open3(PerlValue *to_chld, PerlValue *from_chld, PerlValue *err_chld,
                       PerlArray *cmd, int with_err);
 PerlValue *perl_io_method(PerlValue *obj, const char *method, PerlArray *args);
+PerlValue *perl_io_poll(PerlArray *args);  /* IO::Poll::_poll (D328) */
 PerlValue *perl_socket_const(const char *name);
 PerlValue *perl_socket_call(const char *name, PerlArray *args);
 PerlArray *perl_socket_unpack_in(PerlValue *sa);  /* (port, addr) */
@@ -696,6 +698,7 @@ PerlValue *perl_b64_encode_url(PerlValue *data);
 PerlValue *perl_b64_decode_url(PerlValue *data);
 PerlValue *perl_digest_call(const char *name, PerlArray *args);
 PerlValue *perl_util_call(const char *name, PerlArray *args);
+PerlArray *perl_util_options_list(PerlArray *args); /* D344: Mojo::Util::_options list ctx */
 PerlValue *perl_digest_method(PerlValue *obj, const char *method, PerlArray *args);
 void       perl_digest_free_pv(PerlValue *v);
 void       perl_digest_retain(PerlValue *v);
@@ -826,6 +829,9 @@ PerlValue *perl_get_data_fh(void);
 void       perl_pv_flag_utf8(PerlValue *v);
 void       perl_utf8_encode(PerlValue *v);
 PerlValue *perl_utf8_decode(PerlValue *v);
+PerlValue *perl_utf8_is_utf8(PerlValue *v);   /* utf8::is_utf8 — the flag as bool */
+PerlValue *perl_utf8_upgrade(PerlValue *v);   /* utf8::upgrade — set flag, return UTF-8 len */
+PerlValue *perl_utf8_downgrade(PerlValue *v); /* utf8::downgrade — flagged -> Latin-1 bytes */
 void       perl_print_fh(PerlValue *fh, PerlValue *v);
 void       perl_say_fh(PerlValue *fh, PerlValue *v);
 PerlValue *perl_printf_fh(PerlValue *fh, PerlValue *fmt, PerlArray *args);
@@ -1025,6 +1031,8 @@ PerlValue *perl_get_dollar_dot(void);      /* $.  — current input line number 
 PerlValue *perl_get_dollar_comma(void);    /* $,  — output field separator     */
 PerlValue *perl_get_dollar_bsl(void);      /* $\  — output record separator    */
 PerlValue *perl_get_dollar_amp(void);      /* $&  — last successful regex match */
+PerlValue *perl_get_dollar_prematch(void); /* D343: $` / ${^PREMATCH} */
+PerlValue *perl_get_dollar_postmatch(void);/* D343: $' / ${^POSTMATCH} */
 PerlValue *perl_get_dollar_question(void); /* $?  — last wait/system status    */
 void       perl_print_sep(void);           /* print $, if defined              */
 void       perl_print_sep_fh(PerlValue *fh);
@@ -1198,6 +1206,9 @@ PerlValue *perl_hires_gettimeofday_scalar(void);         /* scalar ctx: fraction
 PerlValue *perl_hires_sleep(PerlValue *secs);            /* fractional seconds; returns actual secs slept */
 PerlValue *perl_hires_usleep(PerlValue *usecs);          /* microseconds; returns actual usecs slept */
 PerlValue *perl_hires_tv_interval(PerlValue *t0ref, PerlValue *t1ref); /* elapsed seconds between two gettimeofday refs */
+PerlValue *perl_hires_clock_gettime(PerlValue *clockid);          /* fractional seconds for a CLOCK_* id */
+PerlValue *perl_hires_clock_monotonic(void);                      /* CLOCK_MONOTONIC constant */
+PerlValue *perl_hires_clock_realtime(void);                       /* CLOCK_REALTIME constant */
 
 /* ── List::Util ───────────────────────────────────────────────────────────── */
 PerlValue *perl_sum_list(PerlArray *a);         /* sum LIST — undef if empty */

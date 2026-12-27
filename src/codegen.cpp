@@ -1362,6 +1362,9 @@ void CodeGen::declareRuntime() {
     RT("perl_chop",       pv, pv);
     RT("perl_utf8_encode", voidTy, pv);
     RT("perl_utf8_decode", pv, pv);
+    RT("perl_utf8_is_utf8", pv, pv);
+    RT("perl_utf8_upgrade", pv, pv);
+    RT("perl_utf8_downgrade", pv, pv);
     RT("perl_warn",       voidTy, pv, i8p, i32);
     RT("perl_get_sig_hash", av);
     RT("perl_splice",     av, av, pv, pv, av);
@@ -1400,6 +1403,7 @@ void CodeGen::declareRuntime() {
     RT("perl_pipe_fh",           pv, pv, pv);
     RT("perl_socket_fh",         pv, pv, pv, pv, pv);
     RT("perl_bind_fh",           pv, pv, pv);
+    RT("perl_setsockopt_fh",     pv, pv, pv, pv, pv);
     RT("perl_listen_fh",         pv, pv, pv);
     RT("perl_connect_fh",        pv, pv, pv);
     RT("perl_accept_fh",         pv, pv, pv);
@@ -1528,6 +1532,7 @@ void CodeGen::declareRuntime() {
     RT("perl_glob_get_array",  av, i8p);
     RT("perl_glob_get_hash",   av, i8p); /* returns PerlHash* as ptr */
     RT("perl_glob_array_slot", i8p, i8p); /* PerlArray** */
+    RT("perl_array_deref_target", av, pv);
     RT("perl_array_free_except", voidTy, av, pv);
     RT("perl_array_extend_take", voidTy, av, av);
     RT("perl_mortal_mark",       Type::getInt32Ty(ctx_));
@@ -1652,6 +1657,9 @@ RT("perl_clear_named_captures", voidTy);
     RT("perl_hires_sleep",              pv, pv);
     RT("perl_hires_usleep",             pv, pv);
     RT("perl_hires_tv_interval",        pv, pv, pv);
+    RT("perl_hires_clock_gettime",      pv, pv);
+    RT("perl_hires_clock_monotonic",    pv);
+    RT("perl_hires_clock_realtime",     pv);
     /* List::Util */
     RT("perl_sum_list",     pv,  av);
     RT("perl_min_list",     pv,  av);
@@ -1673,6 +1681,8 @@ RT("perl_clear_named_captures", voidTy);
     RT("perl_get_dollar_comma", pv);
     RT("perl_get_dollar_bsl",   pv);
     RT("perl_get_dollar_amp",   pv);
+    RT("perl_get_dollar_prematch",  pv);   /* D343 */
+    RT("perl_get_dollar_postmatch", pv);   /* D343 */
     RT("perl_get_dollar_question", pv);
     RT("perl_print_sep",        voidTy);
     RT("perl_print_sep_fh",     voidTy, pv);
@@ -1704,6 +1714,11 @@ RT("perl_clear_named_captures", voidTy);
     RT("perl_su_blessed",              pv, pv);
     RT("perl_su_reftype",              pv, pv);
     RT("perl_su_looks_like_number",    pv, pv);
+    RT("perl_su_refaddr",              pv, pv);   /* D326 */
+    RT("perl_su_weaken",               pv, pv);   /* D326 */
+    /* IO::Poll (native _poll): the args array carries the caller's own cells
+       (assembled aliased), so revents write back in place like the XS */
+    RT("perl_io_poll",                 pv, av);
     /* Carp */
     RT("perl_carp_croak",       voidTy, av);
     RT("perl_carp_carp",        voidTy, av);
@@ -1796,6 +1811,7 @@ RT("perl_clear_named_captures", voidTy);
     RT("perl_b64_decode_url",   pv, pv);
     RT("perl_digest_call",      pv, i8p, av);
     RT("perl_util_call",        pv, i8p, av);
+    RT("perl_util_options_list", av, av);   /* D344 */
     RT("perl_autodie_enable",   voidTy, i64);
     RT("perl_getopt_std",       pv, pv, pv, av, pv, i32);
     RT("perl_parsewords",       av, pv, pv, av);
@@ -3778,7 +3794,15 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         Value *ref = emitExpr(*n.left);
         callCtx_ = savedCallCtx;
         Value *hv  = callRT("perl_deref_hash", {ref});
-        freeIfOwned(ref);
+        /* D325: perl_deref_hash returns the ref's INTERNAL PerlHash*
+           (borrowed). An owned-temp ref (`%{ $h->{t} // {} }` — the `//`
+           RHS is a fresh anon hash the ref solely owns) was freed here by
+           freeIfOwned BEFORE perl_array_extend_hash read hv, so extend
+           walked a freed hash (segfault in hash_key_pv). freeDerefSource
+           defers the free to the statement's end (the D299 mortal list),
+           keeping hv valid through the flatten — the same pattern every
+           other perl_deref_hash site uses (D169 local, lookupHash). */
+        freeDerefSource(ref);
         Value *av = callRT("perl_array_new", {});
         callRT("perl_array_extend_hash", {av, hv});
         return av;
@@ -5057,6 +5081,23 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
          n.name == "path")) {
         return callRT("perl_fspec_path", {});
     }
+    /* D344: Mojo::Util::_options in list context returns (name|undef,
+       k, v, ...) — Mojolicious::Routes::Route::to destructures it into
+       ($shortcut, %defaults), and the route's CODE-ref action lives in
+       %defaults{cb}. Spread the list args exactly like the D342 native
+       calls (@_ flattens in), then hand the whole list to the runtime. */
+    if (n.kind == NK::Call &&
+        (n.name == "_options" || n.name == "Mojo::Util::_options")) {
+        Value *av = callRT("perl_array_new", {});
+        for (auto &a : n.args) {
+            Value *sub = emitArrayPtr(*a);
+            if (sub) extendFromList(av, sub);
+            else     pushExprValue(av, *a);
+        }
+        Value *r = callRT("perl_util_options_list", {av});
+        callRT("perl_array_free", {av});
+        return r;
+    }
     /* Hash::Util legal_keys/hidden_keys in list context. */
     if (n.kind == NK::Call && !n.args.empty()) {
         std::string huBare = n.name;
@@ -5403,6 +5444,29 @@ static bool isScalarRootedAllHashChain(const Node &n) {
     return false;
 }
 
+/* D334: like isScalarRootedAllHashChain, but the chain may be rooted in ANY
+ * expression — a method call ($self->emit(...)->{pool}{$pid}), a function
+ * call, a deref, ... — not just a bare scalar variable — as long as *every*
+ * ArrowDeref level is a hash-key access.  An all-hash chain carries no
+ * array-index level anywhere, so there is no FLAT_ARRAY/FLOAT_PAIR-tagged
+ * value for an autoviv_* helper to blow away: routing it through
+ * emitAutovivContainer (whose base case just derefs whatever expression it
+ * is handed) is exactly as safe as the scalar-rooted case.  Found via
+ * Mojo::Server::Prefork's `$self->emit(spawn => $pid)->{pool}{$pid} = {...}`:
+ * the method-call base matched neither isElemRootedChain nor
+ * isScalarRootedAllHashChain, so the whole write fell to the plain,
+ * non-autovivifying perl_deref_hash fallback — the intermediate {pool} hash
+ * ref was never created/stored, the pool stayed empty, and the manager
+ * respawned workers forever (12k+ "Worker N started" in ~11s). */
+static bool isAllHashChain(const Node &n) {
+    const Node *cur = &n;
+    while (cur->kind == NK::ArrowDeref) {
+        if (cur->sval != "hash") return false;
+        cur = cur->left.get();
+    }
+    return true;
+}
+
 /* D50: is `n` a chain rooted in a bare scalar variable that contains
  * at least one array-index ArrowDeref level?  Unlike
  * isScalarRootedAllHashChain (which requires *all* levels to be
@@ -5460,6 +5524,24 @@ Value *CodeGen::emitHashLValueRef(Value *hv, const Node &keyNode) {
     Value *r   = callRT("perl_hash_rmw_sv", {hv, key});
     freeIfOwned(key);
     return r;
+}
+
+/* D346: resolve an in-place-mutation subject (the 4-arg substr replace) to a
+   writable PerlValue* cell. The plain read path for `$ref->{k}` (ArrowDeref
+   hash) uses perl_hash_get_sv, which returns a CLONE, so perl_substr_replace
+   mutating it in place never writes back into the hash. Resolve a writable
+   lvalue slot instead (autovivifying; for a non-shared hash the rmw entry is
+   the real bucket cell, so the in-place mutation lands). Every other subject
+   shape (scalar var, named hash/array element) already yields a stable cell
+   from emitExpr, so it is passed through unchanged. */
+Value *CodeGen::emitInPlaceSubject(const Node &n) {
+    if (n.kind == NK::ArrowDeref && n.sval == "hash" && n.left && n.right) {
+        Value *refVal = emitExpr(*n.left);
+        Value *hv = callRT("perl_deref_hash", {refVal});
+        freeDerefSource(refVal);
+        return emitHashLValueRef(hv, *n.right);
+    }
+    return emitExpr(n);
 }
 
 void CodeGen::emitHashSet(Value *hv, const Node &keyNode, Value *val) {
@@ -9304,7 +9386,8 @@ static void collectSubDefs(const Node &n, std::vector<const Node*> &out) {
    can mention $&/$1 at runtime, so it forces both on. */
 static void scanMatchGlobalUse(const Node &n, bool &amp, bool &caps, bool &dynEval) {
     if (n.kind == NK::ScalarVar &&
-        (n.name == "&" || n.name == "`" || n.name == "'"))
+        (n.name == "&" || n.name == "`" || n.name == "'" ||
+         n.name == "^PREMATCH" || n.name == "^MATCH" || n.name == "^POSTMATCH"))
         amp = true;
     if (n.kind == NK::CaptureVar)
         caps = true;
@@ -17228,6 +17311,24 @@ void CodeGen::emitStmtInner(const Node &n) {
       }
 
     case NK::LocalGlob: {
+        /* D324: `local *{EXPR} [= VALUE]` — computed-typeglob local
+           (Mojolicious/Plugin/EPRenderer.pm:38). perlc's typeglob model has
+           no save/restore for computed globs, so this reuses D192's
+           computed-glob assign (perl_glob_assign_sv, latest-wins): the
+           assignment happens, the scope-exit restore does not (the D160
+           `local $ENV{...}` precedent for a local that assigns without
+           restoring). The name expression is in n.cond. */
+        if (n.cond) {
+            Value *nm = emitExpr(*n.cond);
+            if (n.left) {
+                Value *rhs = emitExpr(*n.left);
+                Value *pkg = builder_.CreateGlobalStringPtr(currentPackage_);
+                callRT("perl_glob_assign_sv", {nm, rhs, pkg});
+                freeIfOwned(rhs);
+            }
+            freeIfOwned(nm);
+            return;
+        }
         /* W29: `local *_ = ...` / `local $_ = ...` — localize the GLOBAL
            $_ cell. The sub's lexical $_ shadow (if present) is saved and
            assigned too: reads inside this sub see the localized value,
@@ -17349,6 +17450,11 @@ void CodeGen::emitStmtInner(const Node &n) {
         else if (n.name == ",") pv = callRT("perl_get_dollar_comma",{});
         else if (n.name == "\\") pv = callRT("perl_get_dollar_bsl", {});
         else if (n.name == "&") pv = callRT("perl_get_dollar_amp",  {});
+        else if (n.name == "`") pv = callRT("perl_get_dollar_prematch",  {});  /* D343 */
+        else if (n.name == "'") pv = callRT("perl_get_dollar_postmatch", {});  /* D343 */
+        else if (n.name == "^PREMATCH")  pv = callRT("perl_get_dollar_prematch",  {});
+        else if (n.name == "^MATCH")     pv = callRT("perl_get_dollar_amp",       {});
+        else if (n.name == "^POSTMATCH") pv = callRT("perl_get_dollar_postmatch", {});
         else if (n.name == "?") pv = callRT("perl_get_dollar_question", {});
         else if (n.name == "|") pv = callRT("perl_get_dollar_pipe", {});
         else if (n.name == "~") pv = callRT("perl_get_fmt_name", {});   /* D299h */
@@ -17545,9 +17651,22 @@ void CodeGen::emitStmtInner(const Node &n) {
             Value *outerAv = lookupArray(n.left->name);
             if (!outerAv) break;
             av = callRT("perl_array_autoviv_array", {outerAv, emitIdx(*n.left->left)});
+        } else if (n.left && n.left->kind == NK::ArrowDeref) {
+            /* D327: push @{EXPR} where EXPR is a subscript chain ($a->{k},
+               $obj->{events}{$name}, ...) must autovivify AND store back the
+               innermost array. The generic derefTemp path below derefs a
+               missing slot to a throwaway empty array, so the push is lost
+               (Mojo::EventEmitter::on's `push @{$self->{events}{$name}}, $cb`
+               registered nothing). emitAutovivContainer walks the chain with
+               the perl_*_autoviv_* helpers, which create + store each level. */
+            av = emitAutovivContainer(*n.left, false);
+            if (!av) break;
         } else if (n.left) {
             Value *ref = emitExpr(*n.left);
-            av = derefTemp(ref, false);
+            /* D338: a symbolic target (@{"$name"}) is a variable NAME, not
+               a ref; resolve it to the glob array so the push/unshift lands
+               in the real container (Mojo::Base/@ISA, DynamicMethods). */
+            av = callRT("perl_array_deref_target", {ref});
         } else {
             av = lookupArray(n.name);
             if (!av) { av = callRT("perl_array_new", {}); declareArray(n.name, av); }
@@ -17588,9 +17707,17 @@ void CodeGen::emitStmtInner(const Node &n) {
             Value *outerAv = lookupArray(n.left->name);
             if (!outerAv) break;
             av = callRT("perl_array_autoviv_array", {outerAv, emitIdx(*n.left->left)});
+        } else if (n.left && n.left->kind == NK::ArrowDeref) {
+            /* D327: see PushStmt — unshift @{EXPR} on a subscript chain must
+               autovivify + store back the innermost array. */
+            av = emitAutovivContainer(*n.left, false);
+            if (!av) break;
         } else if (n.left) {
             Value *ref = emitExpr(*n.left);
-            av = derefTemp(ref, false);
+            /* D338: a symbolic target (@{"$name"}) is a variable NAME, not
+               a ref; resolve it to the glob array so the push/unshift lands
+               in the real container (Mojo::Base/@ISA, DynamicMethods). */
+            av = callRT("perl_array_deref_target", {ref});
         } else {
             av = lookupArray(n.name);
             if (!av) { av = callRT("perl_array_new", {}); declareArray(n.name, av); }
@@ -17922,6 +18049,13 @@ Value *CodeGen::emitExpr(const Node &n) {
         if (n.name == ",")  return callRT("perl_get_dollar_comma", {});
         if (n.name == "\\") return callRT("perl_get_dollar_bsl",   {});
         if (n.name == "&")  return callRT("perl_get_dollar_amp",   {});
+        /* D343: $` / $' and the ${^PREMATCH} / ${^MATCH} / ${^POSTMATCH}
+           caret forms — Mojolicious route matching consumes ${^POSTMATCH}. */
+        if (n.name == "`")          return callRT("perl_get_dollar_prematch",  {});
+        if (n.name == "'")          return callRT("perl_get_dollar_postmatch", {});
+        if (n.name == "^PREMATCH")  return callRT("perl_get_dollar_prematch",  {});
+        if (n.name == "^MATCH")     return callRT("perl_get_dollar_amp",       {});
+        if (n.name == "^POSTMATCH") return callRT("perl_get_dollar_postmatch", {});
         if (n.name == "?")  return callRT("perl_get_dollar_question", {});
         if (n.name == "]")  return callRT("perl_get_dollar_rbracket", {});
         if (n.name == "+")  return callRT("perl_get_dollar_plus", {});
@@ -19075,9 +19209,11 @@ Value *CodeGen::emitExpr(const Node &n) {
             freeIfOwned(val);
             return r;
         }
-        /* substr($str, off, len) = val — 4-arg substr as lvalue */
+        /* substr($str, off, len) = val — 4-arg substr as lvalue. D346: the
+           subject is resolved to a writable cell so an in-place replacement
+           into a `$ref->{k}` element (a clone via the plain read path) lands. */
         if (n.left->kind == NK::SubstrFunc && n.left->args.size() >= 3) {
-            Value *str = emitExpr(*n.left->args[0]);
+            Value *str = emitInPlaceSubject(*n.left->args[0]);
             Value *off = emitExpr(*n.left->args[1]);
             Value *len = emitExpr(*n.left->args[2]);
             Value *val = emitExpr(*n.right);
@@ -19727,18 +19863,19 @@ Value *CodeGen::emitExpr(const Node &n) {
                     hv = callRT("perl_array_autoviv_hash", {av, outerIdx});
                 } else if (n.left->left->kind == NK::ArrowDeref &&
                             (isElemRootedChain(*n.left->left) ||
-                             isScalarRootedAllHashChain(*n.left->left))) {
+                             isAllHashChain(*n.left->left))) {
                     /* $h{a}{b}{c} = val or deeper chains — base is itself
                         another ArrowDeref rooted in a hash/array element
-                        (2+ levels before this one), OR (D50) a chain
-                        rooted in a bare scalar variable holding a ref
+                        (2+ levels before this one), OR a chain rooted in
+                        ANY expression (bare scalar var, method call, ...)
                         where every level is a hash-key access, e.g.
-                        $ref->{a}{b} — safe to autoviv all the way down
-                        since a hash has no FLAT_ARRAY-equivalent
-                        optimization to accidentally destroy (see
-                        isScalarRootedAllHashChain's comment). A chain
-                        with an array-index level anywhere still falls to
-                        the plain-deref branch below, unchanged — that
+                        $ref->{a}{b} or $self->emit(...)->{pool}{pid} —
+                        safe to autoviv all the way down since a hash has no
+                        FLAT_ARRAY-equivalent optimization to accidentally
+                        destroy (see isAllHashChain's comment; D334 widened
+                        the root from scalar-var-only to any expression). A
+                        chain with an array-index level anywhere still falls
+                        to the plain-deref branch below, unchanged — that
                         case keeps the D40-established FLAT_ARRAY safety
                         margin (TESTS.md's D50 entry). */
                     hv = emitAutovivContainer(*n.left->left, true);
@@ -19802,7 +19939,25 @@ Value *CodeGen::emitExpr(const Node &n) {
                    (TAP::Parser::Result's token copy assigned nothing) */
                 const Node *refNode = n.left->left.get();
                 if (refNode->kind == NK::DerefHash && refNode->left) refNode = refNode->left.get();
-                hv = callRT("perl_deref_hash", {emitExpr(*refNode)});
+                /* D346b: an undefined base element (or a scalar var holding
+                   undef) autovivifies a hash into it, as real perl does and as
+                   `%{$h{k}}` / `@{$h{k}}` = LIST already do (D299h). The old
+                   perl_deref_hash(emitExpr(base)) handed back a throwaway hash
+                   for undef, so the slice wrote into a temp that was dropped —
+                   Mojo::Util::_stash's `@{$object->{$name}}{keys} = values`
+                   assigned nothing and every later stash read came back empty. */
+                NK lk = refNode->kind;
+                if (lk == NK::HashElem || lk == NK::ArrayElem || lk == NK::ArrowDeref ||
+                    lk == NK::ScalarVar || lk == NK::DerefScalar) {
+                    if (Value *slot = emitLValue(*refNode))
+                        hv = callRT("perl_cell_autoviv_hash",
+                                    {builder_.CreateLoad(perlPtrTy_, slot, "hsl.cell")});
+                }
+                if (!hv) {
+                    Value *ref = emitExpr(*refNode);
+                    hv = callRT("perl_deref_hash", {ref});
+                    freeDerefSource(ref);
+                }
             } else {
                 hv = lookupHash(n.left->name);
             }
@@ -20812,7 +20967,12 @@ Value *CodeGen::emitExpr(const Node &n) {
 
     case NK::SubstrFunc: {
         if (n.args.size() < 2) return perlUndef();
-        Value *str = emitExpr(*n.args[0]);
+        /* D346: the 4-arg form replaces in place, so its subject must be a
+           WRITABLE cell — a `$ref->{k}` subject read through the plain path
+           would be a clone and the replacement would be lost. The read-only
+           2/3-arg form keeps the plain (non-autovivifying) read. */
+        Value *str = n.args.size() >= 4 ? emitInPlaceSubject(*n.args[0])
+                                        : emitExpr(*n.args[0]);
         Value *off = emitExpr(*n.args[1]);
         if (n.args.size() >= 4) {
             /* D74: 4-arg substr($str,$off,$len,$repl) — real Perl replaces
@@ -20820,12 +20980,13 @@ Value *CodeGen::emitExpr(const Node &n) {
                replacement) substring value. Previously this 4th arg was
                parsed but silently ignored — codegen had no case for
                args.size()>=4 at all, so the call behaved exactly like the
-               3-arg read-only form. `str` here is the stable PerlValue*
-               the original scalar variable's slot holds (emitExpr on a
-               plain ScalarVar returns that pointer itself, not a clone),
-               so perl_substr_replace's in-place mutation of it correctly
-               reaches back into the variable — the same stable-pointer
-               reliance the existing 3-arg lvalue-assignment form
+               3-arg read-only form. `str` is a stable, writable PerlValue*
+               (D346): for a plain ScalarVar / named hash / array element
+               emitExpr returns the slot's own pointer (not a clone), and for
+               a `$ref->{k}` ArrowDeref subject emitInPlaceSubject resolves a
+               writable lvalue cell, so perl_substr_replace's in-place
+               mutation reaches back into the original container — the same
+               stable-pointer reliance the 3-arg lvalue-assignment form
                (`substr(...) = val`, case NK::Assign above) already uses.
                Neither perl_substr3 nor perl_substr_replace frees/mutates
                their off/len args, so reusing the same off/len Values for
@@ -25095,6 +25256,20 @@ Value *CodeGen::emitCall(const Node &n) {
         freeIfOwned(arg);
         return ok;
     }
+    /* utf8::downgrade / utf8::upgrade / utf8::is_utf8 (D336). downgrade and
+       upgrade mutate the scalar in place like encode/decode; is_utf8 is a pure
+       query. Mojo::IOLoop::Stream::write downgrades every chunk before writing
+       it to the socket, so these must exist. */
+    if (n.name == "utf8::downgrade" || n.name == "utf8::upgrade" ||
+        n.name == "utf8::is_utf8") {
+        Value *arg = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
+        Value *r;
+        if (n.name == "utf8::downgrade")    r = callRT("perl_utf8_downgrade", {arg});
+        else if (n.name == "utf8::upgrade") r = callRT("perl_utf8_upgrade", {arg});
+        else                                r = callRT("perl_utf8_is_utf8", {arg});
+        freeIfOwned(arg);
+        return r;
+    }
     /* ASCII host: unicode_to_native and native_to_unicode are the identity.
        Pod::Simple uses them for NBSP / soft hyphen at file scope. */
     if (n.name == "utf8::unicode_to_native" || n.name == "utf8::native_to_unicode") {
@@ -25600,6 +25775,16 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *b = n.args.size() > 1 ? emitExpr(*n.args[1]) : perlUndef();
         return callRT("perl_hires_tv_interval", {a, b});
     }
+    if (n.name == "Time::HiRes::clock_gettime" || n.name == "clock_gettime") {
+        Value *v = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
+        return callRT("perl_hires_clock_gettime", {v});
+    }
+    if (n.name == "Time::HiRes::CLOCK_MONOTONIC" || n.name == "CLOCK_MONOTONIC") {
+        return callRT("perl_hires_clock_monotonic", {});
+    }
+    if (n.name == "Time::HiRes::CLOCK_REALTIME" || n.name == "CLOCK_REALTIME") {
+        return callRT("perl_hires_clock_realtime", {});
+    }
     /* Scalar::Util */
     if (n.name == "Scalar::Util::blessed" || n.name == "blessed") {
         Value *v = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
@@ -25612,6 +25797,41 @@ Value *CodeGen::emitCall(const Node &n) {
     if (n.name == "Scalar::Util::looks_like_number" || n.name == "looks_like_number") {
         Value *v = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
         return callRT("perl_su_looks_like_number", {v});
+    }
+    /* D326: weaken/refaddr were in the userShadowsNative set but had no
+       native dispatch here, so `weaken $self` (Mojolicious/Server/Daemon.pm,
+       17 call sites in the Mojo tree) fell through to a named-sub call that
+       resolved to <pkg>::weaken and died at runtime. */
+    if (n.name == "Scalar::Util::weaken" || n.name == "weaken") {
+        Value *v = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
+        return callRT("perl_su_weaken", {v});
+    }
+    if (n.name == "Scalar::Util::refaddr" || n.name == "refaddr") {
+        Value *v = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
+        return callRT("perl_su_refaddr", {v});
+    }
+    /* ── IO::Poll::_poll (native) ── Real perl's _poll is XS (IO.xs):
+       _poll($timeout_ms, fd1, ev1, ...) runs poll(2) over the (fd, events)
+       pairs and — when poll succeeded — REPLACES every argument slot in
+       place with sv_setiv (fd slots with their fd, event slots with
+       revents), returning the number of ready fds (-1 on error, with no
+       write-back then). Mojo::Reactor::Poll::one_tick depends on the
+       in-place write-back: it splices @poll right after the call and reads
+       the revents out of it. The args are therefore assembled ALIASED
+       (D292): lvalue arguments go in as the caller's own cells, so
+       perl_io_poll writing revents through perl_array_set lands in the
+       caller's @poll. Only the qualified form is dispatched here — _poll is
+       in neither @EXPORT nor @EXPORT_OK, so a bare `_poll` call can only
+       be the program's own sub. */
+    if (n.name == "IO::Poll::_poll") {
+        Value *argsArr = callRT("perl_array_new", {});
+        bool savedAlias = aliasArgs_;
+        aliasArgs_ = true;
+        for (auto &a : n.args) flattenArgInto(argsArr, *a);
+        aliasArgs_ = savedAlias;
+        Value *ret = callRT("perl_io_poll", {argsArr});
+        callRT("perl_array_free", {argsArr});
+        return ret;
     }
     /* Carp */
     /* #11: Carp reports the caller outside the calling package (see
@@ -25765,6 +25985,7 @@ Value *CodeGen::emitCall(const Node &n) {
     if (n.name == "JSON::PP::encode_json" || n.name == "JSON::encode_json" ||
         n.name == "encode_json" || n.name == "JSON::PP::to_json" ||
         n.name == "to_json" || n.name == "JSON::to_json" ||
+        n.name == "Mojo::JSON::encode_json" || n.name == "Mojo::JSON::to_json" ||
         n.name == "Cpanel::JSON::XS::encode_json" ||
         n.name == "Cpanel::JSON::XS::to_json") {
         Value *opts = n.args.size() >= 2 ? emitExpr(*n.args[1]) : perlUndef();
@@ -25774,6 +25995,7 @@ Value *CodeGen::emitCall(const Node &n) {
     if (n.name == "JSON::PP::decode_json" || n.name == "JSON::decode_json" ||
         n.name == "decode_json" || n.name == "JSON::PP::from_json" ||
         n.name == "from_json" || n.name == "JSON::from_json" ||
+        n.name == "Mojo::JSON::decode_json" || n.name == "Mojo::JSON::from_json" ||
         n.name == "Cpanel::JSON::XS::decode_json" ||
         n.name == "Cpanel::JSON::XS::from_json") {
         Value *opts = n.args.size() >= 2 ? emitExpr(*n.args[1]) : perlUndef();
@@ -25781,8 +26003,10 @@ Value *CodeGen::emitCall(const Node &n) {
                       {n.args.size() >= 1 ? emitExpr(*n.args[0]) : perlUndef(), opts});
     }
     if (n.name == "JSON::PP::true" || n.name == "JSON::true" ||
+        n.name == "Mojo::JSON::true" ||
         n.name == "Cpanel::JSON::XS::true") return callRT("perl_json_true", {});
     if (n.name == "JSON::PP::false" || n.name == "JSON::false" ||
+        n.name == "Mojo::JSON::false" ||
         n.name == "Cpanel::JSON::XS::false") return callRT("perl_json_false", {});
     /* ── Hash::Util (Tier 2, native) ──
        All of these take the target %hash BY REFERENCE (real Hash::Util's
@@ -26389,6 +26613,20 @@ Value *CodeGen::emitCall(const Node &n) {
         for (auto &a : n.args) pushExprValue(av, *a);
         return callRT("perl_monkey_patch", {av});
     }
+    /* ── Hash::Util::FieldHash fieldhash (native) ── Real perl's fieldhash
+       is XS-backed (Hash::Util::FieldHash::_fieldhash) and weakens the
+       hash's keys for inside-out objects; perlc keeps the .pm out of the
+       inline set (PRAGMAS) and provides the sub natively. Weak keys cannot
+       be replicated, so this is a no-op that evaluates its argument (side
+       effects) and returns the argument's value — the hash keeps working as
+       an ordinary hash, which is all the app's only call site
+       (Mojo::DynamicMethods `fieldhash %dyn_methods`) needs. Divergence from
+       perl: perl returns the hash itself; perlc returns the argument's value
+       (a bare %h yields its key count in scalar context). */
+    if (n.name == "fieldhash" || n.name == "Hash::Util::FieldHash::fieldhash") {
+        if (n.args.empty()) return perlUndef();
+        return emitExpr(*n.args[0]);
+    }
     /* ── File::Spec / File::Spec::Functions / File::Spec::Unix ──
        Method calls (File::Spec->catfile) are intercepted in the MethodCall
        case; these bare/qualified Call forms cover File::Spec::Unix::catdir
@@ -26858,10 +27096,37 @@ Value *CodeGen::emitCall(const Node &n) {
         }
         if (isMojo) {
             Value *av = callRT("perl_array_new", {});
-            for (auto &a : n.args)
-                pushExprValue(av, *a);
+            /* Spread list args: an argument that is an array/hash (@_, @args,
+               a slice) must flatten into the call, exactly like a user sub's
+               @_ — Controller::stash is `Mojo::Util::_stash(stash => @_)`, and
+               pushing @_ as one scalar (the old pushExprValue-only path) made
+               _stash see an integer invocant and return undef, so the stash was
+               silently empty and every render fell through to "Nothing has been
+               rendered". emitArrayPtr yields the container for list-shaped args
+               (extendFromList spreads it); a scalar yields null and is pushed
+               as one element. Same shape as push/unshift/File::Spec::no_upwards. */
+            for (auto &a : n.args) {
+                Value *sub = emitArrayPtr(*a);
+                if (sub) extendFromList(av, sub);
+                else     pushExprValue(av, *a);
+            }
             Value *r = callRT("perl_util_call",
                 {builder_.CreateGlobalStringPtr(bare), av});
+            /* D344: Mojo::Util::_stash's SET path returns the invocant —
+               a clone stored IN `av` itself. The sub-return epilogue clones
+               the borrowed result (codegen.cpp's `if (!isOwnedTemp(v)) v =
+               perl_clone(v)`), but it runs AFTER `perl_array_free(av)`, so
+               it cloned freed memory: the controller's blessed_class came
+               back as garbage and `render_later->app` died with "Can't
+               locate object method app via package <mangled>". Clone here,
+               while `av` is still alive, so the epilogue and every consumer
+               see a valid value. The get path returns a pointer into the
+               (live) controller hash, so cloning it here is equally safe. */
+            if (bare == "_stash") {
+                Value *rc = callRT("perl_clone", {r});
+                callRT("perl_array_free", {av});
+                return rc;
+            }
             callRT("perl_array_free", {av});
             return r;
         }
@@ -26927,12 +27192,13 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *s = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
         return callRT("perl_version_parse", {s});
     }
-    /* Native constants (Fcntl/POSIX/Errno): a zero-arg call whose name is
-       an all-caps identifier in one of those packages resolves through the
-       generated value table (src/native_constants.h). Unknown names die
-       like the real XS AUTOLOAD's invalid-macro die (message inside the
-       runtime helper). Bare all-caps names reach here only via importMap
-       ("<mod>::<name>" entries) after `use Fcntl qw(...)` etc. */
+    /* Native constants (Fcntl/POSIX/Errno/File::Glob/IO::Poll): a zero-arg
+       call whose name is an all-caps identifier in one of those packages
+       resolves through the generated value table (src/native_constants.h).
+       Unknown names die like the real XS AUTOLOAD's invalid-macro die
+       (message inside the runtime helper). Bare all-caps names reach here
+       only via importMap ("<mod>::<name>" entries) after `use Fcntl qw(...)`
+       etc. */
     {
         std::string bare = n.name;
         auto sc = bare.rfind("::");
@@ -26945,7 +27211,8 @@ Value *CodeGen::emitCall(const Node &n) {
             (n.name.rfind("Fcntl::", 0) == 0 ||
              n.name.rfind("POSIX::", 0) == 0 ||
              n.name.rfind("Errno::", 0) == 0 ||
-             n.name.rfind("File::Glob::", 0) == 0)) {
+             n.name.rfind("File::Glob::", 0) == 0 ||
+             n.name.rfind("IO::Poll::", 0) == 0)) {
             Value *r = callRT("perl_native_constant",
                 {builder_.CreateGlobalStringPtr(n.name)});
             return r;
@@ -27170,17 +27437,42 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *m = n.args.empty() ? perlUndef() : emitExpr(*n.args[0]);
         return callRT("perl_umask_val", {m});
     }
+    /* D330: pipe/socket/sysopen attach the new FILE* to their variable
+       argument IN PLACE (perl_*_fh -> pv_attach_fh mutates the PerlValue
+       cell). emitExpr on a hash/array element yields the element's VALUE
+       — for a missing key a shared undef singleton — so both pipe ends
+       landed on ONE cell and the container never saw either handle
+       (Mojo::Server::Prefork's pipe($self->{reader}, $self->{writer})
+       gave both ends the same fd, and the heartbeat syswrite then hit a
+       closed/missing handle). Resolve each arg through emitLValue first
+       (the autovivified element cell, the same path assignment uses) and
+       fall back to emitExpr for non-lvalue shapes. */
+    auto fhLValue = [&](const Node &a) -> Value * {
+        if (Value *slot = emitLValue(a))
+            return builder_.CreateLoad(perlPtrTy_, slot, "fh.cell");
+        return emitExpr(a);
+    };
     if (n.name == "pipe") {
-        Value *r = n.args.size() > 0 ? emitExpr(*n.args[0]) : perlUndef();
-        Value *w = n.args.size() > 1 ? emitExpr(*n.args[1]) : perlUndef();
+        Value *r = n.args.size() > 0 ? fhLValue(*n.args[0]) : perlUndef();
+        Value *w = n.args.size() > 1 ? fhLValue(*n.args[1]) : perlUndef();
         return callRT("perl_pipe_fh", {r, w});
     }
     if (n.name == "socket") {
-        Value *fh = n.args.size() > 0 ? emitExpr(*n.args[0]) : perlUndef();
+        Value *fh = n.args.size() > 0 ? fhLValue(*n.args[0]) : perlUndef();
         Value *d  = n.args.size() > 1 ? emitExpr(*n.args[1]) : perlInt(0);
         Value *t  = n.args.size() > 2 ? emitExpr(*n.args[2]) : perlInt(0);
         Value *p  = n.args.size() > 3 ? emitExpr(*n.args[3]) : perlInt(0);
         return callRT("perl_socket_fh", {fh, d, t, p});
+    }
+    /* D332: setsockopt is a perl parser keyword, not a CV — without this
+       builtin case a bare `setsockopt $fh, ...` fell through to the
+       named-sub path and died "Undefined subroutine" at run time. */
+    if (n.name == "setsockopt") {
+        Value *fh = n.args.size() > 0 ? emitExpr(*n.args[0]) : perlUndef();
+        Value *l  = n.args.size() > 1 ? emitExpr(*n.args[1]) : perlInt(0);
+        Value *o  = n.args.size() > 2 ? emitExpr(*n.args[2]) : perlInt(0);
+        Value *v  = n.args.size() > 3 ? emitExpr(*n.args[3]) : perlUndef();
+        return callRT("perl_setsockopt_fh", {fh, l, o, v});
     }
     if (n.name == "bind") {
         Value *fh = n.args.size() > 0 ? emitExpr(*n.args[0]) : perlUndef();
@@ -27229,7 +27521,7 @@ Value *CodeGen::emitCall(const Node &n) {
         return callRT("perl_getpeername_fh", {fh});
     }
     if (n.name == "sysopen") {
-        Value *fh = n.args.size() > 0 ? emitExpr(*n.args[0]) : perlUndef();
+        Value *fh = n.args.size() > 0 ? fhLValue(*n.args[0]) : perlUndef();
         Value *p  = n.args.size() > 1 ? emitExpr(*n.args[1]) : perlUndef();
         Value *m  = n.args.size() > 2 ? emitExpr(*n.args[2]) : perlInt(0);
         Value *pe = n.args.size() > 3 ? emitExpr(*n.args[3]) : perlInt(0666);

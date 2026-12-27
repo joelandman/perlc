@@ -271,7 +271,7 @@ static bool installMissingModules(const std::vector<Token> &tokens,
         "Math::BigRat","bignum","bigint","Math::BigInt::Calc",
         "File::Copy","File::Path","File::Find","File::Temp","Text::Wrap",
         "Storable","JSON::PP","JSON","Cpanel::JSON::XS","Time::Piece","Time::Seconds",
-        "Text::CSV","Text::CSV_PP","Text::CSV_XS","Hash::Util",
+        "Text::CSV","Text::CSV_PP","Text::CSV_XS","Hash::Util","Hash::Util::FieldHash",
         "Try::Tiny","List::MoreUtils","Term::ANSIColor","Encode",
         "Pod::Usage","Sub::Util",
         "FindBin","Symbol","IPC::Open2","IPC::Open3",
@@ -281,7 +281,7 @@ static bool installMissingModules(const std::vector<Token> &tokens,
         "English","if","experimental","PerlIO","PerlIO::scalar",
         "HTTP::Tiny","version","autodie",
         "Term::ReadLine","CGI","MIME::QuotedPrint","Digest","Text::Tabs",
-        "FileHandle","IO::Seekable","IO::Pipe","IO::Select","IO::Socket::UNIX","IO::Zlib",
+        "FileHandle","IO::Seekable","IO::Pipe","IO::Select","IO::Poll","IO::Socket::UNIX","IO::Zlib",
         "SelectSaver","Fatal","open","Test::More",
     };
 
@@ -1348,11 +1348,6 @@ static std::vector<Token> makeMojoAccessor(const std::string &name,
 static void rewriteMojoHas(std::vector<Token> &result)
 {
     if (g_mojoBasePkgs.empty()) return;   /* nothing to do */
-    if (getenv("PERLC_DBG_HAS")) {
-        fprintf(stderr, "DBG_HAS: pkgs =");
-        for (auto &p : g_mojoBasePkgs) fprintf(stderr, " [%s]", p.c_str());
-        fprintf(stderr, "\n");
-    }
 
     std::vector<Token> out;
     out.reserve(result.size());
@@ -1377,12 +1372,6 @@ static void rewriteMojoHas(std::vector<Token> &result)
         bool stmtStart = out.empty() || out.back().kind == TK::SEMI ||
                          out.back().kind == TK::LBRACE ||
                          out.back().kind == TK::RBRACE;
-        if (getenv("PERLC_DBG_HAS")) {
-            if (t.kind == TK::IDENT && (t.text == "has" || t.text == "attr"))
-                fprintf(stderr, "DBG_HAS: tok='%s' pkg='%s' stmtStart=%d inSet=%d\n",
-                        t.text.c_str(), pkg.c_str(), (int)stmtStart,
-                        (int)(g_mojoBasePkgs.count(pkg) > 0));
-        }
         if (stmtStart && t.kind == TK::IDENT &&
             (t.text == "has" || t.text == "attr") &&
             g_mojoBasePkgs.count(pkg) > 0) {
@@ -1598,7 +1587,7 @@ static std::vector<Token> inlineModules(
         "File::Spec","File::Spec::Unix","File::Spec::Functions",
         "File::Copy","File::Path","File::Find","File::Temp","Text::Wrap",
         "Storable","JSON::PP","JSON","Cpanel::JSON::XS","Time::Piece","Time::Seconds",
-        "Text::CSV","Text::CSV_PP","Text::CSV_XS","Hash::Util",
+        "Text::CSV","Text::CSV_PP","Text::CSV_XS","Hash::Util","Hash::Util::FieldHash",
         "Try::Tiny","List::MoreUtils","Term::ANSIColor","Encode",
         "Pod::Usage","Sub::Util",
         "FindBin","Symbol","IPC::Open2","IPC::Open3",
@@ -1608,7 +1597,7 @@ static std::vector<Token> inlineModules(
         "English","if","experimental","PerlIO","PerlIO::scalar",
         "HTTP::Tiny","version","autodie",
         "Term::ReadLine","CGI","MIME::QuotedPrint","Digest","Text::Tabs",
-        "FileHandle","IO::Seekable","IO::Pipe","IO::Select","IO::Socket::UNIX","IO::Zlib",
+        "FileHandle","IO::Seekable","IO::Pipe","IO::Select","IO::Poll","IO::Socket::UNIX","IO::Zlib",
         "SelectSaver","Fatal","open","Test::More",
         /* deprecate: warns only for a module loaded from perl's core
            library that has left the core; a no-op for programs */
@@ -2517,6 +2506,26 @@ static std::vector<Token> inlineModules(
             }
             continue;
         }
+        if (modName == "IO::Poll") {
+            /* IO::Poll (native): the real module is XS-backed (IO.xs — the
+               POLL* constants are CODE refs and _poll is XS). perlc provides
+               the constants through native_constants.h (codegen's zero-arg
+               all-caps dispatch resolves "IO::Poll::<NAME>") and _poll
+               natively (perl_io_poll). Map the requested short names to
+               their qualified constant calls; a bare `use IO::Poll;` exports
+               the real @IO::Poll::EXPORT set. The OO API (new/mask/poll/...)
+               is not implemented — Mojo only uses _poll and the constants
+               (Mojo::Reactor::Poll, Mojo::Util). */
+            std::vector<std::string> names = explicitImports;
+            if (names.empty())
+                names = {"POLLIN","POLLOUT","POLLERR","POLLHUP","POLLNVAL"};
+            for (auto &name : names) {
+                if (!name.empty() && name[0] == '\x01') name = name.substr(1);
+                if (name.empty() || name[0] == ':') continue;
+                importMap[currentPackage][name] = "IO::Poll::" + name;
+            }
+            continue;
+        }
         if (modName == "Try::Tiny") {
             std::vector<std::string> names = explicitImports;
             if (names.empty()) names = {"try","catch","finally"};
@@ -2926,6 +2935,46 @@ static std::vector<Token> inlineModules(
                 }
             }
             continue;
+        }
+
+        /* D340: `use Mojo::DynamicMethods -dispatch` opts a package into
+           per-object dynamic dispatch: its real import() unshifts
+           "<pkg>::_Dynamic" onto "<pkg>::ISA". perlc's import()-emission
+           (below) is gated to the main script, so an INLINED module's opt-in
+           never ran and "_Dynamic" never entered the ISA — dispatch could not
+           reach the helpers Mojo::DynamicMethods registers there, and the app
+           died `Can't locate object method "exception_format" via package
+           "Mojolicious::Controller"`. Add "_Dynamic" to the caller's @ISA
+           here, reusing the modTokens `our @ISA` mechanism `use parent` /
+           Mojo::Base use (perl_set_isa appends, so the base set by
+           `use Mojo::Base` is kept). The module body is still inlined below,
+           so Mojo::DynamicMethods::register (which monkey-patches each helper
+           onto _Dynamic at runtime) is present. The real import's `can`
+           override is not replicated (it only hides dynamic methods from
+           `can`). */
+        if (modName == "Mojo::DynamicMethods") {
+            bool dmDispatch = false;
+            for (auto &raw : explicitImports) {
+                std::string f = raw;
+                if (!f.empty() && f[0] == '\x01') f = f.substr(1);
+                /* extractQw skips the MINUS token, so `-dispatch`
+                   arrives as plain "dispatch"; accept both spellings. */
+                if (f == "-dispatch" || f == "dispatch") dmDispatch = true;
+            }
+            if (dmDispatch && !currentPackage.empty() && currentPackage != "main") {
+                std::string dynPkg = currentPackage + "::_Dynamic";
+                modTokens.push_back({TK::KW_PACKAGE, "package", 0});
+                modTokens.push_back({TK::IDENT, currentPackage, 0});
+                modTokens.push_back({TK::SEMI, ";", 0});
+                modTokens.push_back({TK::KW_OUR, "our", 0});
+                modTokens.push_back({TK::ARRAY, "@", 0});
+                modTokens.push_back({TK::IDENT, "ISA", 0});
+                modTokens.push_back({TK::ASSIGN, "=", 0});
+                modTokens.push_back({TK::LPAREN, "(", 0});
+                modTokens.push_back({TK::STRING, dynPkg, 0});
+                modTokens.push_back({TK::RPAREN, ")", 0});
+                modTokens.push_back({TK::SEMI, ";", 0});
+            }
         }
 
         if (PRAGMAS.count(modName)) continue;
@@ -3470,19 +3519,6 @@ int main(int argc, char **argv) {
         Parser parser(std::move(dummyTokens));
         auto expanded = inlineModules(tokens, dirOf(inputFile), loaded, importMap, &constMap, &parser);
 
-        if (getenv("PERLC_DBG_HAS")) {
-            for (size_t p = 0; p < expanded.size(); p++) {
-                if (expanded[p].kind == TK::IDENT &&
-                    (expanded[p].text == "has" || expanded[p].text == "attr")) {
-                    fprintf(stderr, "DBG_HAS-FINAL: pos=%zu line=%d ctx:", p, expanded[p].line);
-                    for (size_t q = (p > 6 ? p - 6 : 0); q < p + 8 && q < expanded.size(); q++)
-                        fprintf(stderr, " <%s:%s>", expanded[q].kind == TK::IDENT ? "id" : "?",
-                                expanded[q].text.c_str());
-                    fprintf(stderr, "\n");
-                }
-            }
-        }
-
         /* parse */
         parser = Parser(std::move(expanded));
         {
@@ -3536,6 +3572,22 @@ int main(int argc, char **argv) {
                to seed native-module arity prototypes once each. */
             for (auto &pkg : importMap)
                 for (auto &kv : pkg.second) seedProto(kv.first, kv.second);
+            /* D337: real Mojo::Util defines steady_time with an EMPTY
+               prototype (`monkey_patch(__PACKAGE__, 'steady_time', MONOTONIC
+               ? sub () { clock_gettime(...) } : ...)`), so `steady_time + $x`
+               is steady_time() + $x — the right operand is NOT absorbed as an
+               argument the way a no-prototype sub's would be (`f + 5`
+               evaluates as f(5)). perlc's native steady_time carries no
+               prototype, so the bareword fell to the bare-call absorption
+               (PLUS is a bareCallArgStart) and Mojo::Reactor::Poll::again's
+               `$timer->{time} = steady_time + $timer->{after}` silently
+               became steady_time($after) — the stream timeout fired
+               instantly and closed every connection. Seed the empty
+               prototype (only when Mojo::Util is actually in use) so the
+               parser's empty-proto path builds a zero-arg call. */
+            if (g_nativeTarget.count("Mojo::Util::steady_time")) {
+                protoMap["steady_time"] = protoMap["Mojo::Util::steady_time"] = "";
+            }
             static const char *ansiConsts[] = {
                 "CLEAR","RESET","BOLD","DARK","FAINT","ITALIC","UNDERLINE",
                 "BLACK","RED","GREEN","YELLOW","BLUE","MAGENTA","CYAN","WHITE",

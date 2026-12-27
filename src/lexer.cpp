@@ -1352,8 +1352,38 @@ std::vector<Token> Lexer::tokenize() {
                     case TK::PLUS_PLUS: case TK::MINUS_MINUS:
                         return true;
                     case TK::RBRACE: return rbraceEndsValue(toks, toks.size() - 1);   /* D299: $h{a} % 3 */
-                    /* `tied %h` takes a hash; any other bareword is a value */
-                    case TK::IDENT: return toks.back().text != "tied";
+                    case TK::IDENT: {
+                        /* `tied %h` takes a hash */
+                        if (toks.back().text == "tied") return false;
+                        /* D321: a sigil-prefixed variable name is ALWAYS a
+                           value before `%`: `$n % LINELENGTH`,
+                           `$i % scalar(@arr)`. `$name` lexes as SCALAR+IDENT
+                           (two tokens), so the token before the name IDENT is
+                           the sigil. D320's first attempt keyed only on the
+                           RIGHT side ("IDENT % identifier-start -> hash") and
+                           turned these into HASH sigils mid-expression,
+                           breaking d71_modulo_negative.pl:104 and fasta.pl:57. */
+                        if (toks.size() >= 2 &&
+                            (toks[toks.size() - 2].kind == TK::SCALAR ||
+                             toks[toks.size() - 2].kind == TK::ARRAY))
+                            return true;
+                        /* D321: a STANDALONE bareword followed by `%` +
+                           identifier-start (space skipped) is a hash sigil —
+                           real perl flattens the hash into the call:
+                           `fieldhash %dyn_methods` (Mojo::DynamicMethods),
+                           `f %h`, `f % h`. Verified vs perl 5.44: both space
+                           forms flatten; `PI % 2` / `f() % 2` / `$n % X` stay
+                           modulo (right side not identifier-start, or left
+                           side a value). Accepted divergence: `CONST % CONST`
+                           — perl inlines `use constant` values via the symbol
+                           table and says modulo; a lexer-only rule must say
+                           HASH (docs/mojolicious_app_handoff.md §11.3). */
+                        size_t q = pos_ + 1;               /* char after '%' */
+                        while (q < src_.size() && (src_[q] == ' ' || src_[q] == '\t')) q++;
+                        char n = (q < src_.size()) ? src_[q] : 0;
+                        return !(isalpha((unsigned char)n) || n == '_' ||
+                                 (unsigned char)n >= 0x80);
+                    }
                     default: return false;
                 }
             }();

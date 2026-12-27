@@ -3,10 +3,11 @@
 **Target:** `/tmp/mojo_app/app.pl` — a `Mojolicious::Lite` server app.
 **Goal:** compile it into a self-contained static binary by recursively
 inlining every `.pm` in its dependency tree through `inlineModules()`.
-**Status:** app compiles fully. Gates green. **The runtime side is now the
-frontier** — §10 found the `import()` blocker; §11 (2026-12-25) records the
-boot-progress session: the app now gets deep into the Mojo bootstrap and is
-blocked on exactly one thing, `fieldhash %dyn_methods` (see §11.4).
+**Status:** app compiles fully AND now **boots and serves** (§12,
+2026-12-27). Gates green. The last boot blocker (the wantarray context
+stack, D347) is fixed; `bootcheck.sh` passes all four routes including the
+nested `render(json => ...)` that exposed D347. Remaining work is runtime
+correctness under load (§12.5), not boot.
 
 ---
 
@@ -383,3 +384,132 @@ From earlier sessions, all still open:
   **real perl too** (perl's own output contains `UNEXPECTED FAILURES:
   large_neg,large_pos`) — a pre-existing test characteristic, not a
   regression. A harness failure there means a perlc compile error.
+
+---
+
+## 12. Boot session (2026-12-26/27) — the app now BOOTS and SERVES
+
+This session closed the last boot blocker and the app runs. It also fixed
+three runtime defects found by driving the compiled binary over real HTTP,
+and recorded two newly-found (not-fixed) defects.
+
+### 12.1 The milestone
+
+`/tmp/opencode/mojo_app/app.pl` (a `Mojolicious::Lite` prefork server) now
+compiles with the **entire `.pm` dependency tree inlined** and **boots,
+binds `:8080`, and serves**. `bootcheck.sh` passes all four routes:
+
+| route | result |
+|-------|--------|
+| `GET /pipeline` | `ok` |
+| `GET /delay/25` | `25` |
+| `GET /json/2?m=2` | full nested JSON (the D347 case — see §12.2) |
+| `POST /baseline11` | `5` |
+
+**Always run with `MOJO_REACTOR=Mojo::Reactor::Poll`** — EV is not
+implemented; IO::Poll is native. Without the env the reactor fails to start.
+
+The earlier sessions' D321–D345 regression tests are all in `tests/`
+(`d321_*` … `d345_*`); this session added `d346_*`, `d346b_*`, `d347_*`.
+
+### 12.2 D347 — the wantarray context stack (the last boot blocker)
+
+**Root cause.** `s_wantarray_stack` was a fixed `int[64]`.
+`perl_push_wantarray` did `if (depth < 64) stack[depth++] = ctx;` — at depth
+64 the push was **silently dropped**, but `perl_pop_wantarray` still
+decremented the depth. Any call graph nested deeper than 64 therefore left
+the stack **misaligned** (pops removed entries that were never pushed), and
+`perl_array_to_list_return` / `perl_wantarray` read `stack[depth-1]` = the
+**wrong context**. A list-context sub return (ctx should be 1) read a stale
+0 (scalar), so `perl_array_to_list_return` **collapsed the 2-element list to
+its last element**.
+
+**Why it broke render.** `Controller::render -> Renderer::render ->
+Mojo::JSON::encode_json` nests 80+ frames deep. `render` returns
+`(json_string, 'json')`; its list-context push was dropped at the cap, the
+return read ctx=0, and the pair collapsed to just `'json'`. The controller
+got `('json', undef)` — the response body was the literal string `json`
+instead of the encoded JSON. Every nested `render(json => ...)` route did
+this; flat routes (shallow enough) were fine, which is why it looked
+route-specific.
+
+**Fix.** The stack now **grows on demand** (`realloc`, doubling from 64); a
+push is never dropped. `src/runtime.c` `perl_push_wantarray` /
+`perl_pop_wantarray` (D347). After the fix the return reads ctx=1 at depth
+83 and every nested render route returns correct JSON.
+
+**Regression guard.** `tests/d347_wantarray_stack_{smoke,deep}.pl` saturate
+the stack with 70–80 scalar-context frames, then make a list-context call at
+the bottom. On the old runtime the list collapses to 1 element
+(`inner count=1 vals=b`); on the fixed runtime and real perl it is
+`inner count=2 vals=a,b`. The deep test also covers pure list recursion past
+the cap, `wantarray()` at depth, void-context calls at depth, and repeated
+saturation (no drift).
+
+### 12.3 D346 / D346b — the defects `Mojo::Headers::parse` and `_stash` hit
+
+- **D346 (4-arg substr in place).** `substr($str,off,len,repl)` replaces in
+  place and returns the removed text. When the subject is a container
+  element — a hashref element via `->`, a named hash element, or an array
+  element — the replacement must be written **back into that element**.
+  `Mojo::Headers::parse` does `my $line = substr $h->{buffer}, 0, $len, '';`
+  and relies on `$h->{buffer}` shrinking. The arrow-deref hash-element
+  subject was not resolved as an lvalue, so the buffer never changed. Tests:
+  `tests/d346_substr_inplace_{smoke,deep}.pl`.
+- **D346 (tr `\xHH`).** `tr///` must expand `\xHH` / `\xH` in its lists;
+  only `\n \t \r` were expanded, so `tr/\x0d\x0a//` searched for the literal
+  chars `\ x 0 d x 0 a` and deleted nothing. `Mojo::Headers` strips CR/LF
+  with a tr over `\x0d\x0a`. Fix is in `tr_expand` (`src/runtime.c`). Tests:
+  `tests/d346_tr_hex_{smoke,deep}.pl`.
+- **D346b (hash-slice lvalue autoviv).** `@{$obj->{stash}}{keys %v} = values
+  %v` over an **undef** base must autovivify the base into a hash ref and
+  fill the slice (`Mojo::Util::_stash`'s set path does exactly this over
+  `$object->{$name}`). perlc treated it as a no-op. The hash-slice lvalue now
+  uses the D299h idiom — `emitLValue(*refNode)` slot +
+  `perl_cell_autoviv_hash`, falling back to `perl_deref_hash`. Tests:
+  `tests/d346b_slice_autoviv_{smoke,deep}.pl`.
+
+### 12.4 Newly-found defects (NOT fixed — do not bundle, fix one at a time)
+
+1. **`0x02` D51 marker collision (lexer).** perlc uses byte `0x02` as an
+   internal escape marker for `\$` / `\@` (D51; `src/lexer.cpp:280`). A
+   **real** `0x02` byte in a string literal (from `\x02`) collides with it:
+   `parseStringInterp` consumes the byte as a marker and drops it.
+   `"\x01\x02\x03"` gives perlc `[1,3]` vs perl `[1,2,3]` — only when `0x02`
+   is followed by another escape (`\x02` alone or at the end is kept). Not a
+   Mojo shape (`\x0d\x0a` is unaffected), but a genuine correctness bug for
+   binary strings.
+2. **Read-direction slice autovivification.** `@{$o->{x}}{qw(a b)}` over an
+   undef base: real perl autovivifies `$o->{x}` (a later `exists` is true);
+   perlc does not. D346b fixed only the **write** direction.
+3. Pre-existing survey gaps still open (see CLAUDE.md / earlier notes):
+   `/g` over a literal string never advances `pos`; `\$_[0]{v}` mis-parsed;
+   a native qualified call with `my $var = <constant>` in its arg list inside
+   an inlined module → LLVM verify error; the `/nope` 404 path hangs;
+   `Mojo::Util::getopt` unimplemented; `socketpair` unimplemented;
+   `\*$fh` glob-ref-to-lexical-fh unsupported; IO::Poll default exports.
+
+### 12.5 Next steps (after this commit)
+
+- `/q` query-string parse (`Mojo::Parameters::pairs`) — not yet covered by
+  bootcheck on every route.
+- The nondeterministic `free(): invalid size` crash seen under load.
+- **Bug #1 — match-variable dynamic scoping:** save/restore the regex
+  captures (`$1`…/`$&`/`` $` ``/`$'`/`%+`) across sub/block boundaries. Hook
+  is `emitSub` (`src/codegen.cpp:10472`). Saved captures must be **cloned**,
+  because `install_match_captures` clears `perl_captures_[1..MAX]` on every
+  match.
+
+### 12.6 Diagnostic / environment notes
+
+- **Stale-server hazard:** leftover compiled binaries holding the port give
+  false observations. Always `kill -9 $(pgrep -x <name>)`, confirm the port
+  is free with `ss -ltn`, then relaunch. Wrap curls in `timeout`; use
+  `grep -a` on logs.
+- **Compile protocol:** `PERL5LIB=<fulltree> perlc -I<fulltree> probe.pl -o
+  bin`. `--debug` traces which `.pm` files are inlined; `--emit-ir` writes
+  `<srcbasename>.ll` next to the source (not stdout).
+- **Clean module tree:** use `/tmp/opencode/fulltree` (a full copy of
+  site_perl) for instrumentation; partial shadow dirs do not boot.
+- perlc hash traversal order differs from perl's (keys/values are consistent
+  within each impl) — never diff key order across impls.

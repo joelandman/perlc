@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/file.h>
 #include <sys/select.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -894,6 +895,19 @@ PerlValue *perl_get_dollar_bsl(void)   { return &s_dollar_bsl;   }
 PerlValue *perl_get_dollar_amp(void)   { return &s_dollar_amp;   }
 PerlValue *perl_get_dollar_question(void) { return &s_dollar_question; }
 
+/* D343: $` (prematch) / $' (postmatch) and their ${^PREMATCH} / ${^MATCH} /
+   ${^POSTMATCH} caret forms. Mojolicious::Routes::Pattern::match_partial does
+   `$$pathref = ${^POSTMATCH};` to consume the matched prefix of a path while
+   routes nest — without this the remainder came back undef, every child route
+   matched against undef, and no route ever matched (the app answered 404).
+   __thread like s_dollar_amp (per-match state, concurrent worker threads).
+   install_match_captures() records them from the ovector; the subject handed
+   to it is NUL-terminated, so the postmatch runs to the NUL. */
+static __thread PerlValue s_dollar_pre  = { .tag = PERL_UNDEF };
+static __thread PerlValue s_dollar_post = { .tag = PERL_UNDEF };
+PerlValue *perl_get_dollar_prematch(void)  { return &s_dollar_pre;  }
+PerlValue *perl_get_dollar_postmatch(void) { return &s_dollar_post; }
+
 /* die with a printf-formatted message, matching Carp::croak's behavior of
    routing through perl_die (catchable by eval {}, " at FILE line N."
    location appended by perl_die itself). Used by the Tier-1 native modules
@@ -1074,12 +1088,25 @@ void perl_set_dollar_bang(PerlValue *v) {
 }
 
 /* wantarray context stack: 0=scalar, 1=list, 2=void (D87).
-   perl_wantarray() returns 1 / 0 / undef respectively. */
-static __thread int s_wantarray_stack[64];
+   perl_wantarray() returns 1 / 0 / undef respectively.
+   D347: grows on demand.  It used to be a fixed [64] whose push silently
+   DROPPED the entry at the cap while the matching pop still decremented
+   the depth — so any call graph nested deeper than 64 (a Mojolicious
+   render is one) left the stack misaligned, and perl_array_to_list_return
+   / perl_wantarray read the wrong context: a list-context sub return
+   collapsed to its last element (a render's (json, 'json') came back as
+   just 'json'). */
+static __thread int *s_wantarray_stack = NULL;
+static __thread int s_wantarray_cap = 0;
 static __thread int s_wantarray_depth = 0;
 
 int perl_push_wantarray(int ctx) {
-  if (s_wantarray_depth < 64) s_wantarray_stack[s_wantarray_depth++] = ctx;
+  if (s_wantarray_depth >= s_wantarray_cap) {
+    s_wantarray_cap = s_wantarray_cap ? s_wantarray_cap * 2 : 64;
+    s_wantarray_stack = (int *)realloc(s_wantarray_stack,
+                                       (size_t)s_wantarray_cap * sizeof(int));
+  }
+  s_wantarray_stack[s_wantarray_depth++] = ctx;
   return ctx;
 }
 int perl_pop_wantarray(void) {
@@ -9234,20 +9261,42 @@ void perl_set_isa(const char *child, const char *parent) {
 static PerlArray *glob_find_array(const char *name);
 static int perl_isa_direct_parents(const char *class_name, const char **out, int max) {
     int n = 0;
-    for (int i = 0; i < s_isa_count && n < max; i++) {
-        if (strcmp(s_isa_table[i].child, class_name) == 0)
-            out[n++] = s_isa_table[i].parent;
-    }
-    /* #11: the package's @ISA itself — `@Pkg::ISA = qw(Base)`,
-       `push @ISA, ...` and other plain writes never reach the table */
-    if (n == 0 && class_name) {
+    /* D339: the package's @ISA glob array is a SEPARATE store from the table.
+       `our @ISA =`/`use parent`/`use base` register into s_isa_table, while a
+       symbolic `@{"$pkg::ISA"}` push/unshift writes the glob array (see
+       perl_array_deref_target). Real perl has ONE @ISA, so a class that
+       declares its base via `our @ISA` AND gains a runtime parent via a
+       symbolic unshift — every Mojo class, `use Mojo::Base -base` (table) +
+       `use Mojo::DynamicMethods -dispatch`'s `unshift
+       @{"${caller}::ISA"}, "${caller}::_Dynamic"` (glob) — splits its parents
+       across the two stores. Reading the glob only when the table was empty
+       (#11) let the table SHADOW the glob, hiding the symbolic parent from
+       method dispatch / isa / can / SUPER::can — the app died with `Can't
+       locate object method "exception_format" via package
+       "Mojolicious::Controller"` because the helpers live on _Dynamic.
+       Merge BOTH stores (deduped) so every parent counts. The glob entries go
+       first: a symbolic `unshift` (the _Dynamic shape) prepends to perl's
+       single @ISA, so the symbolic parent is searched before the
+       `our @ISA`-declared base, matching perl's MRO. */
+    if (class_name) {
         char key[512];
         snprintf(key, sizeof key, "%s::ISA", class_name);
         PerlArray *av = glob_find_array(key);
         for (long long i = 0; av && i < av->len && n < max; i++) {
             PerlValue *e = av->elems[i];
-            if (e && e->tag == PERL_STRING && e->sval && e->sval[0]) out[n++] = e->sval;
+            if (!e || e->tag != PERL_STRING || !e->sval || !e->sval[0]) continue;
+            int dup = 0;
+            for (int j = 0; j < n; j++)
+                if (strcmp(out[j], e->sval) == 0) { dup = 1; break; }
+            if (!dup) out[n++] = e->sval;
         }
+    }
+    for (int i = 0; i < s_isa_count && n < max; i++) {
+        if (strcmp(s_isa_table[i].child, class_name) != 0) continue;
+        int dup = 0;
+        for (int j = 0; j < n; j++)
+            if (strcmp(out[j], s_isa_table[i].parent) == 0) { dup = 1; break; }
+        if (!dup) out[n++] = s_isa_table[i].parent;
     }
     return n;
 }
@@ -10063,6 +10112,23 @@ PerlHash *perl_glob_get_hash(const char *name) {
     return g->hash;
 }
 
+/* D338: resolve an array-deref lvalue target (`@{"$name"}` symbolic, or
+   `@$ref`) to the PerlArray* a push/unshift/assign operates on. A real
+   arrayref (and the packed-row tags) deref via perl_deref_array; a plain
+   string is a variable NAME — real perl's symbolic reference — so it
+   resolves to that name's glob array, created on demand. Without this a
+   string target fell to perl_deref_array's non-ref branch (an empty
+   throwaway) and the write was lost: Mojo::Base's `unshift
+   @{"${class}::ISA"}, $base` and Mojo::DynamicMethods' `unshift
+   @{"${caller}::ISA"}, $dyn` registered no parent, so every Mojo class's
+   dynamic helpers and ->isa came up empty. */
+PerlArray *perl_array_deref_target(PerlValue *v) {
+    if (!v) return perl_array_new();
+    if (v->tag == PERL_STRING && v->sval && v->sval[0])
+        return perl_glob_get_array(v->sval);
+    return perl_deref_array(v);
+}
+
 /* The glob's own array/hash slot. s_glob_table is static, so the address
    is stable for the life of the process: codegen caches it per module
    for undeclared package @name/%name, and `local @name` saves/restores
@@ -10447,6 +10513,47 @@ static PerlValue *dyn_find_method(const char *class_name, const char *method, in
     return NULL;
 }
 
+/* D341: unified MRO lookup. Real perl consults each package's stash in
+   MRO order — the class itself first, then the @ISA parents — and a
+   stash entry is whatever the glob holds: a compiled sub OR a
+   glob-installed closure. perlc splits those across two tables (the
+   compile-time method table and the dyn-sub table), so at each package
+   check the dyn table first (D231: a runtime glob assignment replaces a
+   compile-time sub of the same name — Pod::Simple's _accessorize), then
+   the static table, and only descend into @ISA after both miss.
+   The previous order (dyn_find_method over the WHOLE tree before
+   perl_find_method over the whole tree) let a dynamic method inherited
+   from an ISA parent shadow the class's own method: Mojo's
+   `use Mojo::DynamicMethods -dispatch` puts Pkg::_Dynamic on @ISA and
+   registers a BUILD_DYNAMIC closure for EVERY helper name — including
+   ones the class defines itself (stash, param, session, app, ...) whose
+   DefaultHelpers helper body is `sub { shift->stash(@_) }`. Dispatching
+   that helper back through _Dynamic recursed until the stack died
+   (perl_dispatch_method → ... → stack overflow in the next call). */
+typedef struct { int kind; PerlValue *code; PerlSubFnCtx fn; } MroHit;
+/* kind: 0 = not found, 1 = dyn closure (call_method_code), 2 = static */
+
+static MroHit mro_lookup(const char *class_name, const char *method, int depth) {
+    MroHit miss = {0, NULL, NULL};
+    if (!class_name || !method || !method[0] || depth > 32) return miss;
+    char key[512];
+    snprintf(key, sizeof key, "%s::%s", class_name, method);
+    PerlValue *code = dyn_sub_lookup(key);
+    if (code) { MroHit h = {1, code, NULL}; return h; }
+    for (int i = 0; i < s_method_count; i++)
+        if (s_method_table[i].key && strcmp(s_method_table[i].key, key) == 0) {
+            MroHit h = {2, NULL, s_method_table[i].fn};
+            return h;
+        }
+    const char *parents[ISA_MAX_DIRECT_PARENTS];
+    int np = perl_isa_direct_parents(class_name, parents, ISA_MAX_DIRECT_PARENTS);
+    for (int i = 0; i < np; i++) {
+        MroHit h = mro_lookup(parents[i], method, depth + 1);
+        if (h.kind) return h;
+    }
+    return miss;
+}
+
 /* ── $AUTOLOAD global ───────────────────────────────────────────────────── */
 static PerlValue s_autoload_pv = { .tag = PERL_UNDEF };
 
@@ -10814,13 +10921,13 @@ PerlValue *perl_dispatch_method(PerlValue *obj, const char *method, PerlArray *a
         fprintf(stderr, "Can't call method \"%s\" on unblessed reference\n", method);
         exit(255);
     }
-    /* D231: dyn closure before the static table (latest wins). */
-    {
-        PerlValue *code = dyn_find_method(class_name, method, 0);
-        if (code)
-            return call_method_code(code, obj, args);
-    }
-    PerlSubFnCtx fn = perl_find_method(class_name, method);
+    /* D341: unified MRO walk — at each package the dyn table wins over
+       the static table (D231), but the class itself is fully checked
+       before any @ISA parent (see mro_lookup). */
+    MroHit hit = mro_lookup(class_name, method, 0);
+    if (hit.kind == 1)
+        return call_method_code(hit.code, obj, args);
+    PerlSubFnCtx fn = (hit.kind == 2) ? hit.fn : NULL;
     if (!fn && method && strcmp(method, "VERSION") == 0) {
         /* UNIVERSAL::VERSION, no-arg: the invocant package's $VERSION.
            `our $VERSION` lives in the glob scalar slot (exact name).
@@ -11723,6 +11830,100 @@ PerlValue *perl_utf8_decode(PerlValue *v) {
         p += nlen;
     }
     v->flags |= PV_FLAG_UTF8;
+    return perl_alloc_bool(1);
+}
+
+/* utf8::is_utf8($s): the UTF-8 flag as a boolean (D336). */
+PerlValue *perl_utf8_is_utf8(PerlValue *v) {
+    return perl_alloc_bool(v && v->tag == PERL_STRING && (v->flags & PV_FLAG_UTF8));
+}
+
+/* utf8::upgrade($s): mark a string UTF-8 (set the flag) WITHOUT touching or
+   validating its bytes — perl's upgrade does neither. Returns the length the
+   string would occupy as UTF-8 (perl's return): for an unflagged string each
+   byte counts as a code point (1 byte ASCII, 2 for >= 0x80); a flagged string
+   is already UTF-8, so its stored byte length. (D336) */
+PerlValue *perl_utf8_upgrade(PerlValue *v) {
+    if (!v || v->tag != PERL_STRING || !v->sval)
+        return perl_alloc_int(0);
+    long long n = v->slen < 0 ? 0 : v->slen;
+    if (!(v->flags & PV_FLAG_UTF8)) {
+        long long ub = 0;
+        for (long long i = 0; i < n; i++)
+            ub += ((unsigned char)v->sval[i] < 0x80) ? 1 : 2;
+        v->flags |= PV_FLAG_UTF8;
+        return perl_alloc_int(ub);
+    }
+    return perl_alloc_int(n);
+}
+
+/* utf8::downgrade($s): convert a UTF-8-flagged string to Latin-1 bytes in
+   place — every character must fit in one byte. Unflagged / non-string is a
+   no-op. A VALID character > 0xFF cannot be represented as a byte: die, as
+   perl does ("Wide character in subroutine entry"). A MALFORMED sequence
+   (lone continuation, truncated lead, bad continuation — including the
+   strings utf8::upgrade produces, which sets the flag WITHOUT converting
+   the bytes, so "se\xf1or" upgraded holds a lone 0xF1) is not a wide
+   character at all: perl just clears the flag, keeps the bytes and returns
+   true — it never dies on those. Returns true on success. (D336)
+
+   Known narrow divergence: perl's downgrade also distinguishes a string's
+   HISTORY (a genuine flagged string from decode()/wide escapes vs one
+   flagged by upgrade): for an UPGRADED string whose bytes happen to be
+   valid UTF-8 (a lone c3 a9, or a 4-byte emoji), perl clears the flag and
+   keeps the bytes WITHOUT converting or dying, while this converts / dies
+   on the valid characters. perlc's PerlValue has no free flag bit to mark
+   "upgraded" (D284: every bit is taken), no Mojo module or the app
+   produces that shape, and the genuine-string behavior below is the one
+   perl itself documents. */
+PerlValue *perl_utf8_downgrade(PerlValue *v) {
+    if (!v || v->tag != PERL_STRING || !v->sval || !(v->flags & PV_FLAG_UTF8))
+        return perl_alloc_bool(1);
+    long long n = v->slen < 0 ? 0 : v->slen;
+    const unsigned char *p = (const unsigned char *)v->sval;
+    char *out = (char *)malloc((size_t)n + 1);
+    long long o = 0, i = 0;
+    int wide = 0, invalid = 0;
+    while (i < n) {
+        unsigned char c = p[i];
+        if (c < 0x80) { out[o++] = (char)c; i++; continue; }
+        /* 2-byte sequence: C2/C3 leads are 0x80..0xFF (fit a byte),
+           C4..DF leads are 0x100..0x7FF (wide). */
+        if (c >= 0xC2 && c <= 0xDF && i + 1 < n &&
+            ((p[i + 1] & 0xC0) == 0x80)) {
+            long long cp = ((c & 0x1F) << 6) | (p[i + 1] & 0x3F);
+            if (cp > 0xFF) { wide = 1; break; }
+            out[o++] = (char)cp;
+            i += 2; continue;
+        }
+        /* 3-byte (E0..EF, always >= 0x800) and 4-byte (F0..F7, always
+           >= 0x10000) sequences: valid ones are wide characters. */
+        if (c >= 0xE0 && c <= 0xEF && i + 2 < n &&
+            ((p[i + 1] & 0xC0) == 0x80) && ((p[i + 2] & 0xC0) == 0x80)) {
+            wide = 1; break;
+        }
+        if (c >= 0xF0 && c <= 0xF7 && i + 3 < n &&
+            ((p[i + 1] & 0xC0) == 0x80) && ((p[i + 2] & 0xC0) == 0x80) &&
+            ((p[i + 3] & 0xC0) == 0x80)) {
+            wide = 1; break;
+        }
+        /* malformed: lone continuation, truncated lead, bad continuation */
+        invalid = 1; break;
+    }
+    if (invalid) {
+        free(out);
+        v->flags &= ~PV_FLAG_UTF8;
+        return perl_alloc_bool(1);
+    }
+    if (wide) {
+        free(out);
+        perl_die_croak("Wide character in subroutine entry");
+    }
+    out[o] = '\0';
+    free(v->sval);
+    v->sval = out;
+    v->slen = o;
+    v->flags &= ~PV_FLAG_UTF8;
     return perl_alloc_bool(1);
 }
 
@@ -15331,6 +15532,27 @@ static void install_match_captures(pcre2_match_data *md, const char *s, int rc, 
       s_dollar_amp.slen = (long long)n;
       s_dollar_amp.flags = 0;
     }
+    /* D343: $` (prematch) = s[0..ms) and $' (postmatch) = s[me..NUL). The
+       subject is NUL-terminated, so the postmatch length is strlen(s+me). */
+    if (s_dollar_pre.tag == PERL_STRING && s_dollar_pre.sval) free(s_dollar_pre.sval);
+    { size_t pe = ov[0];
+      char *pre = malloc(pe + 1);
+      if (pe) memcpy(pre, s, pe);
+      pre[pe] = '\0';
+      s_dollar_pre.tag = PERL_STRING; s_dollar_pre.sval = pre;
+      s_dollar_pre.slen = (long long)pe;
+      s_dollar_pre.flags = 0;
+    }
+    if (s_dollar_post.tag == PERL_STRING && s_dollar_post.sval) free(s_dollar_post.sval);
+    { const char *post = s + ov[1];
+      size_t pn = strlen(post);
+      char *po = malloc(pn + 1);
+      if (pn) memcpy(po, post, pn);
+      po[pn] = '\0';
+      s_dollar_post.tag = PERL_STRING; s_dollar_post.sval = po;
+      s_dollar_post.slen = (long long)pn;
+      s_dollar_post.flags = 0;
+    }
     for (int i = 1; i <= PERL_MAX_CAPTURES; i++) {
         if (perl_captures_[i]) { perl_free(perl_captures_[i]); perl_captures_[i] = NULL; }
     }
@@ -17096,6 +17318,37 @@ PerlValue *perl_bind_fh(PerlValue *fh, PerlValue *addr) {
     return perl_bool_sys(bind(fd, (struct sockaddr *)&ss, len) == 0);
 }
 
+/* D332: setsockopt(FH, LEVEL, OPTNAME, OPTVAL) — perl's pp_ssockopt
+   (OP_SSOCKOPT, pp_sys.c). perl is a parser keyword for it (KEY_setsockopt,
+   toke.c), not a CV — `defined &setsockopt` is 0 even with IO::Socket
+   loaded — so a bare `setsockopt $fh, ...` call must resolve as a builtin
+   here, like socket/bind/listen already do. OPTVAL semantics match perl's:
+   a string value is passed as its byte buffer (SvPOK && !SvIsBOOL — perlc
+   booleans are PERL_INT, so the tag check reproduces the SvIsBOOL arm),
+   anything else as its IV in sizeof(int). True on success, undef on
+   failure. Found via Mojo::IOLoop::Server/_accept and Client.pm's
+   `setsockopt $handle, IPPROTO_TCP, TCP_NODELAY, 1`. */
+PerlValue *perl_setsockopt_fh(PerlValue *fh, PerlValue *lvl_pv, PerlValue *optname_pv,
+                              PerlValue *optval) {
+    int fd = pv_as_fd(fh);
+    if (fd < 0) return perl_alloc_undef();
+    int lvl = (int)perl_to_int(lvl_pv);
+    int optname = (int)perl_to_int(optname_pv);
+    const char *buf;
+    int aint;
+    socklen_t len;
+    if (optval && optval->tag == PERL_STRING && optval->sval) {
+        buf = optval->sval;
+        len = optval->slen > 0 ? (socklen_t)optval->slen
+                               : (socklen_t)strlen(optval->sval);
+    } else {
+        aint = (int)perl_to_int(optval);
+        buf = (const char *)&aint;
+        len = sizeof(int);
+    }
+    return perl_bool_sys(setsockopt(fd, lvl, optname, buf, len) == 0);
+}
+
 PerlValue *perl_listen_fh(PerlValue *fh, PerlValue *backlog) {
     int fd = pv_as_fd(fh);
     if (fd < 0) return perl_alloc_undef();
@@ -17220,11 +17473,16 @@ PerlValue *perl_sysread_fh(PerlValue *fh, PerlValue *buf, PerlValue *len_pv, Per
     long long oldn = (buf->tag == PERL_STRING) ? buf->slen : 0;
     char *old = (buf->tag == PERL_STRING) ? buf->sval : NULL;
     if (off < 0) off = 0;
+    /* perl's pp_sysread: the result is old[0..off) followed by the bytes
+       read, with length EXACTLY off+got — a short read (or EOF, got==0)
+       TRUNCATES the buffer to off+got, it does not keep the old tail
+       ("ABCDEFG" + 3 bytes at off 0 -> "xyz", EOF at off 2 -> "PR"). The
+       old `if (oldn > newn) newn = oldn` kept the stale tail instead. */
     long long newn = off + got;
-    if (oldn > newn) newn = oldn;
     char *out = (char *)malloc((size_t)newn + 1);
     memset(out, 0, (size_t)newn + 1);
-    if (old && oldn > 0) memcpy(out, old, (size_t)oldn);
+    long long copyn = oldn < newn ? oldn : newn;
+    if (old && copyn > 0) memcpy(out, old, (size_t)copyn);
     memcpy(out + off, tmp, (size_t)got);
     out[newn] = '\0';
     if (old) free(old);
@@ -18054,6 +18312,29 @@ static char *tr_expand(const char *s, size_t *outlen) {
                 case 'n': buf[out++] = '\n'; break;
                 case 't': buf[out++] = '\t'; break;
                 case 'r': buf[out++] = '\r'; break;
+                case 'f': buf[out++] = '\f'; break;
+                case 'a': buf[out++] = '\a'; break;
+                case 'e': buf[out++] = '\033'; break;
+                /* D346: \xHH / \xH — one or two hex digits. Previously only
+                   \n \t \r were expanded, so tr/\x0d\x0a// dropped each
+                   backslash and kept the literal chars x,0,d,x,0,a in the
+                   search list (Mojo::Headers::add's validation tripped on a
+                   clean value). Consume the digits and emit the byte. */
+                case 'x': {
+                    int val = 0, ndig = 0;
+                    size_t j = i + 1;
+                    while (ndig < 2 && j < len) {
+                        char h = s[j]; int v;
+                        if      (h >= '0' && h <= '9') v = h - '0';
+                        else if (h >= 'a' && h <= 'f') v = h - 'a' + 10;
+                        else if (h >= 'A' && h <= 'F') v = h - 'A' + 10;
+                        else break;
+                        val = val * 16 + v; j++; ndig++;
+                    }
+                    if (ndig > 0) { buf[out++] = (char)val; i = j - 1; }
+                    else          { buf[out++] = 'x'; }   /* \x w/ no digits */
+                    break;
+                }
                 default:  buf[out++] = s[i]; break;
             }
         } else {
@@ -18820,6 +19101,26 @@ PerlValue *perl_hires_tv_interval(PerlValue *t0ref, PerlValue *t1ref) {
     return perl_alloc_float(t1 - t0);
 }
 
+/* clock_gettime(CLOCKID) => fractional seconds for that clock; undef on
+   failure. The CLOCK_* id constants are their own zero-arg subs. Mojo's
+   Mojo::Util::steady_time is built on clock_gettime(CLOCK_MONOTONIC()) —
+   without these, MONOTONIC evaluates false and steady_time falls back to
+   \&Time::HiRes::time, which cannot be coderef'd in perlc (a builtin), so
+   every reactor timer deadline went wrong. */
+PerlValue *perl_hires_clock_gettime(PerlValue *clockid) {
+    clockid_t cid = (clockid && clockid->tag != PERL_UNDEF)
+                       ? (clockid_t)perl_to_int(clockid) : CLOCK_REALTIME;
+    struct timespec ts;
+    if (clock_gettime(cid, &ts) != 0) return perl_alloc_undef();
+    return perl_alloc_float((double)ts.tv_sec + (double)ts.tv_nsec / 1e9);
+}
+PerlValue *perl_hires_clock_monotonic(void) {
+    return perl_alloc_int((long long)CLOCK_MONOTONIC);
+}
+PerlValue *perl_hires_clock_realtime(void) {
+    return perl_alloc_int((long long)CLOCK_REALTIME);
+}
+
 /* ── List::Util ───────────────────────────────────────────────────────────── */
 
 PerlValue *perl_sum_list(PerlArray *a) {
@@ -19230,6 +19531,78 @@ PerlValue *perl_su_looks_like_number(PerlValue *v) {
     }
     while (*s == ' ' || *s == '\t') s++;
     return *s == '\0' ? perl_alloc_int(1) : perl_alloc_string("");
+}
+
+/* D326: Scalar::Util::refaddr — the address of the referent as an integer
+   (real Perl returns the HV/AV/SV/CV pointer). perlc's references carry the
+   referent in pval, so that pointer is the identity: stable for the life of
+   the referent and distinct between referents, which is all refaddr is used
+   for (object identity). Non-references yield undef, as real Perl does after
+   its "Not a reference" warning. */
+PerlValue *perl_su_refaddr(PerlValue *v) {
+    if (!v) return perl_alloc_undef();
+    switch (v->tag) {
+    case PERL_REF_SCALAR:
+    case PERL_REF_ARRAY:
+    case PERL_REF_HASH:
+    case PERL_CODE_REF:
+        return perl_alloc_int((long long)(uintptr_t)v->pval);
+    default:
+        return perl_alloc_undef();
+    }
+}
+
+/* D326: Scalar::Util::weaken — a no-op. perlc has no mark-and-sweep cycle
+   collector (containers are refcounted and scope-managed, D287/D288), so a
+   "weak" reference has no lifecycle effect here; there is nothing to mark.
+   Mojolicious calls `weaken $self` to break Daemon/ioloop reference cycles
+   that only a tracing collector would reclaim — under perlc's model the
+   strong reference is harmless. Real Perl 5.44's weaken returns undef, which
+   is what this returns so the value matches in any context that reads it. */
+PerlValue *perl_su_weaken(PerlValue *v) {
+    (void)v;
+    return perl_alloc_undef();
+}
+
+/* IO::Poll::_poll($timeout_ms, fd1, ev1, ...) — real perl's is XS (IO.xs):
+   poll(2) over the (fd, events) pairs and, when poll succeeded, REPLACES
+   every argument slot in place with sv_setiv (fd slots with their fd — an
+   IV conversion of the cell — event slots with revents), returning the
+   number of ready fds (-1 on error, with no write-back then). Mojo::
+   Reactor::Poll::one_tick depends on the in-place write-back: it splices
+   @poll right after the call and reads the revents out of it. codegen
+   assembles the args array aliased (D292), so the fd/event cells are the
+   caller's own and perl_array_set writes revents through them. */
+PerlValue *perl_io_poll(PerlArray *args) {
+    long long len = args ? args->len : 0;
+    int timeout = len > 0 ? (int)perl_to_int(args->elems[0]) : 0;
+    long long nfd = len > 0 ? (len - 1) / 2 : 0;
+    /* The XS passes a dummy pointer when nfd == 0 ("we should pass _some_
+       valid pointer even if nfd is zero"); do the same so poll never sees
+       a NULL fds. */
+    struct pollfd *fds = calloc((size_t)(nfd > 0 ? nfd : 1), sizeof *fds);
+    if (!fds) return perl_alloc_int(-1);
+    for (long long j = 0; j < nfd; j++) {
+        fds[j].fd      = (int)perl_to_int(args->elems[1 + 2 * j]);
+        fds[j].events  = (short)perl_to_int(args->elems[2 + 2 * j]);
+        fds[j].revents = 0;
+    }
+    int ret = poll(fds, (nfds_t)nfd, timeout);
+    if (ret >= 0) {
+        for (long long j = 0; j < nfd; j++) {
+            /* sv_setiv both slots: the fd slot keeps its fd (converting the
+               cell to IV, as the XS does), the event slot becomes revents.
+               perl_array_set clones v and writes through a borrowed cell. */
+            PerlValue *fdv = perl_alloc_int(fds[j].fd);
+            perl_array_set(args, 1 + 2 * j, fdv);
+            perl_free(fdv);
+            PerlValue *rev = perl_alloc_int(fds[j].revents);
+            perl_array_set(args, 2 + 2 * j, rev);
+            perl_free(rev);
+        }
+    }
+    free(fds);
+    return perl_alloc_int(ret);
 }
 
 /* ── Carp ─────────────────────────────────────────────────────────────────── */
@@ -24793,16 +25166,22 @@ PerlValue *perl_can_check(PerlValue *obj, PerlValue *method_pv) {
     if (!cls || !method) { free(method); return perl_alloc_undef(); }
     /* D237: Pod::Simple accessors are dyn closures. can() has to see
        them, including through @ISA, or Pod::Text->new takes the
-       legacy fullstop_space_harden branch. */
-    PerlValue *dyn = dyn_find_method(cls, method, 0);
-    if (dyn) {
+       legacy fullstop_space_harden branch. D341: use the same unified
+       MRO walk as dispatch, so can() and the call agree on WHICH
+       method wins (the class's own method before an ISA-parent's dyn
+       closure — real perl's stash-then-@ISA order). */
+    MroHit hit = mro_lookup(cls, method, 0);
+    if (hit.kind == 1) {
         free(method);
-        return perl_clone(dyn);
+        return perl_clone(hit.code);
     }
-    PerlSubFnCtx fn = perl_find_method(cls, method);
+    if (hit.kind == 2) {
+        PerlSubFnCtx fn = hit.fn;
+        free(method);
+        return perl_make_code_ref(fn);
+    }
     free(method);
-    if (!fn) return perl_alloc_undef();
-    return perl_make_code_ref(fn);
+    return perl_alloc_undef();
 }
 
 /* ── Tier 3: read / fileno / truncate / each / pos / getpid / $^O ──────── */
@@ -25549,13 +25928,15 @@ static void *dl_libref_handle(long long libref) {
     return s_dl_handles[libref - 1];
 }
 
-/* ── Native constants (Fcntl/POSIX/Errno, generated table) ─────────────────
- * Real Fcntl/POSIX/Errno are XS constant subs + Exporter tags. perlc's
- * tables live in src/native_constants.h (generated from the host perl by
+/* ── Native constants (Fcntl/POSIX/Errno/File::Glob/IO::Poll, generated
+ * table) ──────────────────────────────────────────────────────────────────
+ * Real Fcntl/POSIX/Errno are XS constant subs + Exporter tags; IO::Poll's
+ * POLL* constants are XS CODE refs. perlc's tables live in
+ * src/native_constants.h (generated from the host perl by
  * tools/gen_native_constants.pl, output committed). Dispatch: a zero-arg
- * call "Fcntl::SEEK_SET" / "POSIX::LC_ALL" / bare "SEEK_SET" after
- * `use Fcntl qw(...)` looks the name up here and yields the integer value;
- * an unknown name dies like the real AUTOLOAD would. */
+ * call "Fcntl::SEEK_SET" / "POSIX::LC_ALL" / "IO::Poll::POLLIN" / bare
+ * "SEEK_SET" after `use Fcntl qw(...)` looks the name up here and yields
+ * the integer value; an unknown name dies like the real AUTOLOAD would. */
 #include "native_constants.h"
 
 /* #11: times — (user, system, child user, child system) CPU seconds */
@@ -25733,6 +26114,11 @@ PerlValue *perl_native_constant(const char *qualifiedName) {
     if (strncmp(qualifiedName, "POSIX::", 7) == 0) pkg = "POSIX";
     else if (strncmp(qualifiedName, "Errno::", 7) == 0) pkg = "Errno";
     else if (strncmp(qualifiedName, "File::Glob::", 12) == 0) pkg = "File::Glob";
+    /* IO::Poll has no AUTOLOAD in real perl (an unknown name would be an
+       undefined-sub die); the macro-style message follows the File::Glob
+       precedent above — this path is only reachable for all-caps names no
+       real program imports. */
+    else if (strncmp(qualifiedName, "IO::Poll::", 9) == 0) pkg = "IO::Poll";
     perl_die_croak("%s is not a valid %s macro", name, pkg);
     return NULL; /* not reached */
 }

@@ -102,6 +102,36 @@ static const PerlcNativeSubs perlc_native_subs[] = {
       "_bucket_stats_formatted_bars _clear_placeholders all_keys bootstrap bucket_array bucket_info bucket_ratio bucket_stats bucket_stats_formatted carp confess croak hash_locked hash_seed hash_traversal_mask hash_unlocked hash_value hashref_locked hashref_unlocked hidden_keys hidden_ref_keys hv_store import legal_keys legal_ref_keys lock_hash lock_hash_recurse lock_hashref lock_hashref_recurse lock_keys lock_keys_plus lock_ref_keys lock_ref_keys_plus lock_ref_value lock_value num_buckets unlock_hash unlock_hash_recurse unlock_hashref unlock_hashref_recurse unlock_keys unlock_ref_keys unlock_ref_value unlock_value used_buckets",
       "",
       "" },
+    /* Manual entry (like Mojo::Util below): Hash::Util::FieldHash is XS-backed
+       in real perl (weak hash keys via _fieldhash). perlc keeps its .pm out of
+       the inline set (PRAGMAS) and provides `fieldhash` natively as a no-op
+       that returns its hash argument — the weak-key semantics cannot be
+       replicated and the app's only call site (Mojo::DynamicMethods) only
+       needs the hash to keep working as a normal hash. Sub list and tag are
+       the host perl 5.44's real stash/@EXPORT_OK/%EXPORT_TAGS (what
+       tools/gen_native_subs.pl would emit; a full regen is NOT safe while the
+       Mojo::Util entry below is manual). */
+    { "Hash::Util::FieldHash",
+      "CLONE _active_fields _fieldhash _ob_reg _test_uvar_get _test_uvar_same _test_uvar_set bootstrap fieldhash fieldhashes id id_2obj idhash idhashes import register",
+      "",
+      "all=fieldhash fieldhashes idhash idhashes id id_2obj register" },
+    /* Manual entry (like Hash::Util::FieldHash above): IO::Poll is XS-backed
+       in real perl (IO.xs provides _poll and the POLL* constants as CODE
+       refs). perlc keeps its .pm out of the inline set (PRAGMAS) and provides
+       the POLL* constants natively (native_constants.h, through codegen's
+       zero-arg all-caps dispatch) and _poll natively (perl_io_poll, which
+       writes revents back in place like the XS sv_setiv does — Mojo::
+       Reactor::Poll::one_tick splices @poll right after the call). The sub
+       list is the host perl 5.44's real IO::Poll stash (what
+       tools/gen_native_subs.pl would emit; BEGIN/EXPORT_TAGS are not subs);
+       the export list is the real @IO::Poll::EXPORT and IO::Poll has no
+       %EXPORT_TAGS. The OO API (new/mask/poll/events/handles/remove) is
+       registered for `defined &` but not implemented — Mojo only uses _poll
+       and the constants. */
+    { "IO::Poll",
+      "POLLERR POLLHUP POLLIN POLLNVAL POLLOUT POLLPRI POLLRDBAND POLLRDNORM POLLWRBAND POLLWRNORM _poll events handles import mask new poll remove",
+      "POLLIN POLLOUT POLLERR POLLHUP POLLNVAL",
+      "" },
     { "Try::Tiny",
       "_HAS_SUBNAME _subname carp catch confess croak finally import try",
       "try catch finally",

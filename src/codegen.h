@@ -953,6 +953,13 @@ private:
     /* Hash key dispatch: use _str variant for literal keys, _sv for dynamic */
     llvm::Value *emitHashGetRef(llvm::Value *hv, const Node &keyNode);
     llvm::Value *emitHashLValueRef(llvm::Value *hv, const Node &keyNode);
+    /* D346: resolve an in-place-mutation subject (4-arg substr replace) to a
+       writable PerlValue* cell. A hash element reached by arrow deref
+       ($ref->{k}) is cloned by the plain read path, so an in-place mutation
+       of it would be lost; resolve a writable lvalue slot instead. Every
+       other shape (scalar var, named hash/array element) already yields a
+       stable cell from emitExpr. */
+    llvm::Value *emitInPlaceSubject(const Node &n);
     void         emitHashSet(llvm::Value *hv, const Node &keyNode, llvm::Value *val);
     llvm::Value *emitHashExists(llvm::Value *hv, const Node &keyNode);
     llvm::Value *emitHashDelete(llvm::Value *hv, const Node &keyNode);
