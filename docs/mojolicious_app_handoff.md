@@ -473,13 +473,20 @@ saturation (no drift).
 
 ### 12.4 Newly-found defects (NOT fixed — do not bundle, fix one at a time)
 
-1. **`0x02` D51 marker collision (lexer).** perlc uses byte `0x02` as an
-   internal escape marker for `\$` / `\@` (D51; `src/lexer.cpp:280`). A
-   **real** `0x02` byte in a string literal (from `\x02`) collides with it:
-   `parseStringInterp` consumes the byte as a marker and drops it.
-   `"\x01\x02\x03"` gives perlc `[1,3]` vs perl `[1,2,3]` — only when `0x02`
-   is followed by another escape (`\x02` alone or at the end is kept). Not a
-   Mojo shape (`\x0d\x0a` is unaffected), but a genuine correctness bug for
+1. ~~**`0x02` D51 marker collision (lexer).**~~ — **DONE, D351 (§12.9):**
+   a **real** `0x02` byte in a string literal (from `\x02`, `\x{2}`, octal
+   `\002`) collided with the D51 escaped-literal marker: `parseStringInterp`
+   consumed it as a marker and dropped it (`"\x01\x02\x03"` gave perlc
+   `[1,3]` vs perl `[1,2,3]`), and a real `0x02` immediately before an
+   interpolation trigger suppressed the trigger (`"\x02\$y"` lost the byte
+   *and* read `$y` as a live interpolation). Fixed in the lexer's `putCode`:
+   a real `0x02` is encoded as marker + self (`[0x02,0x02]`), which the
+   scanner's "emit the next byte literally" rule decodes back to one `0x02`.
+   Remaining narrow gap: a **raw** `0x02` source byte (a literal control
+   character typed into the source) still collides — deliberately not
+   escaped, because the Mojo `has`-default reconstruction (main.cpp) re-lexes
+   already-encoded buffers as source and would double-encode. Not a Mojo
+   shape (`\x0d\x0a` was never affected), but a genuine correctness bug for
    binary strings.
 2. **Read-direction slice autovivification.** `@{$o->{x}}{qw(a b)}` over an
    undef base: real perl autovivifies `$o->{x}` (a later `exists` is true);
@@ -673,3 +680,51 @@ assign, delete-in-scope restore, closure/refcounted values, nested
 scopes, die/eval unwind, negative index, deref forms (`local $ref->{k}` /
 `local $ref->[i]`), bare element local, multiple element locals in one
 scope, sub boundary, key captured at local time.
+
+### 12.9 D351 — real `0x02` byte collides with the D51 escaped-literal marker
+
+**Defect.** The lexer marks an escaped-literal `\$` / `\@` / `\{` / `\[` /
+`\-` / `\:` with a leading `0x02` byte (D51) so `parseStringInterp` can tell
+it apart from a real interpolation trigger. A **real** `0x02` byte produced
+by an escape (`\x02`, `\x{2}`, octal `\002`) was indistinguishable from the
+marker: the scanner consumed it as a marker and dropped it
+(`"\x01\x02\x03"` → perlc `[1,3]` vs perl `[1,2,3]`), and a real `0x02`
+immediately before an interpolation trigger suppressed the trigger —
+`"\x02\$y"` both lost the byte and read `$y` as a live (undef) interpolation.
+`\x02` alone or at the buffer end was accidentally kept (the marker rule
+needs a following byte). Not a Mojo shape (`\x0d\x0a` never produced a
+`0x02`), but a genuine correctness bug for binary strings.
+
+**Fix** (`src/lexer.cpp`, one site). In `appendEscape`'s `putCode` lambda —
+the single choke point every string escape funnels through (`\xHH`,
+`\x{HEX}`, octal `\NNN`) — a `cp == 0x02` is now encoded as **marker + self**
+(`[0x02, 0x02]`). `parseStringInterp`'s existing rule ("emit the next byte
+literally, skip both") decodes the pair back to one real `0x02`, and anything
+after it is rescanned fresh, so a following trigger interpolates normally.
+This covers every buffer that reaches the scanner — dq strings, `qq(...)` /
+`qq{...}` / `qq<delim>`, `qx` (both the brace loop and `readString`), and
+interpolating heredocs (`processEscapes`) — because every `appendEscape`
+caller produces a marker-bound buffer; the non-interpolating forms (single
+quotes, `q{...}`, `<<'EOT'`) never call `appendEscape` and are untouched.
+The TR lists, regex patterns, and s/// replacement text pass escapes through
+verbatim (runtime `tr_expand` / PCRE2 / `preprocessReplEscapes` handle them),
+so they never contain lexer-made `0x02` bytes and are unaffected.
+
+**Deliberately NOT fixed here:** a **raw** `0x02` source byte (a literal
+control character typed into the source) still collides. Escaping it at the
+raw-byte append sites would double-encode the Mojo `has`-default
+reconstruction path (main.cpp:1478), which re-lexes already-encoded string
+buffers as source text — the pair `[0x02,0x02]` would become four bytes.
+The raw-byte case is vanishingly rare (editors do not emit control bytes);
+the escape-produced case (the reported one) is what this fixes.
+
+**Verification.** Probes `p_d351` / `p_d351b` byte-match perl 5.44 across
+all shapes (repro, alone/doubled/runs, before triggers and escaped sigils,
+octal, brace-hex, qq forms, heredoc, qx/backtick, non-interpolating pins,
+`${...}`/`@arr` after the byte, concatenation, chr() equality). 21 existing
+escape/interp regression tests re-run clean (backtick_qx_escapes, d104
+heredoc, d107/d109 subst escapes+interp, d108 string escapes, d120, d244,
+d262, d308, d316, bare_q_delimiter). Gates: `make test-all` and
+`make test-opt2` green. Regression tests:
+`tests/d351_x02_marker_{smoke,deep}.pl` (bytes observed via
+`unpack("C*", ...)`, so no control characters land in the harness diff).

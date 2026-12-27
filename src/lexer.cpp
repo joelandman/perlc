@@ -216,7 +216,24 @@ void Lexer::appendEscape(char esc, std::string &raw, bool &wide) {
         return -1;
     };
     auto putCode = [&](unsigned long cp) {
-        if (cp < 0x100) { raw += (char)cp; return; }
+        if (cp < 0x100) {
+            /* D351: a REAL 0x02 byte produced by an escape (\x02, \x{2},
+               octal \002) collides with the D51 escaped-literal marker
+               parseStringInterp keys on: the scanner consumed the byte as
+               a marker and dropped it ("\x01\x02\x03" lost its 0x02), and
+               a real 0x02 immediately before an interpolation trigger
+               suppressed the trigger ("\x02\$q" lost the literal $q).
+               Encode a real 0x02 as marker + self: the scanner's "emit
+               the next byte literally, skip both" rule decodes the pair
+               back to one 0x02, and anything after it is rescanned fresh.
+               Every appendEscape caller produces a buffer that reaches
+               parseStringInterp (dq strings, qq{...}/qq<delim>, qx,
+               interpolating heredocs via processEscapes); the
+               non-interpolating forms (single quotes, q{...}, <<'EOT')
+               never call this, so their raw bytes are untouched. */
+            if (cp == 0x02) { raw += '\x02'; raw += '\x02'; return; }
+            raw += (char)cp; return;
+        }
         wide = true;
         if (cp < 0x800) {
             raw += (char)(0xC0 | (cp >> 6));
