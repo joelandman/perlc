@@ -1510,6 +1510,9 @@ void CodeGen::declareRuntime() {
     RT("perl_regex_match_g_bool", Type::getInt32Ty(ctx_), pv, i8p, i8p);
     RT("perl_regex_match_all", av,  pv, i8p, i8p);
     RT("perl_set_match_globals_needed", voidTy, Type::getInt32Ty(ctx_), Type::getInt32Ty(ctx_));
+    /* D348: match-state save/restore across sub boundaries */
+    RT("perl_match_save",       Type::getInt32Ty(ctx_));
+    RT("perl_match_restore_to", voidTy, Type::getInt32Ty(ctx_));
     RT("perl_regex_subst",     i64, pv, i8p, i8p, i8p);
     RT("perl_regex_subst_r",   pv,  pv, i8p, i8p, i8p);
     RT("perl_regex_subst_e",   i64, pv, i8p, i8p, i8p, av);
@@ -10731,6 +10734,7 @@ void CodeGen::emitSub(const Node &n) {
     /* caller will set insert point back */
 
     instrumentRecursion(fn, n);   /* D299e */
+    instrumentMatchSaveRestore(fn);   /* D348 */
 
     /* Stage 40 (E6): also emit the known-arity i64-args variant for subs
        the Stage-37 lattice qualified. */
@@ -10790,6 +10794,45 @@ void CodeGen::instrumentRecursion(Function *fn, const Node &sub) {
         if (depthSlot)
             rb.CreateCall(getRTFunc("perl_cleanup_truncate"),
                           {rb.CreateLoad(Type::getInt64Ty(ctx_), depthSlot)});
+    }
+}
+
+/* D348: match-state save/restore across a sub's boundaries — the codegen half
+   of the perl dynamic-scoping contract for $1..$n / %+ / $& / $` / $' (probes
+   p_sem..p_sem7: a callee's match never leaks to the caller, and the caller's
+   prior match survives the call).  Save at entry (after the leading allocas,
+   same position instrumentRecursion uses), restore to the entry depth before
+   EVERY ret — the post-process shape covers every exit path (explicit
+   returns, the implicit last-expr return, and any block LLVM creates later).
+   A die past this frame skips the restore; perl_die unwinds the snapshot
+   stack to the catching eval's entry depth (runtime), so no exit path is
+   missed.  restore_to (not pop-top) keeps the stack disciplined across
+   nesting: a return from inside a block/sub unwinds everything above this
+   sub's own snapshot.  Gated on scanMatchGlobalUse: programs that never read
+   a match global emit nothing and pay nothing. */
+void CodeGen::instrumentMatchSaveRestore(Function *fn) {
+    if (!fn || fn->empty()) return;
+    if (!(matchAmpNeeded_ || matchCapsNeeded_)) return;
+    auto *i32 = Type::getInt32Ty(ctx_);
+    BasicBlock &entry = fn->getEntryBlock();
+    Value *slot;
+    {
+        IRBuilder<> ab(&entry, entry.begin());
+        slot = ab.CreateAlloca(i32, nullptr, "match.depth");
+    }
+    auto ip = entry.begin();
+    while (ip != entry.end() && llvm::isa<AllocaInst>(&*ip)) ++ip;
+    {
+        IRBuilder<> b(&entry, ip);
+        b.CreateStore(b.CreateCall(getRTFunc("perl_match_save"), {}), slot);
+    }
+    std::vector<ReturnInst *> rets;
+    for (auto &bb : *fn)
+        if (auto *r = llvm::dyn_cast<ReturnInst>(bb.getTerminator())) rets.push_back(r);
+    for (auto *r : rets) {
+        IRBuilder<> rb(r);
+        rb.CreateCall(getRTFunc("perl_match_restore_to"),
+                      {rb.CreateLoad(i32, slot, "match.d")});
     }
 }
 
@@ -13933,6 +13976,7 @@ void CodeGen::emitSubAiVariant(const Node &n, const std::vector<std::string> &pn
     stmtLabels_ = std::move(savedLabels);
     aiParams_.clear();
     instrumentRecursion(fnAi, n);   /* D299e */
+    instrumentMatchSaveRestore(fnAi);   /* D348 */
 }
 
 /* Stage 24a: skip push/pop wantarray for functions with no wantarray expr and
@@ -23256,6 +23300,7 @@ Value *CodeGen::emitExpr(const Node &n) {
             if (auto *pu = llvm::dyn_cast<llvm::Instruction>(placeholderUndef))
                 if (pu->use_empty()) pu->eraseFromParent();
         }
+        instrumentMatchSaveRestore(subFn);   /* D348: save at entry, restore at the cleanup ret */
         popScope();
         /* restore state */
         currentFn_        = savedFn;

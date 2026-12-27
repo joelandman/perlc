@@ -742,6 +742,9 @@ private:
     void emitExecSite(int line);   /* #11: system/exec failure warning site */
     llvm::Value *emitStatArray(const Node &n);   /* #11 */
     void instrumentRecursion(llvm::Function *fn, const Node &sub);
+    /* D348: match-state ($1..$n / %+ / $& / $` / $') save at sub entry,
+       restore-to-entry-depth before every ret (gated on scanMatchGlobalUse). */
+    void instrumentMatchSaveRestore(llvm::Function *fn);
     std::unordered_map<std::string, llvm::GlobalVariable *> recursionDepth_;
     void emitSprintfWarnCtx(const char *op, int line);
     void emitFhWarn(llvm::Value *fh, const char *op, const std::string &name, bool lexical, int line);

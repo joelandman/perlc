@@ -830,6 +830,20 @@ void perl_local_save_env_slice(PerlArray *keys, PerlArray *vals) {
 static __thread jmp_buf *s_eval_stack[EVAL_STACK_MAX];
 static __thread int      s_eval_local_depth[EVAL_STACK_MAX]; /* local()-stack depth at eval entry */
 static __thread long     s_eval_cleanup_depth[EVAL_STACK_MAX]; /* cleanup-stack depth at eval entry */
+static __thread int      s_eval_match_depth[EVAL_STACK_MAX];  /* D348: match-snapshot depth at eval entry (-1 = off) */
+
+/* D348: match-state ($1..$n / %+ / $& / $` / $') save/restore across sub and
+   eval boundaries.  perl scopes these dynamically: a sub call saves them at
+   entry and restores at exit, so a callee's match never leaks to the caller
+   and the caller's prior match survives the call (verified against real perl
+   5.44 — probes p_sem..p_sem7).  perlc's matches install into per-thread
+   slots that every match frees/overwrites, so each boundary needs a deep
+   snapshot.  The snapshot-stack machinery is in the regex section below;
+   these two flags gate it — set once at program start from codegen's
+   scanMatchGlobalUse — so a program that never reads a match global pays
+   nothing. */
+static int s_match_amp_needed = 0;   /* $& / $` / $' appear in this process */
+static int s_match_caps_needed = 0;  /* $1..$n or %+ appear in this process */
 static __thread int      s_eval_depth = 0;
  static __thread PerlValue s_dollar_at; /* $@ — zero-initialized = UNDEF per thread */
 /* W29: the global $_ — stable cell for `local $_`/`local *_` and bare
@@ -1390,18 +1404,31 @@ static void cleanup_unwind_to(long depth) {
 static void perl_exit_unwind(void) {
     perl_local_restore_to(0);
     cleanup_unwind_to(0);
+    perl_match_free_all();   /* D348: drop the snapshots; live match state stays for END */
 }
 
 void perl_eval_push(jmp_buf *jb) {
     if (s_eval_depth < EVAL_STACK_MAX) {
         s_eval_cleanup_depth[s_eval_depth] = s_cleanup_n;
         s_eval_local_depth[s_eval_depth] = perl_local_save_depth();
+        /* D348: snapshot the match state at eval entry — a die longjmping
+           here unwinds the snapshot stack back to it (perl restores captures
+           across eval blocks too, probe p_sem2 Q8). */
+        s_eval_match_depth[s_eval_depth] =
+            (s_match_amp_needed || s_match_caps_needed) ? perl_match_save() : -1;
         s_eval_stack[s_eval_depth++] = jb;
     }
 }
 
 void perl_eval_pop(void) {
-    if (s_eval_depth > 0) s_eval_depth--;
+    if (s_eval_depth > 0) {
+        int d = s_eval_match_depth[s_eval_depth - 1];
+        s_eval_depth--;
+        /* D348: after a caught die perl_die already unwound to d (this is
+           then a no-op); on the normal path this consumes the eval's
+           snapshot, restoring the state from before the eval block. */
+        if (d >= 0) perl_match_restore_to(d);
+    }
 }
 
 PerlValue *perl_get_dollar_at(void) { return &s_dollar_at; }
@@ -12088,6 +12115,12 @@ void perl_die(PerlValue *msg, const char *filename, int line) {
          free(full);
          if (msg && s_die_owned_msg == msg) { s_die_owned_msg = NULL; perl_free(msg); }
          perl_local_restore_to(s_eval_local_depth[s_eval_depth - 1]);
+         /* D348: a die skips every sub frame's restore, so unwind the match
+            snapshot stack back to the eval's entry state first — before the
+            cleanup handlers run, as perl restores dynamic scope as frames
+            pop (a caught die leaves the caller's captures intact). */
+         if (s_eval_match_depth[s_eval_depth - 1] >= 0)
+             perl_match_restore_to(s_eval_match_depth[s_eval_depth - 1]);
          /* the scopes the die leaves never run their frees */
          cleanup_unwind_to(s_eval_cleanup_depth[s_eval_depth - 1]);
          longjmp(*s_eval_stack[s_eval_depth - 1], 1);
@@ -15179,12 +15212,118 @@ PerlArray *perl_range(PerlValue *from, PerlValue *to) {
 static __thread PerlValue *perl_captures_[PERL_MAX_CAPTURES + 1];
 /* %+ named-capture hash — same per-thread rationale as above. */
 static __thread PerlHash *perl_plus_hash = NULL;
-static int s_match_amp_needed = 0;   /* $& / $` / $' appear in this process */
-static int s_match_caps_needed = 0;  /* $1..$n or %+ appear in this process */
+/* s_match_amp_needed / s_match_caps_needed are declared up by the eval stack
+   (D348): the eval push/die paths gate on them too. */
 
 void perl_set_match_globals_needed(int amp, int caps) {
     if (amp) s_match_amp_needed = 1;
     if (caps) s_match_caps_needed = 1;
+}
+
+/* ── D348: match-state snapshot stack ──────────────────────────────────────
+   perl's $1..$n, %+, $&, $`, $' are dynamically scoped: a sub call saves
+   them at entry and restores at exit, so a callee's match never leaks to
+   the caller and the caller's prior match survives the call (verified
+   against real perl 5.44 — probes p_sem..p_sem7).  perlc's matches install
+   into the per-thread slots above, which every match frees/overwrites, so
+   each sub boundary needs a deep snapshot.
+
+   The stack is __thread (like the match state itself) and growable.  Only
+   programs that read match globals use it: codegen emits the save/restore
+   calls only when scanMatchGlobalUse found $1..%+/$&/$`/$' somewhere, and
+   perl_eval_push/perl_die gate on the same flags.
+
+   Snapshot ownership: caps[i]/plus/the three strings are deep copies the
+   stack owns.  restore/unwind MOVE them into the live slots; the snapshot
+   slot is then consumed — a later save at the same index overwrites every
+   field before it is read again, so a stale pointer there is never freed
+   twice. */
+
+typedef struct {
+    PerlValue *caps[PERL_MAX_CAPTURES + 1];  /* clones, or NULL */
+    PerlHash  *plus;                          /* deep clone, or NULL */
+    PerlValue  amp, pre, post;                /* struct copies, sval strdup'd */
+} MatchSnap;
+
+static __thread MatchSnap *s_match_stack;
+static __thread int s_match_n = 0, s_match_cap = 0;
+
+static void match_copy_str(PerlValue *dst, const PerlValue *src) {
+    *dst = *src;
+    dst->sval = NULL;
+    if (src->tag == PERL_STRING && src->sval)
+        dst->sval = strdup(src->sval);
+}
+
+static void match_snap_free(MatchSnap *s) {
+    for (int i = 1; i <= PERL_MAX_CAPTURES; i++)
+        if (s->caps[i]) { perl_free(s->caps[i]); s->caps[i] = NULL; }
+    if (s->plus) { perl_hash_free(s->plus); s->plus = NULL; }
+    if (s->amp.tag  == PERL_STRING && s->amp.sval)  { free(s->amp.sval);  s->amp.sval = NULL; }
+    if (s->pre.tag  == PERL_STRING && s->pre.sval)  { free(s->pre.sval);  s->pre.sval = NULL; }
+    if (s->post.tag == PERL_STRING && s->post.sval) { free(s->post.sval); s->post.sval = NULL; }
+}
+
+static PerlHash *match_plus_clone(PerlHash *src) {
+    if (!src) return NULL;
+    PerlHash *dst = perl_hash_new();
+    PerlArray *keys = perl_hash_keys(src);
+    for (long long i = 0; i < keys->len; i++) {
+        PerlValue *k = keys->elems[i];
+        PerlValue *v = perl_hash_get_sv(src, k);
+        perl_hash_set_sv(dst, k, v);
+        perl_free(v);
+    }
+    perl_array_free(keys);
+    return dst;
+}
+
+/* Move the snapshot's contents into the live match slots. */
+static void match_apply(MatchSnap *s) {
+    for (int i = 1; i <= PERL_MAX_CAPTURES; i++) {
+        perl_free(perl_captures_[i]);
+        perl_captures_[i] = s->caps[i];
+    }
+    perl_hash_free(perl_plus_hash);
+    perl_plus_hash = s->plus;
+    if (s_dollar_amp.tag == PERL_STRING && s_dollar_amp.sval) free(s_dollar_amp.sval);
+    s_dollar_amp = s->amp;
+    if (s_dollar_pre.tag == PERL_STRING && s_dollar_pre.sval) free(s_dollar_pre.sval);
+    s_dollar_pre = s->pre;
+    if (s_dollar_post.tag == PERL_STRING && s_dollar_post.sval) free(s_dollar_post.sval);
+    s_dollar_post = s->post;
+}
+
+int perl_match_save(void) {
+    if (s_match_n == s_match_cap) {
+        s_match_cap = s_match_cap ? s_match_cap * 2 : 32;
+        s_match_stack = realloc(s_match_stack, (size_t)s_match_cap * sizeof *s_match_stack);
+    }
+    MatchSnap *s = &s_match_stack[s_match_n];
+    for (int i = 1; i <= PERL_MAX_CAPTURES; i++)
+        s->caps[i] = perl_captures_[i] ? perl_clone(perl_captures_[i]) : NULL;
+    s->plus = match_plus_clone(perl_plus_hash);
+    match_copy_str(&s->amp,  &s_dollar_amp);
+    match_copy_str(&s->pre,  &s_dollar_pre);
+    match_copy_str(&s->post, &s_dollar_post);
+    return s_match_n++;
+}
+
+/* Free every snapshot above depth, apply the one at depth, consume it.
+   `depth` is the value perl_match_save returned at the boundary being
+   unwound to; the snapshots above it belong to frames that are going away
+   (a die longjmp, or a sub/eval exit).  depth < 0 or already-consumed
+   (depth >= s_match_n) is a no-op. */
+void perl_match_restore_to(int depth) {
+    if (depth < 0 || depth >= s_match_n) return;
+    for (int i = s_match_n - 1; i > depth; i--) match_snap_free(&s_match_stack[i]);
+    match_apply(&s_match_stack[depth]);
+    s_match_n = depth;
+}
+
+void perl_match_free_all(void) {
+    for (int i = 0; i < s_match_n; i++) match_snap_free(&s_match_stack[i]);
+    s_match_n = 0;
 }
 
 static int pcre_flags(const char *flags) {

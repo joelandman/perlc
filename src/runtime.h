@@ -891,6 +891,12 @@ int        perl_regex_match_g_bool(PerlValue *str, const char *pattern, const ch
 PerlArray *perl_regex_match_all(PerlValue *str, const char *pattern, const char *flags);
 /* OR-in: amp=1 if this unit reads $&/`/', caps=1 if it reads $1.. or %+. */
 void       perl_set_match_globals_needed(int amp, int caps);
+/* D348: match-state snapshot stack — a sub call saves $1..$n / %+ / $& / $`
+   / $' at entry and restores at exit (perl's dynamic scoping of the match
+   globals).  See the regex section of runtime.c for the machinery. */
+int        perl_match_save(void);          /* push live state; return depth */
+void       perl_match_restore_to(int d);   /* unwind to depth d and apply it */
+void       perl_match_free_all(void);      /* drop all snapshots (exit path) */
 long long  perl_regex_subst(PerlValue *str, const char *pattern, const char *repl, const char *flags);
 /* D235: /r — non-destructive. Returns the new string. Does not modify str. */
 PerlValue *perl_regex_subst_r(PerlValue *str, const char *pattern, const char *repl, const char *flags);

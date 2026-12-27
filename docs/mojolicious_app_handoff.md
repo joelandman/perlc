@@ -6,7 +6,9 @@ inlining every `.pm` in its dependency tree through `inlineModules()`.
 **Status:** app compiles fully AND now **boots and serves** (§12,
 2026-12-27). Gates green. The last boot blocker (the wantarray context
 stack, D347) is fixed; `bootcheck.sh` passes all four routes including the
-nested `render(json => ...)` that exposed D347. Remaining work is runtime
+nested `render(json => ...)` that exposed D347. The `/q` query-string bug
+(match-variable dynamic scoping, D348 — §12.7) is fixed: query params now
+survive the `Mojo::URL`/`Mojo::Path` parse. Remaining work is runtime
 correctness under load (§12.5), not boot.
 
 ---
@@ -491,14 +493,34 @@ saturation (no drift).
 
 ### 12.5 Next steps (after this commit)
 
-- `/q` query-string parse (`Mojo::Parameters::pairs`) — not yet covered by
-  bootcheck on every route.
+- `/q` query-string parse (`Mojo::Parameters::pairs`) — **DONE, D348
+  (§12.7):** `GET /baseline11?a=3&b=4` now returns 7; `param('m')` varies
+  with m on `/json/:count`.
 - The nondeterministic `free(): invalid size` crash seen under load.
-- **Bug #1 — match-variable dynamic scoping:** save/restore the regex
-  captures (`$1`…/`$&`/`` $` ``/`$'`/`%+`) across sub/block boundaries. Hook
-  is `emitSub` (`src/codegen.cpp:10472`). Saved captures must be **cloned**,
-  because `install_match_captures` clears `perl_captures_[1..MAX]` on every
-  match.
+- **Block-scope match restore (new finding, 2026-12-27):** real perl also
+  saves/restores the match state at **every block scope exit** (bare/`if`/
+  `while`/`foreach`/`do`/nested blocks — probe `/tmp/opencode/probe/p_blk.pl`,
+  cases t1–t11: a match inside an `if` block does not leak to the code after
+  it; `$&`/`` $` ``/`$'`/`%+` included). D348 covers sub/eval boundaries
+  only; block-scope restore is a separate, self-consistent gap (no block
+  snapshots exist on the stack, so nothing double-restores). Candidate D349.
+- **Same-sub recursion `$1` leak (accepted divergence, D348):** perl
+  propagates the deepest same-sub recursion frame's match outward to the
+  outermost same-sub caller (probe `p_sem8.pl` P1–P3: `leaf|after[q1]|
+  after[q1]`), because perl's save-stack is per-caller-slot, not per-frame.
+  perlc's blanket per-frame snapshot confines each frame's match to itself
+  (`after[q2]`). All distinct-sub chains, mutual recursion with a
+  non-matching base, and eval/die unwinding match perl exactly. The
+  safe-recursion pattern (save `$1` to a lexical before recursing) matches.
+- Pre-existing gaps found while verifying D348, **not** part of it:
+  bare `` $` `` / `$'` reads are a lexer gap (the backtick starts a
+  backtick-command token that swallows the rest of the file — the IR shows
+  the assignment silently becoming undef and the following statements
+  vanishing; D343's tests avoid these forms for this reason); `%+` reads
+  (`%+{name}`, `keys %+`) are broken in every form; `` $` ``/`$'` inside
+  double-quoted strings print literally (interpolation gap). D348 snapshots
+  and restores all of these correctly — they are just not observable
+  through the broken read paths yet.
 
 ### 12.6 Diagnostic / environment notes
 
@@ -513,3 +535,69 @@ saturation (no drift).
   site_perl) for instrumentation; partial shadow dirs do not boot.
 - perlc hash traversal order differs from perl's (keys/values are consistent
   within each impl) — never diff key order across impls.
+
+### 12.7 D348 — match-variable dynamic scoping across sub/eval boundaries
+
+**The `/q` bug (Bug #1), root cause.** `Mojo::URL::parse` matches the
+RFC-3986 regex with the query in capture `$7`, then calls
+`$self->path($5)` → `Mojo::Path::merge` → `Mojo::Path::parse`, which runs
+`s!^/!!` / `s!/$!!` (`Mojo/Path.pm:108-109`) — **no-group matches**. Every
+match in perlc runs `install_match_captures`, which clears
+`perl_captures_[1..10]` with no save/restore, so those two no-group matches
+wiped `$7` before `$self->query($7)` read it: the query string was lost and
+`/baseline11?a=3&b=4` returned 0 instead of 7. Real perl's `$1`…/`$&`/`` $` ``/
+`$'`/`%+` are **dynamically scoped** — a sub call saves them at entry and
+restores them at exit (probes `p_sem.pl`…`p_sem8.pl`, real perl 5.44).
+
+**Fix.** A per-thread match-state snapshot stack, saved at sub entry and
+restored to the entry depth before every return:
+
+- `src/runtime.c`: `MatchSnap` (deep clone of `perl_captures_[1..MAX]`,
+  `perl_plus_hash`, and the `s_dollar_amp/pre/post` structs with strdup'd
+  `sval`s — the raw buffers are `free()`d by the next match, so a shallow
+  copy would dangle). `perl_match_save()` / `perl_match_restore_to(depth)` /
+  `perl_match_free_all()`. `restore_to` frees every snapshot above `depth`,
+  applies the one at `depth` (MOVING ownership into the live slots), and
+  consumes it — this keeps the stack disciplined across nesting and makes a
+  die's unwinding cheap.
+- `src/codegen.cpp`: `instrumentMatchSaveRestore()` — an i32 alloca holding
+  the save depth, the `perl_match_save` call after the entry block's leading
+  allocas (the `instrumentRecursion` position), and a `perl_match_restore_to`
+  before **every** `ReturnInst` (the post-process shape covers explicit
+  returns, the implicit last-expr return, and blocks LLVM creates later).
+  Wired into all three sub-body emission paths: `emitSub`,
+  `emitSubAiVariant` (`_ai`), and the `NK::AnonSub` inline emitter. Named
+  subs are called by **direct LLVM call**, so runtime-dispatch hooks would
+  not fire — the instrumentation has to live inside each sub function.
+- **die:** a die skips every sub frame's restore, so `perl_eval_push`
+  records the snapshot depth per eval frame (`s_eval_match_depth`) and
+  `perl_die` unwinds to it before `cleanup_unwind_to` — a caught die leaves
+  the caller's captures intact, exactly like perl (probes D1–D4: caught die,
+  nested eval, deep chain, `$&`). `perl_eval_pop` consumes the snapshot on
+  normal exit; `perl_exit_unwind` frees the stack.
+- **Gated:** codegen emits the calls only when `scanMatchGlobalUse` found a
+  match global (`$1..%+`/`$&`/`` $` ``/`$'`) somewhere in the program, and
+  the runtime eval paths gate on the same flags — programs that never read a
+  match global emit nothing and pay nothing.
+
+**Verification.** `bootcheck.sh` 4/4; the `/q` route: `?a=3&b=4`→7,
+`?x=10`→10, `?z=-2&y=5`→3, POST `-d 5 ?a=1&b=2`→8; `/json/:count`
+`param('m')` scales with m (m=2→59.94, m=5→149.85, m=9→269.73). Probe suite
+`p_sem5` (the Mojo URL shape) and `p_sem7` (3-level + mutual recursion)
+byte-match; die/eval probes match. Gates: `make test-all` and `make
+test-opt2` green. Regression tests: `tests/d348_match_scope_{smoke,deep}.pl`
+— they exercise the contract the fix guarantees and deliberately EXCLUDE
+the two known divergences (§12.5: block-scope restore, same-sub recursion
+`$1` leak) and the broken read paths (bare `` $` ``/`$'`, `%+{name}`).
+
+**Leak check (verified, not a D348 issue).** `tools/leakcheck.sh` on the
+deep test reports ~970 B in 40 allocs — but a clean HEAD worktree build
+reports the SAME 973 B / 40 allocs on the same program (and identical
+counts on minimal probes with and without match globals: a no-regex
+recursive-sub program leaks 48 B in both builds). The snapshot stack adds
+zero allocations-per-program beyond the pre-existing family: `$1` clones
+made for string interpolation and unused lexicals holding owned return
+values (the D286/D287 lineage). No leak trace through
+`perl_match_save`/`perl_match_restore_to`/`match_snap_free` in either
+build. Pre-existing, out of scope here — do not bundle; the `tests/leak_*`
+gates stay green.
