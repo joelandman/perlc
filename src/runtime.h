@@ -1024,6 +1024,13 @@ void perl_local_save(PerlValue *pv);           /* save current state of *pv */
 void perl_local_restore_to(int depth);         /* restore all saved since depth */
 void perl_local_save_array(PerlArray **slot);  /* local @arr: save the slot */
 void perl_local_save_hash(PerlHash **slot);    /* local %h: save the slot */
+/* D350: `local $h{k}` / `local $a[i]` element save with a re-resolving
+   restore — the entry remembers the container and the key (or the resolved
+   index) and looks the current cell up on restore, so an in-scope element
+   assignment (which frees and replaces the cell) or delete no longer leaves
+   the save dangling. `cell` is the already-resolved lvalue cell. */
+void perl_local_save_hash_elem(PerlHash *hv, PerlValue *key, PerlValue *cell);
+void perl_local_save_array_elem(PerlArray *av, long long idx, PerlValue *cell);
 /* `local @h{KEYS} [= VALUES]` — per-element save/restore (one stack entry
    per key; missing values localize to undef). */
 void perl_local_save_hash_slice(PerlHash *hv, PerlArray *keys, PerlArray *vals);

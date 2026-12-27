@@ -496,7 +496,16 @@ saturation (no drift).
 - `/q` query-string parse (`Mojo::Parameters::pairs`) — **DONE, D348
   (§12.7):** `GET /baseline11?a=3&b=4` now returns 7; `param('m')` varies
   with m on `/json/:count`.
-- The nondeterministic `free(): invalid size` crash seen under load.
+- The nondeterministic `free(): invalid size` crash seen under load —
+  **DONE, D350 (§12.8):** element `local` (`local $h{k}` / `local $a[i]` /
+  `local @h{KEYS}`) cached the raw element cell pointer; an in-scope element
+  assignment frees and replaces the cell (`perl_hash_set_str__nolock` /
+  `perl_array_set_impl`) or `delete` removes it, so the scope-exit restore
+  read/wrote freed memory (ASan: heap-use-after-free in
+   `perl_local_restore_to`; under load: `free(): invalid size` abort, which
+   the prefork manager masked by restarting the crashed worker). The save
+   now remembers the container + key (or resolved index) and re-resolves the
+   cell on restore. 4800-request load: 0 aborts, 65/65 workers survive.
 - **Block-scope match restore (new finding, 2026-12-27):** real perl also
   saves/restores the match state at **every block scope exit** (bare/`if`/
   `while`/`foreach`/`do`/nested blocks — probe `/tmp/opencode/probe/p_blk.pl`,
@@ -601,3 +610,66 @@ values (the D286/D287 lineage). No leak trace through
 `perl_match_save`/`perl_match_restore_to`/`match_snap_free` in either
 build. Pre-existing, out of scope here — do not bundle; the `tests/leak_*`
 gates stay green.
+
+### 12.8 D350 — element `local` save/restore use-after-free (the under-load crash)
+
+**Defect.** `local $h{k}` / `local $a[i]` / `local @h{KEYS}` saved the
+element's current value through the plain `perl_local_save` path, which
+caches the raw `PerlValue*` cell pointer. But perlc element assignment
+frees and replaces the cell (`perl_hash_set_str__nolock` and
+`perl_array_set_impl` do `perl_free(e->val); e->val = perl_clone(val)`),
+and `delete` removes the entry entirely — so whenever the localized
+element was reassigned or deleted inside its own local scope, the
+scope-exit restore read/wrote freed memory. Under load this surfaced as
+the nondeterministic `free(): invalid size` abort; ASan pinpoints it as
+heap-use-after-free in `perl_local_restore_to` (read of the freed cell),
+freed by `perl_hash_set_str__nolock` during a slice-assign in
+`Mojolicious::Controller::render` — the app localizes `@h{...}` keys and
+then slice-assigns the same hash, a very common Mojo idiom. The prefork
+manager masked the crash by restarting the killed worker, which is why it
+looked like "random dropped requests under load" rather than an obvious
+abort.
+
+**Fix** (runtime.c + runtime.h + codegen.cpp). Two new local-stack entry
+types, `LOCAL_HASH_ELEM` (10) / `LOCAL_ARRAY_ELEM` (11), saved via new
+`perl_local_save_hash_elem` / `perl_local_save_array_elem`: the entry
+remembers the CONTAINER and the KEY (an owned clone; const keys route
+through `perl_alloc_string` + `perl_hash_lvalue_sv` so save and restore
+use the same resolver and `s_key_wide` stays deterministic) — or the
+container and the resolved non-negative index for arrays — and the
+restore RE-RESOLVES the current cell (`perl_hash_lvalue_sv` /
+`perl_array_lvalue`, both autoviv/pad like the save-side resolvers)
+instead of trusting a cached pointer. This also makes a deleted localized
+element restore the way perl restores it (the element comes back with
+its saved value). `local @h{KEYS}` slices now save through the same
+element path per key. Refcounted tags keep the owned-clone save mode
+(`saved2 != NULL`); everything else uses the snapshot clone
+(`local_snapshot_value`, factored out of the old save body; the LOCAL_SCALAR
+restore body is factored into `local_restore_snapshot` — pure refactor,
+scalar path unchanged).
+
+**Second bug caught while testing the fix.** Storing the array index in
+`ptr2` collided with the `LOCAL_SAVED_CLONE` heuristic: `local $a[1]`
+(idx 1) makes `ptr2 == (void*)1`, which the restore chain's
+`else if (e->ptr2 == LOCAL_SAVED_CLONE)` branch caught BEFORE the type
+checks, treating the `PerlArray*` as a `PerlValue*` and corrupting the
+array (the array silently went empty — count 0 after the scope). Fixed by
+checking the two element TYPES before that ptr2-keyed heuristic; the
+heuristic now only sees genuine LOCAL_SCALAR-clone entries.
+
+**Verification.** Probe `p_d350.pl` (10 shapes: hash elem replaced, hash
+slice, array elem, array elem + push, closure value, delete-in-scope,
+die/eval unwind, nested locals, negative index, ref value) — pre-fix it
+aborted `free(): invalid size`; post-fix it byte-matches perl and is
+ASan-clean (0 AddressSanitizer errors). Mojo app: `bootcheck.sh` 4/4;
+`load.sh 16 300` = 4800 requests, 0 worker failures, 0 abort markers in
+the app log, all 65 workers survived, post-load responses correct.
+Existing element-local tests (`d41_local_elem*`, `d49_sig_warn`,
+`ctr_pin_scope_deep`, `local_loop_exit_deep`) still byte-match. Gates:
+`make test-all` 1043/1043 PASS (incl. the two new tests) and
+`make test-opt2` green. Regression tests:
+`tests/d350_local_elem_{smoke,deep}.pl` — replacement in scope, slice
+assign, delete-in-scope restore, closure/refcounted values, nested
+scopes, die/eval unwind, negative index, deref forms (`local $ref->{k}` /
+`local $ref->[i]`), bare element local, multiple element locals in one
+scope, sub boundary, key captured at local time.

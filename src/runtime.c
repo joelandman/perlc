@@ -590,6 +590,22 @@ static SharedMutex *get_or_install_mutex(PerlValue *pv) {
                             is the storage — there is no backing PerlHash,
                             D160). ptr2 = key name (owned), saved2 = prior
                             value (owned, NULL when the var was unset). */
+#define LOCAL_HASH_ELEM 10  /* D350: `local $h{k}` / `local @h{KEYS}` element.
+                            An in-scope assignment frees and replaces the
+                            element's cell (perl_hash_set_str__nolock) and a
+                            delete removes it, so the raw cell pointer a plain
+                            LOCAL_SCALAR save caches dangles — the scope-exit
+                            restore then reads/writes freed memory (the
+                            free(): invalid size abort seen under load in the
+                            compiled Mojo app). The entry remembers the
+                            CONTAINER and the KEY instead and re-resolves the
+                            current cell on restore: ptr = PerlHash*,
+                            ptr2 = key PerlValue* (owned clone, freed on
+                            restore), value in saved (plain) or saved2 (rc
+                            clone, saved2 != NULL is the mode marker). */
+#define LOCAL_ARRAY_ELEM 11 /* D350: `local $a[i]` element — same re-resolution;
+                            ptr = PerlArray*, ptr2 = the resolved (non-negative)
+                            index as (void*)(intptr_t). */
 typedef struct {
     int type;
     PerlValue *ptr;   /* LOCAL_SCALAR: target PerlValue* */
@@ -610,23 +626,23 @@ static int local_rc_tag(int tag) {
 }
 #define LOCAL_SAVED_CLONE ((void *)1)
 
-void perl_local_save(PerlValue *pv) {
-    if (s_local_depth >= LOCAL_STACK_MAX) return;
-    /* A refcounted value is saved as a real clone (its own reference):
-       the struct snapshot below shared the payload without a count, so
-       the in-scope assignment freed it (`local $SIG{__WARN__} = sub {}`
-       over an existing handler restored a freed closure). */
+/* Deep-save pv's value into entry e (already placed at
+   s_local_stack[s_local_depth]; type/ptr/ptr2 are the caller's). A
+   refcounted value is saved as a real clone (its own reference): the struct
+   snapshot below shared the payload without a count, so the in-scope
+   assignment freed it (`local $SIG{__WARN__} = sub {}` over an existing
+   handler restored a freed closure). Every other tag gets a struct snapshot
+   in `saved` with its payloads deep-copied. saved2 != NULL marks the clone
+   mode (D350: the element entries have no ptr2 marker to spare, so they use
+   saved2 itself as the mode marker). Factored out of perl_local_save for
+   D350's re-resolving element entries. */
+static void local_snapshot_value(LocalEntry *e, PerlValue *pv) {
     if (local_rc_tag(pv->tag)) {
-        LocalEntry *e = &s_local_stack[s_local_depth];
-        e->type = LOCAL_SCALAR;
-        e->ptr = pv;
-        e->ptr2 = LOCAL_SAVED_CLONE;
         e->saved2 = perl_clone(pv);
         memset(&e->saved, 0, sizeof e->saved);
-        s_local_depth++;
         return;
     }
-    s_local_stack[s_local_depth].ptr2 = NULL;
+    e->saved2 = NULL;
     /* D208 (2026-11-07): rows WITH a backing now register the saved copy as
        a real share (its own registry node + refcount) — this fixes a
        pre-D207-era leak/UAF: perl_local_save never shared a FLAT row, so
@@ -634,13 +650,10 @@ void perl_local_save(PerlValue *pv) {
        refcount 0 and free it while the saved copy still pointed at the
        memory. Empty rows / FLOAT_PAIRs have no backing share to take and
        stay plain value snapshots (pair-alias divergence predates D208). */
-    s_local_stack[s_local_depth].type  = LOCAL_SCALAR;
-    s_local_stack[s_local_depth].ptr   = pv;
-    s_local_stack[s_local_depth].saved = *pv;
-    if (s_local_stack[s_local_depth].saved.tag == PERL_FLAT_ARRAY &&
-        s_local_stack[s_local_depth].saved.pval) {
-        flat_share((double *)s_local_stack[s_local_depth].saved.pval);
-        flat_register(&s_local_stack[s_local_depth].saved);
+    e->saved = *pv;
+    if (e->saved.tag == PERL_FLAT_ARRAY && e->saved.pval) {
+        flat_share((double *)e->saved.pval);
+        flat_register(&e->saved);
     }
     /* deep-copy string/blessed_class so the saved value is independent */
     if (pv->tag == PERL_STRING && pv->sval) {
@@ -650,11 +663,83 @@ void perl_local_save(PerlValue *pv) {
         char *copy = malloc((size_t)n + 1);
         if (n > 0) memcpy(copy, pv->sval, (size_t)n);
         copy[n] = '\0';
-        s_local_stack[s_local_depth].saved.sval = copy;
+        e->saved.sval = copy;
     }
     if (pv->blessed_class)
-        s_local_stack[s_local_depth].saved.blessed_class = strdup(pv->blessed_class);
+        e->saved.blessed_class = strdup(pv->blessed_class);
+}
+
+void perl_local_save(PerlValue *pv) {
+    if (s_local_depth >= LOCAL_STACK_MAX) return;
+    LocalEntry *e = &s_local_stack[s_local_depth];
+    e->type = LOCAL_SCALAR;
+    e->ptr  = pv;
+    e->ptr2 = local_rc_tag(pv->tag) ? LOCAL_SAVED_CLONE : NULL;
+    local_snapshot_value(e, pv);
     s_local_depth++;
+}
+
+/* D350: `local $h{k}` / `local @h{KEYS}` element save with a re-resolving
+   restore (see LOCAL_HASH_ELEM). `cell` is the already-resolved lvalue cell
+   (its value is saved here, then the caller assigns the local value into
+   it); `key` is cloned — the caller keeps its own reference. The container
+   itself is kept alive for refcounted containers by the caller's
+   perl_local_hold_hash entry (D294), pushed before this one, so the
+   restore order is value-first, share-drop-second. */
+void perl_local_save_hash_elem(PerlHash *hv, PerlValue *key, PerlValue *cell) {
+    if (!hv || !key || !cell) return;
+    if (s_local_depth >= LOCAL_STACK_MAX) return;
+    LocalEntry *e = &s_local_stack[s_local_depth];
+    e->type = LOCAL_HASH_ELEM;
+    e->ptr  = (PerlValue *)hv;
+    e->ptr2 = perl_clone(key);   /* owned; freed on restore */
+    local_snapshot_value(e, cell);
+    s_local_depth++;
+}
+
+/* D350: `local $a[i]` element save. The index is resolved here exactly as
+   perl_array_lvalue resolves it (negative counts from the end), so the
+   restore re-resolves the same position even if @a grew or shrank during
+   the local scope. */
+void perl_local_save_array_elem(PerlArray *av, long long idx, PerlValue *cell) {
+    if (!av || !cell) return;
+    if (idx < 0) idx += av->len;
+    if (s_local_depth >= LOCAL_STACK_MAX) return;
+    LocalEntry *e = &s_local_stack[s_local_depth];
+    e->type = LOCAL_ARRAY_ELEM;
+    e->ptr  = (PerlValue *)av;
+    e->ptr2 = (void *)(intptr_t)idx;
+    local_snapshot_value(e, cell);
+    s_local_depth++;
+}
+
+/* D350: restore a snapshotted value into a cell — the plain LOCAL_SCALAR
+   body, factored out so the re-resolving element entries (which look the
+   cell up through the container on restore, D350) share it. `saved` owns
+   its payloads (strdup'd string / flat share); ownership transfers to the
+   cell. */
+static void local_restore_snapshot(PerlValue *cell, PerlValue *saved) {
+    /* a refcounted in-scope value gives its reference back */
+    if (local_rc_tag(cell->tag) && !(cell->flags & PV_FLAG_TIED)) {
+        PerlValue undef_v = { .tag = PERL_UNDEF };
+        perl_assign(cell, &undef_v);
+    }
+    /* free any existing string/blessed_class in the target */
+    if ((cell->tag == PERL_STRING) && cell->sval) free(cell->sval);
+    if ((cell->tag == PERL_FLAT_ARRAY) && cell->pval)
+        flat_release_pv(cell);   /* D208: the during-scope value's share dies */
+    if (cell->blessed_class) free(cell->blessed_class);
+    /* D208: if the saved copy was flipped (REF now — another sharer
+       boxed the row during the local scope) it holds an av ref and
+       the copy restores a normal REF value. If it is still FLAT its
+       share + registry node transfer to the cell: drop the saved
+       object's node (NOT its count — the share lives on) and
+       re-register the cell as the share's owner. */
+    if (saved->tag == PERL_FLAT_ARRAY && saved->pval)
+        flat_unregister_node_only((FlatHeader *)saved->pval - 1, saved);
+    *cell = *saved;  /* restore saved value */
+    if (cell->tag == PERL_FLAT_ARRAY && cell->pval)
+        flat_register(cell);
 }
 
 void perl_local_restore_to(int depth) {
@@ -703,32 +788,52 @@ void perl_local_restore_to(int depth) {
             PerlHash *cur   = *slot;
             *slot = (PerlHash *)e->saved2;
             if (cur != e->saved2) perl_hash_free(cur);
+        } else if (e->type == LOCAL_HASH_ELEM) {
+            /* D350: re-resolve the key's CURRENT cell. An in-scope assignment
+               freed and replaced the saved cell, and a delete removed it —
+               either way the cached pointer is gone — but the key itself is
+               not, and perl restores a deleted localized element (probe t6),
+               so re-resolution also fixes the delete case. perl_hash_lvalue_sv
+               autovivifies a missing key, matching the save-side resolver.
+               Checked by TYPE before the ptr2==LOCAL_SAVED_CLONE heuristic
+               below: that heuristic keys off ptr2, which for these entries
+               holds the key / index, not the clone marker. */
+            PerlHash  *hv  = (PerlHash *)e->ptr;
+            PerlValue *key = (PerlValue *)e->ptr2;
+            PerlValue *cell = (hv && key) ? perl_hash_lvalue_sv(hv, key) : NULL;
+            if (cell) {
+                if (e->saved2) {   /* refcounted tag: owned clone (D350 mode) */
+                    perl_assign(cell, (PerlValue *)e->saved2);
+                    perl_free((PerlValue *)e->saved2);
+                    e->saved2 = NULL;
+                } else {
+                    local_restore_snapshot(cell, &e->saved);
+                }
+            }
+            if (key) perl_free(key);
+            e->ptr2 = NULL;
+        } else if (e->type == LOCAL_ARRAY_ELEM) {
+            /* D350: same re-resolution for `local $a[i]`; the index was
+               resolved (non-negative) at save time, and perl_array_lvalue
+               pads a shrunken array back out to it. */
+            PerlArray *av   = (PerlArray *)e->ptr;
+            long long  idx  = (long long)(intptr_t)e->ptr2;
+            PerlValue *cell = av ? perl_array_lvalue(av, idx) : NULL;
+            if (cell) {
+                if (e->saved2) {
+                    perl_assign(cell, (PerlValue *)e->saved2);
+                    perl_free((PerlValue *)e->saved2);
+                    e->saved2 = NULL;
+                } else {
+                    local_restore_snapshot(cell, &e->saved);
+                }
+            }
         } else if (e->ptr2 == LOCAL_SAVED_CLONE) { /* LOCAL_SCALAR, clone */
             perl_assign(e->ptr, (PerlValue *)e->saved2);
             perl_free((PerlValue *)e->saved2);
             e->saved2 = NULL;
         } else { /* LOCAL_SCALAR */
-            /* a refcounted in-scope value gives its reference back */
-            if (local_rc_tag(e->ptr->tag) && !(e->ptr->flags & PV_FLAG_TIED)) {
-                PerlValue undef_v = { .tag = PERL_UNDEF };
-                perl_assign(e->ptr, &undef_v);
-            }
-            /* free any existing string/blessed_class in the target */
-            if ((e->ptr->tag == PERL_STRING) && e->ptr->sval) free(e->ptr->sval);
-            if ((e->ptr->tag == PERL_FLAT_ARRAY) && e->ptr->pval)
-                flat_release_pv(e->ptr);   /* D208: the during-scope value's share dies */
-            if (e->ptr->blessed_class) free(e->ptr->blessed_class);
-            /* D208: if the saved copy was flipped (REF now — another sharer
-               boxed the row during the local scope) it holds an av ref and
-               the copy restores a normal REF value. If it is still FLAT its
-               share + registry node transfer to the cell: drop the saved
-               object's node (NOT its count — the share lives on) and
-               re-register the cell as the share's owner. */
-            if (e->saved.tag == PERL_FLAT_ARRAY && e->saved.pval)
-                flat_unregister_node_only((FlatHeader *)e->saved.pval - 1, &e->saved);
-            *e->ptr = e->saved;  /* restore saved value */
-            if (e->ptr->tag == PERL_FLAT_ARRAY && e->ptr->pval)
-                flat_register(e->ptr);
+            local_restore_snapshot(e->ptr, &e->saved);
         }
     }
     /* If the stack overflowed (s_local_depth was capped at LOCAL_STACK_MAX),
@@ -763,8 +868,10 @@ void perl_local_save_hash(PerlHash **slot) {
 }
 
 /* `local @h{KEYS} [= VALUES]` / `local @{$r}{KEYS} [= VALUES]` — per-element
-   save/restore through the ordinary local stack (one LOCAL_SCALAR entry per
-   key, restored by perl_local_restore_to). Each key's cell is resolved
+   save/restore through the ordinary local stack (one LOCAL_HASH_ELEM entry
+   per key, D350: re-resolving — restored by perl_local_restore_to looking
+   the key's current cell up through the hash, so an in-scope slice assign
+   or delete no longer leaves the save dangling). Each key's cell is resolved
    through perl_hash_lvalue_sv (autovivifying, D41-identical); a missing
    value element localizes to undef, matching real perl (`local @h{qw(a b)}
    = (9)` leaves b undef). Found via Mojolicious/Routes/Match.pm and
@@ -774,7 +881,7 @@ void perl_local_save_hash_slice(PerlHash *hv, PerlArray *keys, PerlArray *vals) 
     for (long long i = 0; i < keys->len; i++) {
         PerlValue *cell = perl_hash_lvalue_sv(hv, keys->elems[i]);
         if (!cell) continue;
-        perl_local_save(cell);
+        perl_local_save_hash_elem(hv, keys->elems[i], cell);
         const PerlValue *v = (vals && i < vals->len) ? vals->elems[i] : NULL;
         if (v) perl_assign(cell, v);
         else {

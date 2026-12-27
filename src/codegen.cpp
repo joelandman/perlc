@@ -1564,6 +1564,8 @@ void CodeGen::declareRuntime() {
     RT("perl_local_save_array", voidTy, PointerType::getUnqual(ctx_));
     RT("perl_local_save_hash",  voidTy, PointerType::getUnqual(ctx_));
     RT("perl_local_save_hash_slice", voidTy, av, av, av);  /* local @h{KEYS} */
+    RT("perl_local_save_hash_elem",  voidTy, av, pv, pv);  /* D350: local $h{k} re-resolving save */
+    RT("perl_local_save_array_elem", voidTy, av, i64, pv); /* D350: local $a[i] re-resolving save */
     RT("perl_local_save_env",         voidTy, pv, pv);     /* local $ENV{K} */
     RT("perl_local_save_env_slice",   voidTy, av, av);     /* local @ENV{K} */
     RT("perl_get_autoload_name", pv);
@@ -17408,6 +17410,14 @@ void CodeGen::emitStmtInner(const Node &n) {
         /* save current value, optionally assign new one.
            D41: also local $h{key} / local $arr[idx] via element lvalues. */
         Value *pv = nullptr;
+        /* D350: element locals save through perl_local_save_hash_elem /
+           _array_elem, which remember the container and the key (or the
+           resolved index) and re-resolve the cell on restore — the raw cell
+           pointer a plain perl_local_save caches dangles when an in-scope
+           assignment frees and replaces the element (perl_hash_set_str__nolock)
+           or a delete removes it. The tail below dispatches on these. */
+        Value *elemHv = nullptr, *elemKey = nullptr;
+        Value *elemAv = nullptr, *elemIdx = nullptr;
         /* D160: `local $ENV{KEY} = VAL` used to be a complete, silent
            no-op — %ENV has no real backing PerlHash under lookupHash()
            at all (it's accessible only through perl_env_get/
@@ -17452,19 +17462,27 @@ void CodeGen::emitStmtInner(const Node &n) {
             Value *hv = lookupHash(n.name);
             if (!hv) break;
             callRT("perl_local_hold_hash", {hv});   /* D294: alive until restore */
+            /* D350: resolve through the sv path and keep the key as a
+               PerlValue* — the save entry re-resolves the key on restore,
+               and perl_hash_lvalue_sv is the deterministic resolver (it sets
+               s_key_wide from the key value; the str path reads whatever a
+               previous operation left there). A const key is wrapped with
+               perl_alloc_string so both ends use the same resolver. The key
+               temp is freed in the tail, after the save clones it. */
+            Value *key;
             if (Value *kp = constKeyPtr(*n.right, builder_))
-                pv = callRT("perl_hash_lvalue_str", {hv, kp});
-            else {
-                Value *key = emitExpr(*n.right);
-                pv = callRT("perl_hash_lvalue_sv", {hv, key});
-                freeIfOwned(key);
-            }
+                key = callRT("perl_alloc_string", {kp});
+            else
+                key = emitExpr(*n.right);
+            pv = callRT("perl_hash_lvalue_sv", {hv, key});
+            elemHv = hv; elemKey = key;
         } else if (n.sval == "array_elem" && n.right) {
             Value *av = lookupArray(n.name);
             if (!av) break;
             callRT("perl_local_hold_array", {av});   /* D294 */
             Value *idx = emitIdx(*n.right);
             pv = callRT("perl_array_lvalue_loc", {av, idx, srcFileGV(), ConstantInt::get(Type::getInt32Ty(ctx_), n.line)});
+            elemAv = av; elemIdx = idx;   /* D350: re-resolving save */
         } else if (n.sval == "hash_elem_deref" && n.right && n.cond) {
             /* D169: local $ref->{key} = val; — single-level deref form,
                same lvalue shape as the named-hash "hash_elem" case just
@@ -17474,13 +17492,13 @@ void CodeGen::emitStmtInner(const Node &n) {
             Value *hv = callRT("perl_deref_hash", {refVal});
             freeDerefSource(refVal);
             callRT("perl_local_hold_hash", {hv});   /* D294 */
+            Value *key;   /* D350: sv resolve + kept key, as hash_elem above */
             if (Value *kp = constKeyPtr(*n.right, builder_))
-                pv = callRT("perl_hash_lvalue_str", {hv, kp});
-            else {
-                Value *key = emitExpr(*n.right);
-                pv = callRT("perl_hash_lvalue_sv", {hv, key});
-                freeIfOwned(key);
-            }
+                key = callRT("perl_alloc_string", {kp});
+            else
+                key = emitExpr(*n.right);
+            pv = callRT("perl_hash_lvalue_sv", {hv, key});
+            elemHv = hv; elemKey = key;
         } else if (n.sval == "array_elem_deref" && n.right && n.cond) {
             Value *refVal = emitExpr(*n.cond);
             Value *av = callRT("perl_deref_array", {refVal});
@@ -17488,6 +17506,7 @@ void CodeGen::emitStmtInner(const Node &n) {
             callRT("perl_local_hold_array", {av});   /* D294 */
             Value *idx = emitIdx(*n.right);
             pv = callRT("perl_array_lvalue_loc", {av, idx, srcFileGV(), ConstantInt::get(Type::getInt32Ty(ctx_), n.line)});
+            elemAv = av; elemIdx = idx;   /* D350: re-resolving save */
         } else if (n.name == "/")   pv = callRT("perl_get_input_sep",    {});
         else if (n.name == "!") pv = callRT("perl_get_dollar_bang",{});
         else if (n.name == ".") pv = callRT("perl_get_dollar_dot",  {});
@@ -17541,7 +17560,14 @@ void CodeGen::emitStmtInner(const Node &n) {
             pv = builder_.CreateLoad(perlPtrTy_, slot);
         }
         if (!pv) break;
-        callRT("perl_local_save", {pv});
+        if (elemHv) {   /* D350: re-resolving element save (container+key) */
+            callRT("perl_local_save_hash_elem", {elemHv, elemKey, pv});
+            freeIfOwned(elemKey);   /* the entry cloned it; the temp dies here */
+        } else if (elemAv) {
+            callRT("perl_local_save_array_elem", {elemAv, elemIdx, pv});
+        } else {
+            callRT("perl_local_save", {pv});
+        }
         if (n.left) {
             Value *rhs = emitExpr(*n.left);
             callRT("perl_assign", {pv, rhs});
