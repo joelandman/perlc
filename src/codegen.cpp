@@ -20036,7 +20036,19 @@ Value *CodeGen::emitExpr(const Node &n) {
             if (n.left->left) {   /* #11: `@{$r}[0, 2] = ...` / `@$r[1] = ...` */
                 const Node *refNode = n.left->left.get();
                 if (refNode->kind == NK::DerefArray && refNode->left) refNode = refNode->left.get();
-                av = callRT("perl_deref_array", {emitExpr(*refNode)});
+                /* D353: autovivify the base over the FULL chain (array slice ->
+                   ARRAY container).  This path had NO autovivification at all —
+                   a plain perl_deref_array(emitExpr(base)) handed back a
+                   throwaway for undef, so `@{$o->{x}}[0,1] = (1,2)` over an undef
+                   `$o->{x}`, a multi-level `@{$q->{c}{d}}[0] = 5`, or an undef
+                   ScalarVar `@{$p}[0] = 9` all wrote into a temp that was
+                   dropped; perl autovivifies the base (and the scalar itself).
+                   emitSliceWriteAutoviv(wantHash=false) walks the chain; the
+                   fallback below is the pre-D353 plain deref, for root shapes it
+                   does not autovivify. */
+                av = emitSliceWriteAutoviv(*refNode, /*wantHash=*/false);
+                if (!av)
+                    av = callRT("perl_deref_array", {emitExpr(*refNode)});
             } else {
                 av = lookupArray(n.left->name);
             }
@@ -20068,20 +20080,22 @@ Value *CodeGen::emitExpr(const Node &n) {
                    (TAP::Parser::Result's token copy assigned nothing) */
                 const Node *refNode = n.left->left.get();
                 if (refNode->kind == NK::DerefHash && refNode->left) refNode = refNode->left.get();
-                /* D346b: an undefined base element (or a scalar var holding
-                   undef) autovivifies a hash into it, as real perl does and as
-                   `%{$h{k}}` / `@{$h{k}}` = LIST already do (D299h). The old
-                   perl_deref_hash(emitExpr(base)) handed back a throwaway hash
-                   for undef, so the slice wrote into a temp that was dropped —
-                   Mojo::Util::_stash's `@{$object->{$name}}{keys} = values`
-                   assigned nothing and every later stash read came back empty. */
-                NK lk = refNode->kind;
-                if (lk == NK::HashElem || lk == NK::ArrayElem || lk == NK::ArrowDeref ||
-                    lk == NK::ScalarVar || lk == NK::DerefScalar) {
-                    if (Value *slot = emitLValue(*refNode))
-                        hv = callRT("perl_cell_autoviv_hash",
-                                    {builder_.CreateLoad(perlPtrTy_, slot, "hsl.cell")});
-                }
+                /* D346b/D353: autovivify the base over its FULL chain — an undef
+                   `$o->{x}`, or an undef intermediate of `$q->{c}{d}`, becomes
+                   the container the slice writes into, as real perl does (and as
+                   `%{$h{k}}` / `@{$h{k}}` = LIST already do, D299h).  D346b's old
+                   emitLValue + perl_cell_autoviv_hash idiom autovivified only the
+                   FINAL level: emitLValue on a multi-level ArrowDeref chain reads
+                   its intermediates via emitExpr, so an undef intermediate
+                   dereffed to a throwaway and `@{$q->{c}{d}}{k} = 1` wrote into a
+                   temp that was dropped.  emitSliceWriteAutoviv walks the whole
+                   chain (container roots) and autovivifies the scalar itself
+                   (ScalarVar/DerefScalar roots, which emitAutovivContainer's base
+                   case would not).  The pre-D346b plain
+                   perl_deref_hash(emitExpr(base)) throwaway-for-undef no-op that
+                   broke Mojo::Util::_stash is gone; the fallback below only runs
+                   for root shapes emitSliceWriteAutoviv does not autovivify. */
+                hv = emitSliceWriteAutoviv(*refNode, /*wantHash=*/true);
                 if (!hv) {
                     Value *ref = emitExpr(*refNode);
                     hv = callRT("perl_deref_hash", {ref});
@@ -24036,6 +24050,34 @@ Value *CodeGen::emitAutovivContainerRO(const Node &node, bool wantHash) {
     Value *result = callRT(wantHash ? "perl_deref_hash" : "perl_deref_array", {base});
     freeIfOwned(base);
     return result;
+}
+
+/* D353: autovivify a SLICE-WRITE base (`@{BASE}{k} = ...` / `@{BASE}[i] = ...`).
+   `refNode` is the base with its Deref wrapper already unwrapped by the caller;
+   `wantHash` picks the container kind (hash slice -> HASH, array slice -> ARRAY).
+   Container roots (HashElem/ArrayElem/ArrowDeref) go through emitAutovivContainerRO
+   — the FULL-chain, NON-DESTRUCTIVE walker (D352): a defined non-ref base is left
+   intact, matching D346b's perl_cell_autoviv_hash and the read path.  The old idiom
+   (emitLValue + perl_cell_autoviv_hash)
+   resolved only the FINAL level: emitLValue on a multi-level ArrowDeref chain
+   reads its intermediates via emitExpr, so an undef intermediate dereffed to a
+   throwaway and `@{$q->{c}{d}}{k} = 1` wrote into a temp that was dropped (perl
+   autovivifies every level).  ScalarVar/DerefScalar roots keep the cell-based
+   helper, which autovivifies the SCALAR itself — emitAutovivContainer's base
+   case is an ordinary deref (the documented D50 gap) and would NOT turn an undef
+   `$p` into a container, but perl does for `@{$p}{k} = ...` / `@{$p}[i] = ...`.
+   Returns the container (a PerlHash or PerlArray pointer) or nullptr when the root is not a
+   shape this autovivifies (the caller then falls back to a plain deref read). */
+Value *CodeGen::emitSliceWriteAutoviv(const Node &refNode, bool wantHash) {
+    NK lk = refNode.kind;
+    if (lk == NK::HashElem || lk == NK::ArrayElem || lk == NK::ArrowDeref)
+        return emitAutovivContainerRO(refNode, wantHash);
+    if (lk == NK::ScalarVar || lk == NK::DerefScalar) {
+        if (Value *slot = emitLValue(refNode))
+            return callRT(wantHash ? "perl_cell_autoviv_hash" : "perl_cell_autoviv_array",
+                          {builder_.CreateLoad(perlPtrTy_, slot, "swa.cell")});
+    }
+    return nullptr;
 }
 
 /* D50: emit code for `$ref->[i] = val` or `$ref->{k} = val` where the

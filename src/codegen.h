@@ -879,6 +879,11 @@ private:
         (perl dies on a slice through a non-ref; perlc stays lenient without
         destroying data).  See the definition for the cell-based mechanism. */
      llvm::Value *emitAutovivContainerRO(const Node &node, bool wantHash);
+     /* D353: autovivify a slice-WRITE base over the full chain (container roots
+        via emitAutovivContainer; ScalarVar/DerefScalar roots via the cell helper,
+        which autovivifies the scalar itself).  wantHash: hash slice -> HASH,
+        array slice -> ARRAY.  nullptr when the root is not autovivifiable. */
+     llvm::Value *emitSliceWriteAutoviv(const Node &refNode, bool wantHash);
      /* D50: emit `$ref->[i] = val` or `$ref->{k} = val` for scalar-ref-rooted
         chains with at least one array-index level.  Uses _from_scalar helpers
         that safely handle FLAT_ARRAY/FLOAT_PAIR.  `targetIsHash` says whether
