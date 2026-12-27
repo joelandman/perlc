@@ -488,10 +488,58 @@ saturation (no drift).
    already-encoded buffers as source and would double-encode. Not a Mojo
    shape (`\x0d\x0a` was never affected), but a genuine correctness bug for
    binary strings.
-2. **Read-direction slice autovivification.** `@{$o->{x}}{qw(a b)}` over an
-   undef base: real perl autovivifies `$o->{x}` (a later `exists` is true);
-   perlc does not. D346b fixed only the **write** direction.
-3. Pre-existing survey gaps still open (see CLAUDE.md / earlier notes):
+2. ~~**Read-direction slice autovivification.**~~ — **DONE, D352 (§12.10):**
+   `@{$o->{x}}{qw(a b)}` over an undef base now autovivifies `$o->{x}` (a
+   later `exists` is true; the slice keys themselves are not), two levels
+   deep autovivify both, an array slice autovivifies into an ARRAY, and the
+   `foreach`/`map`/`grep` iteration contexts autovivify too. D346b had fixed
+   only the one-level **write** direction.
+3. **Two-level slice WRITE** (found while fixing D352). `@{$q->{c}{d}}{qw(k)}
+   = (1)` over an undef base: real perl autovivifies BOTH `$q->{c}` and
+   `$q->{c}{d}` and fills the slice; perlc resolves the base through the
+   D346b idiom (`emitLValue` + `perl_cell_autoviv_hash`), which autovivifies
+   only the FINAL element and assumes every outer level is already defined —
+   the write lands in a throwaway container (`exists $q->{c}` stays false,
+   the value is lost). One-level writes (D346b's shape) work. The fix is the
+   D352 machinery (`emitAutovivContainer`) applied to the lvalue-slice path,
+   EXCEPT a ScalarVar/DerefScalar root must keep the old
+   `perl_cell_autoviv_hash`-on-the-scalar's-cell behavior (perl autovivifies
+   the scalar itself there; `emitAutovivContainer`'s base case is an ordinary
+   deref — the documented D50 gap).
+4. **Slice string interpolation** (found while fixing D352, confirmed
+   pre-existing at HEAD). Inside a double-quoted string, `@{$s->{st}}{qw(m n)}`
+   (deref-form hash slice with a `qw` key list) interpolates as EMPTY in
+   perlc vs the slice's values in perl (`"[@{$s->{st}}{qw(m n)}]"` → perl
+   `[1 2]`, perlc `[]`). The named-hash form `@h{qw(m n)}` works in perlc
+   (and perl rejects the bareword-key form `@h{m,n}` inside a string
+   outright — "Search pattern not terminated"). This is the interpolation
+   scanner's domain, not the slice-base code D352 touched.
+5. **Scalar-context anon-array slice** (found while characterizing D352's
+    boundaries, confirmed pre-existing — HEAD identical). `scalar(@{[5,6]}[1])`
+    gives perlc `2` vs perl `6` (the list-context forms `@{[5,6]}[1]` and
+    `@{[5,6]}[0,1]` are correct). Anon/temporary slice bases are deliberately
+    NOT autovivified by D352 (they have no slot; `isSliceAutovivRoot` keeps
+    them on the plain read path), so this is a separate scalar-context slice
+    value bug, not an autoviv one. Related parse observation from the same
+    probe: `scalar(@na[1])` (a NAMED slice inside `scalar(...)`) is a hard
+    "expected ) but got '['" parse error — parser domain, pre-existing.
+6. ~~**Slice read through a DEFINED NON-REF base replaces it**~~ — **DONE,
+   fixed alongside D352 (§12.10).** `@{$o{x}}{qw(k)}` when `$o{x}` holds a
+   plain scalar: real perl **dies** ("Not a HASH reference"); HEAD's read path
+   left the value intact (throwaway deref); D352's first cut REPLACED it with
+   `HASH(0x...)` (the write-path autoviv semantics). The shipped fix routes
+   every slice base through a new read-only chain walker
+   `emitAutovivContainerRO`, which resolves each level's lvalue cell and
+   autovivifies it with `perl_cell_autoviv_hash`/`_array` — those autovivify
+   an UNDEF cell and hand back a THROWAWAY (never replacing) for any other
+   defined non-ref value. So undef bases still autovivify (the D352 item) and
+   non-ref bases survive intact. Test: `d352_slice_autoviv_read_deep.pl`
+   case 10 (perl dies in the eval, perlc is lenient, both leave the value —
+   only the base's survival is observed, since the slice result itself
+   diverges under perl's pre-existing leniency). The WRITE path keeps the
+   destructive `emitAutovivContainer` (its `$h{a}{b}=val` semantics are
+   pre-existing and unchanged).
+7. Pre-existing survey gaps still open (see CLAUDE.md / earlier notes):
    `/g` over a literal string never advances `pos`; `\$_[0]{v}` mis-parsed;
    a native qualified call with `my $var = <constant>` in its arg list inside
    an inlined module → LLVM verify error; the `/nope` 404 path hangs;
@@ -728,3 +776,92 @@ d262, d308, d316, bare_q_delimiter). Gates: `make test-all` and
 `make test-opt2` green. Regression tests:
 `tests/d351_x02_marker_{smoke,deep}.pl` (bytes observed via
 `unpack("C*", ...)`, so no control characters land in the harness diff).
+
+### 12.10 D352 — read-direction slice autovivification
+
+**Defect.** `@{$o->{x}}{qw(a b)}` over an undef `$o->{x}`: real perl
+autovivifies `$o->{x}` into a HASH ref (a later `exists` is true; the slice
+KEYS themselves are not created), two levels deep autovivify both levels, an
+array slice autovivifies into an ARRAY, and the `foreach`/`map`/`grep`
+iteration contexts autovivify too. perlc resolved a slice's base as a plain
+read — `emitExpr(base)` + `perl_deref_hash`/`perl_deref_array`, which hand
+back a THROWAWAY container for undef — so the slice read from nothing and
+left no trace (`exists $o->{x}` stayed false). D346b had fixed only the
+one-level WRITE direction.
+
+**Fix** (`src/codegen.cpp`, five read sites + two helpers, no new runtime
+code). Route the slice base through `emitAutovivContainerRO(node, wantHash)` —
+a new READ-ONLY, non-destructive mirror of the existing `emitAutovivContainer`
+chain walker (the one `$h{a}{b}{c}=val` assignments use). Like it, RO autovivifies
+every missing level into the container the NEXT step needs, so a hash slice over
+`$o->{x}`, `$o->{x}{y}`, `$o->{x}{y}{z}` creates each undef level as a hash and
+an array slice creates it as an array. The difference is the leaf: RO resolves
+each level's element lvalue cell (`perl_hash_lvalue_sv` / `perl_array_lvalue`,
+which create an undef entry for a missing key) and autovivifies THAT CELL with
+`perl_cell_autoviv_hash` / `_array` — non-destructive (see below). A scalar-ref
+base stays an ordinary deref (autoviv-from-undef-SCALAR is the documented D50
+gap, unchanged). The DerefHash unwrap mirrors the lvalue-slice path. Sites:
+`emitArrayPtr`'s HashSlice (list context) and ArraySlice (list context),
+`emitExpr`'s HashSlice and ArraySlice (scalar/other context), and
+`emitSliceCells` (the D299 `$_`-aliasing path behind `foreach`/`map`/`grep`
+over a slice — `wantHash` follows the slice kind). Each keeps the old
+`emitExpr` + deref as the fallback when the base is not autovivifiable. The
+WRITE path (`$h{a}{b}=val`) keeps the destructive `emitAutovivContainer`
+unchanged.
+
+**The gate (`isSliceAutovivRoot`) is load-bearing.** `emitAutovivContainerRO`'s
+base case (inherited unchanged from `emitAutovivContainer`) frees its
+`emitExpr` base IMMEDIATELY after the deref, but the read
+path's plain branch frees `sliceRef` only AFTER the slice copied its elements.
+Routing an owned-temporary base (anon-array/hash literal, call, method call)
+through the walker therefore freed the base out from under the
+slice (`@{[9]}[0]` came back undef, and a later read of the freed value could
+hand the LLVM verifier a garbage operand — a compiler crash). So the autoviv
+walk runs ONLY for the five slot-root kinds the lvalue-slice write path
+accepts (`HashElem`/`ArrayElem`/`ArrowDeref`/`ScalarVar`/`DerefScalar` — the
+`isSliceAutovivRoot` helper); every other base keeps the plain
+`emitExpr` + deferred-free path, byte-identical to pre-D352. (Anon/temporary
+bases have no slot to autovivify into anyway, so skipping them also matches
+perl's observable behavior.) The first ungated attempt also read the
+`av`/`hv`/`ctr` locals before guaranteed assignment once the gate made the
+autoviv call conditional — they are now initialized to `nullptr` at their
+declarations. Caught by `arg_forward_deep` / `rmw_ops_deep` (both `@{[...]}[…]`
+shapes) before commit; both byte-match after the gate.
+
+**Verification.** Probes byte-match perl 5.44: one/two/three-level chains,
+hash and array slices, `foreach`/`map`/`grep` iteration, named-hash and
+named-array element bases, scalar context, the `@$r{keys}` sigil-chain form
+(base is the variable — no side effect on it), existing-base reads (missing
+keys NOT created, same container), and write-into-an-autovivified-base (the
+D346b shape, still working). Anon/temporary bases are unchanged from HEAD
+(`@{[9]}[0]`, `@{[1,2,3]}[0,1]` correct; the scalar-context anon slice
+`scalar(@{[5,6]}[1])` is a SEPARATE pre-existing bug, §12.4 item 5). All 14
+existing slice tests re-run clean (d114, d249, d346b, d73, d81,
+exporter_slice_keys, foreach_slice_alias), plus `arg_forward_deep` and
+`rmw_ops_deep`. Gates: `make test-all` and `make test-opt2` green.
+Regression tests: `tests/d352_slice_autoviv_read_{smoke,deep}.pl` — the deep
+test's case 10 pins the non-destructive behavior (a slice through a defined
+non-ref base leaves the base intact). They deliberately EXCLUDE the other
+adjacent still-open divergences found while investigating (§12.4 items 3-5:
+the two-level slice WRITE, slice string interpolation, the scalar-context anon
+slice) and the D50 undef-scalar-base gap.
+
+**Non-destructive read (the defined-non-ref edge case).** Reading a slice
+through a base that holds a DEFINED NON-REF value (`$o{x} = "abc"; @{$o{x}}{k}`)
+must not destroy that value. Perl dies ("Not a HASH reference"); HEAD's read
+path left it intact via a throwaway deref; D352's first cut REPLACED it with
+`HASH(0x...)` (the write-path `perl_hash_autoviv_hash` autoviv semantics). The
+shipped fix therefore routes every slice base through a new read-only chain
+walker `emitAutovivContainerRO` (a case-for-case mirror of
+`emitAutovivContainer`): each level resolves the element's lvalue cell
+(`perl_hash_lvalue_sv` / `perl_array_lvalue`, which create an undef entry for a
+missing key) and autovivifies THAT CELL with `perl_cell_autoviv_hash` /
+`_array` — non-destructive (hash/array ref returned as-is, UNDEF cell gets a
+fresh container stored, any other defined value gets a THROWAWAY, never
+replaced). Const keys go through `perl_alloc_string` + `perl_hash_lvalue_sv`
+(the D350 deterministic `s_key_wide` pattern). So undef bases still autovivify
+(the item) and non-ref bases survive intact. The WRITE path keeps the
+destructive `emitAutovivContainer` (its `$h{a}{b}=val` semantics are
+pre-existing, unchanged). Tied hashes are unaffected (`perl_hash_lvalue` routes
+through `tie_hv_fetch_cell`; all tie tests re-run clean). Test:
+`d352_slice_autoviv_read_deep.pl` case 10.

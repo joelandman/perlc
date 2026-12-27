@@ -3662,6 +3662,19 @@ Value *CodeGen::readlineFhArg(const Node &n) {
     return emitExpr(a);
 }
 
+/* D352: the base kinds a hash/array slice can autovivify through — the same
+   set the lvalue-slice write path accepts (emitLValue + perl_cell_autoviv_*
+   roots).  Anything else (an anonymous-array/hash literal, a call result, a
+   method call, ...) is an owned temporary whose free must stay where the
+   read path put it — AFTER the slice copied its elements — so those bases
+   keep the plain emitExpr + deref path; routing them through
+   emitAutovivContainer would free the base right after the deref and read
+   the slice elements out of freed memory (`@{[9]}[0]` came back undef). */
+static bool isSliceAutovivRoot(NK k) {
+    return k == NK::HashElem  || k == NK::ArrayElem || k == NK::ArrowDeref ||
+           k == NK::ScalarVar || k == NK::DerefScalar;
+}
+
 Value *CodeGen::emitArrayPtr(const Node &n) {
     /* LO..HI range in list context → perl_range returns PerlArray* */
     if (n.kind == NK::Range) {
@@ -4709,7 +4722,7 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         return removed;
     }
     if (n.kind == NK::ArraySlice) {
-        Value *av;
+        Value *av = nullptr;
         Value *sliceRef = nullptr;
         if (n.sval == "list" && n.left) {
             /* D249: (LIST)[i,j,k]. Evaluate the list once. Do not
@@ -4721,8 +4734,22 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
                 pushListOrScalar(av, v);
             }
         } else if (n.left) {              /* @{$aref}[...] or @$aref[...] */
-            sliceRef = emitExpr(*n.left);
-            av = callRT("perl_deref_array", {sliceRef});
+            /* D352: same read-direction base autovivification as the
+               HashSlice case below — an ARRAY slice autovivifies the base
+               chain into ARRAYs (wantHash=false); perl autovivifies every
+               undef level here too (`@{$r->{w}}[0,1]` over undef $r->{w}
+               creates it as an array ref).  A scalar-ref base stays an
+               ordinary deref (D50 gap); an owned-temporary base (literal /
+               call) keeps the plain path — see isSliceAutovivRoot. */
+            const Node *refNode = n.left.get();
+            if (refNode->kind == NK::DerefHash && refNode->left)
+                refNode = refNode->left.get();
+            if (isSliceAutovivRoot(refNode->kind))
+                av = emitAutovivContainerRO(*refNode, /*wantHash=*/false);
+            if (!av) {
+                sliceRef = emitExpr(*n.left);
+                av = callRT("perl_deref_array", {sliceRef});
+            }
         } else {
             av = lookupArray(n.name);
         }
@@ -4749,11 +4776,30 @@ Value *CodeGen::emitArrayPtr(const Node &n) {
         return res;
     }
     if (n.kind == NK::HashSlice) {
-        Value *hv;
+        Value *hv = nullptr;
         Value *sliceRef = nullptr;
         if (n.left) {              /* @{$href}{...} or @$href{...} */
-            sliceRef = emitExpr(*n.left);
-            hv = callRT("perl_deref_hash", {sliceRef});
+            /* D352: real perl autovivifies EVERY undef level of a hash
+               slice's base chain when the slice is read through it —
+               @{$o->{x}}{qw(a b)} over an undef $o->{x} creates $o->{x}
+               (a later `exists` is true; the slice KEYS themselves are
+               not), and two levels deep autovivify both.  The plain
+               emitExpr + perl_deref_hash read below hands back a
+               throwaway hash for undef and leaves no trace, so emit the
+               autovivifying chain walk instead (emitAutovivContainer:
+               each missing level becomes the container the NEXT step
+               needs; a scalar-ref base is an ordinary deref — autoviv
+               from an undef SCALAR base stays the documented D50 gap).
+               The DerefHash unwrap mirrors the lvalue-slice path below. */
+            const Node *refNode = n.left.get();
+            if (refNode->kind == NK::DerefHash && refNode->left)
+                refNode = refNode->left.get();
+            if (isSliceAutovivRoot(refNode->kind))
+                hv = emitAutovivContainerRO(*refNode, /*wantHash=*/true);
+            if (!hv) {
+                sliceRef = emitExpr(*n.left);
+                hv = callRT("perl_deref_hash", {sliceRef});
+            }
         } else {
             hv = lookupHash(n.name);
         }
@@ -14846,7 +14892,7 @@ bool CodeGen::callArgsHaveTemps(const Node &call) const {
 Value *CodeGen::emitSliceCells(const Node &n) {
     bool isHash = n.kind == NK::HashSlice;
     if (!isHash && (n.kind != NK::ArraySlice || n.sval == "list")) return nullptr;
-    Value *ctr;
+    Value *ctr = nullptr;
     if (n.left) {
         /* an owned temporary (`@{[ ... ]}[0]`) is the only owner of its
            cells: the caller takes the copying path instead (D299) */
@@ -14854,9 +14900,22 @@ Value *CodeGen::emitSliceCells(const Node &n) {
             n.left->kind == NK::Call || n.left->kind == NK::MethodCall ||
             n.left->kind == NK::CallCodeRef)
             return nullptr;
-        Value *ref = emitExpr(*n.left);
-        ctr = callRT(isHash ? "perl_deref_hash" : "perl_deref_array", {ref});
-        freeIfOwned(ref);
+        /* D352: perl autovivifies every undef level of a slice base chain
+           in ALL read contexts — iterating one (`foreach`/`map`/`grep` over
+           `@{$o->{x}}{...}`) included; the hash slice autovivifies the base
+           into a HASH, the array slice into an ARRAY (wantHash below).  The
+           plain emitExpr + deref handed back a throwaway for undef and left
+           no trace.  A scalar-ref base stays an ordinary deref (D50 gap). */
+        const Node *refNode = n.left.get();
+        if (refNode->kind == NK::DerefHash && refNode->left)
+            refNode = refNode->left.get();
+        if (isSliceAutovivRoot(refNode->kind))
+            ctr = emitAutovivContainerRO(*refNode, isHash);
+        if (!ctr) {
+            Value *ref = emitExpr(*n.left);
+            ctr = callRT(isHash ? "perl_deref_hash" : "perl_deref_array", {ref});
+            freeIfOwned(ref);
+        }
     } else {
         ctr = isHash ? lookupHash(n.name) : lookupArray(n.name);
     }
@@ -22665,8 +22724,19 @@ Value *CodeGen::emitExpr(const Node &n) {
         if (!n.name.empty()) {
             av = lookupArray(n.name);
         } else if (n.left) {
-            sliceRef = emitExpr(*n.left);
-            av = callRT("perl_deref_array", {sliceRef});
+            /* D352: read-direction base autovivification, as in the
+               emitArrayPtr ArraySlice case above (wantHash=false); an
+               owned-temporary base keeps the plain path — see
+               isSliceAutovivRoot. */
+            const Node *refNode = n.left.get();
+            if (refNode->kind == NK::DerefHash && refNode->left)
+                refNode = refNode->left.get();
+            if (isSliceAutovivRoot(refNode->kind))
+                av = emitAutovivContainerRO(*refNode, /*wantHash=*/false);
+            if (!av) {
+                sliceRef = emitExpr(*n.left);
+                av = callRT("perl_deref_array", {sliceRef});
+            }
         }
         Value *res = callRT("perl_array_new", {});
         /* D114: see the identical dispatch in emitArrayPtr's ArraySlice
@@ -22701,8 +22771,21 @@ Value *CodeGen::emitExpr(const Node &n) {
         if (!n.name.empty()) {
             hv = lookupHash(n.name);
         } else if (n.left) {
-            sliceRef = emitExpr(*n.left);
-            hv = callRT("perl_deref_hash", {sliceRef});
+            /* D352: same read-direction base autovivification as the
+               emitArrayPtr HashSlice path above — perl autovivifies every
+               undef level of the slice's base chain; emitAutovivContainer
+               walks it (DerefHash unwrap mirrors the lvalue-slice path);
+               an owned-temporary base keeps the plain path — see
+               isSliceAutovivRoot. */
+            const Node *refNode = n.left.get();
+            if (refNode->kind == NK::DerefHash && refNode->left)
+                refNode = refNode->left.get();
+            if (isSliceAutovivRoot(refNode->kind))
+                hv = emitAutovivContainerRO(*refNode, /*wantHash=*/true);
+            if (!hv) {
+                sliceRef = emitExpr(*n.left);
+                hv = callRT("perl_deref_hash", {sliceRef});
+            }
         }
         Value *res = callRT("perl_array_new", {});
         auto pushHashKey2 = [&](const Node &keyNode) {
@@ -23879,6 +23962,76 @@ Value *CodeGen::emitAutovivContainer(const Node &node, bool wantHash) {
         used elsewhere for `$ref->{k} = val` / `$ref->[i] = val` on a bare
         scalar base — NOT full autoviv-from-undef-scalar (a separate, deeper
         gap: TESTS.md D50), just a normal deref of whatever's there. */
+    Value *base = emitExpr(node);
+    Value *result = callRT(wantHash ? "perl_deref_hash" : "perl_deref_array", {base});
+    freeIfOwned(base);
+    return result;
+}
+
+/* D352: the READ-ONLY (non-destructive) counterpart of emitAutovivContainer,
+   used for every hash/array slice base.  Same chain walk and same wantHash /
+   innerWantHash recursion, but each level resolves the element's lvalue cell
+   (perl_hash_lvalue_sv / perl_array_lvalue — which CREATE an undef entry for a
+   missing key) and then autovivifies THAT CELL with perl_cell_autoviv_hash /
+   _array.  Those cell helpers are non-destructive: a hash/array ref is
+   returned as-is, an UNDEF cell gets a fresh container stored into it (the
+   autovivification a slice read must perform), and any OTHER defined value is
+   handed back a THROWAWAY container without being replaced.  So
+   `@{$o->{x}}{k}` over undef $o->{x} autovivifies it (the D352 item), while
+   `@{$o{x}}{k}` over a defined non-ref $o{x} leaves the value intact instead
+   of clobbering it with HASH(0x...) the way emitAutovivContainer's
+   perl_hash_autoviv_hash would (perl dies on that shape; perlc stays lenient
+   but must not destroy data).  Const keys go through perl_alloc_string +
+   perl_hash_lvalue_sv (the D350 deterministic s_key_wide pattern), not the
+   raw const-char* autoviv helpers.  Mirrors emitAutovivContainer case for
+   case — keep the two in step. */
+Value *CodeGen::emitAutovivContainerRO(const Node &node, bool wantHash) {
+    if (node.kind == NK::HashElem) {
+        Value *outerHv = lookupHash(node.name);
+        if (!outerHv) return nullptr;
+        Value *cell;
+        if (Value *kp = constKeyPtr(*node.left, builder_)) {
+            Value *ks = callRT("perl_alloc_string", {kp});
+            cell = callRT("perl_hash_lvalue_sv", {outerHv, ks});
+            freeIfOwned(ks);
+        } else {
+            Value *key = emitExpr(*node.left);
+            cell = callRT("perl_hash_lvalue_sv", {outerHv, key});
+            freeIfOwned(key);
+        }
+        return callRT(wantHash ? "perl_cell_autoviv_hash" : "perl_cell_autoviv_array", {cell});
+    }
+    if (node.kind == NK::ArrayElem) {
+        Value *outerAv = lookupArray(node.name);
+        if (!outerAv) return nullptr;
+        Value *idx = emitIdx(*node.left);
+        Value *cell = callRT("perl_array_lvalue", {outerAv, idx});
+        return callRT(wantHash ? "perl_cell_autoviv_hash" : "perl_cell_autoviv_array", {cell});
+    }
+    if (node.kind == NK::ArrowDeref) {
+        bool innerWantHash = (node.sval == "hash");
+        Value *container = emitAutovivContainerRO(*node.left, innerWantHash);
+        if (!container) return nullptr;
+        if (innerWantHash) {
+            Value *cell;
+            if (Value *kp = constKeyPtr(*node.right, builder_)) {
+                Value *ks = callRT("perl_alloc_string", {kp});
+                cell = callRT("perl_hash_lvalue_sv", {container, ks});
+                freeIfOwned(ks);
+            } else {
+                Value *key = emitExpr(*node.right);
+                cell = callRT("perl_hash_lvalue_sv", {container, key});
+                freeIfOwned(key);
+            }
+            return callRT(wantHash ? "perl_cell_autoviv_hash" : "perl_cell_autoviv_array", {cell});
+        }
+        Value *idx = emitIdx(*node.right);
+        Value *cell = callRT("perl_array_lvalue", {container, idx});
+        return callRT(wantHash ? "perl_cell_autoviv_hash" : "perl_cell_autoviv_array", {cell});
+    }
+    /* Base case: identical to emitAutovivContainer — a plain ref-producing
+       expression is an ordinary deref (autoviv-from-undef-scalar stays the
+       documented D50 gap). */
     Value *base = emitExpr(node);
     Value *result = callRT(wantHash ? "perl_deref_hash" : "perl_deref_array", {base});
     freeIfOwned(base);

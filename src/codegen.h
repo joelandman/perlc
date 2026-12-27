@@ -874,6 +874,11 @@ private:
         the base of the outer ArrowDeref is itself another ArrowDeref, which
         wasn't recursed into). */
      llvm::Value *emitAutovivContainer(const Node &node, bool wantHash);
+     /* D352: read-only (non-destructive) counterpart used for slice bases —
+        autovivifies undef levels but never replaces a defined non-ref value
+        (perl dies on a slice through a non-ref; perlc stays lenient without
+        destroying data).  See the definition for the cell-based mechanism. */
+     llvm::Value *emitAutovivContainerRO(const Node &node, bool wantHash);
      /* D50: emit `$ref->[i] = val` or `$ref->{k} = val` for scalar-ref-rooted
         chains with at least one array-index level.  Uses _from_scalar helpers
         that safely handle FLAT_ARRAY/FLOAT_PAIR.  `targetIsHash` says whether
