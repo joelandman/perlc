@@ -17543,6 +17543,32 @@ PerlValue *perl_socket_fh(PerlValue *fh, PerlValue *domain, PerlValue *type, Per
     return perl_alloc_int(1);
 }
 
+/* socketpair(A, B, DOMAIN, TYPE, PROTO) — create a CONNECTED socket pair and
+   attach the two ends to A and B in place (the same pv_attach_fh mechanism
+   socket()/pipe() use).  Returns 1 on success, undef on failure, matching
+   perl's Socket::socketpair / the socketpair(2) syscall.  Found missing in a
+   real-script survey (item 7): `use Socket; socketpair($a,$b,AF_UNIX,
+   SOCK_STREAM,0)` died "Undefined subroutine &main::socketpair" — socket()
+   and the rest of the socket family are emitCall builtins, but socketpair had
+   no dispatch case or runtime function. */
+PerlValue *perl_socketpair_fh(PerlValue *a, PerlValue *b, PerlValue *domain,
+                              PerlValue *type, PerlValue *proto) {
+    if (!a || !b) return perl_alloc_undef();
+    int sv[2];
+    if (socketpair((int)perl_to_int(domain), (int)perl_to_int(type),
+                   proto ? (int)perl_to_int(proto) : 0, sv) < 0)
+        return perl_alloc_undef();
+    FILE *fa = fdopen(sv[0], "r+");
+    if (!fa) { close(sv[0]); close(sv[1]); return perl_alloc_undef(); }
+    FILE *fb = fdopen(sv[1], "r+");
+    if (!fb) { fclose(fa); close(sv[1]); return perl_alloc_undef(); }
+    setvbuf(fa, NULL, _IONBF, 0);
+    setvbuf(fb, NULL, _IONBF, 0);
+    pv_attach_fh(a, fa);
+    pv_attach_fh(b, fb);
+    return perl_alloc_int(1);
+}
+
 static int perl_sockaddr_from_pv(PerlValue *addr, struct sockaddr_storage *ss, socklen_t *len) {
     if (!addr || addr->tag != PERL_STRING || !addr->sval) return -1;
     long long n = addr->slen > 0 ? addr->slen : (long long)strlen(addr->sval);

@@ -613,6 +613,7 @@ PerlValue *perl_setpgrp_val(PerlValue *pid, PerlValue *pgid);
 PerlValue *perl_umask_val(PerlValue *mode);
 PerlValue *perl_pipe_fh(PerlValue *r, PerlValue *w);
 PerlValue *perl_socket_fh(PerlValue *fh, PerlValue *domain, PerlValue *type, PerlValue *proto);
+PerlValue *perl_socketpair_fh(PerlValue *a, PerlValue *b, PerlValue *domain, PerlValue *type, PerlValue *proto);
 PerlValue *perl_bind_fh(PerlValue *fh, PerlValue *addr);
 PerlValue *perl_setsockopt_fh(PerlValue *fh, PerlValue *lvl, PerlValue *optname, PerlValue *optval);
 PerlValue *perl_listen_fh(PerlValue *fh, PerlValue *backlog);

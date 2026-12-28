@@ -546,12 +546,23 @@ saturation (no drift).
    diverges under perl's pre-existing leniency). The WRITE path keeps the
    destructive `emitAutovivContainer` (its `$h{a}{b}=val` semantics are
    pre-existing and unchanged).
-7. Pre-existing survey gaps still open (see CLAUDE.md / earlier notes):
-   `/g` over a literal string never advances `pos`; `\$_[0]{v}` mis-parsed;
-   a native qualified call with `my $var = <constant>` in its arg list inside
-   an inlined module → LLVM verify error; the `/nope` 404 path hangs;
-   `Mojo::Util::getopt` unimplemented; `socketpair` unimplemented;
-   `\*$fh` glob-ref-to-lexical-fh unsupported; IO::Poll default exports.
+7. Pre-existing survey gaps (see CLAUDE.md / earlier notes):
+   - ~~`socketpair` unimplemented~~ — **DONE, D355 (§12.13).** Added
+     `perl_socketpair_fh` (socketpair(2) + fdopen + pv_attach_fh on both ends
+     — the same mechanism socket()/pipe() use) + an emitCall dispatch case, so
+     `socketpair($a,$b,AF_UNIX(),SOCK_STREAM(),0)` works (with or without
+     `use Socket`). Tests: `tests/d355_socketpair_{smoke,deep}.pl`.
+   - `/g` over a literal — **characterization refined 2026-12-28:** the common
+     shapes WORK (perlc matches perl for `$s =~ /(\d)/g` and for a variable
+     holding a literal). The real gap is a *true literal target* in a while
+     loop — `while ("a1b2c3" =~ /(\d)/g)`: perl iterates 1,2,3, perlc matches
+     `1` forever (pos is per-variable; a constant target has none). Pathological
+     code (matching /g against a constant), left unfixed.
+   - Still open: `\$_[0]{v}` mis-parsed; a native qualified call with
+     `my $var = <constant>` in its arg list inside an inlined module → LLVM
+     verify error; the `/nope` 404 path hangs; `Mojo::Util::getopt`
+     unimplemented; `\*$fh` glob-ref-to-lexical-fh unsupported; IO::Poll
+     default exports.
 
 ### 12.5 Next steps (after this commit)
 
@@ -964,3 +975,29 @@ error, "Search pattern not terminated") and comma-separated qw (`{qw(m,n)}` —
 perl warns "Possible attempt to separate words with commas" + "Use of
 uninitialized value in join" and yields `[]`; perlc emits neither warning, a
 pre-existing warning-coverage gap).
+
+### 12.13 D355 — socketpair (item 7 survey gap)
+
+**Defect.** `socketpair` was unimplemented: `use Socket; socketpair($a,$b,
+AF_UNIX(),SOCK_STREAM(),0)` died "Undefined subroutine &main::socketpair" at
+run time. perlc had socket(), bind(), listen(), accept(), connect(), send(),
+recv(), shutdown() as emitCall builtins dispatched by name, but no socketpair.
+
+**Fix** (runtime.c + runtime.h + codegen.cpp). New `perl_socketpair_fh(a, b,
+domain, type, proto)`: calls socketpair(2), fdopen()s both ends, sets them
+unbuffered, and attaches each IN PLACE via `pv_attach_fh` — the same mechanism
+socket()/pipe() use (the D330 `fhLValue` path resolves the two handle args, so
+element/hash-cell targets attach correctly). Returns 1 on success, undef on
+failure (bad domain/type, or an fdopen failure — which closes both fds). RT
+declaration + an `if (n.name == "socketpair")` emitCall case added right after
+socket. Works with or without `use Socket` (name dispatch, like socket).
+
+**Verification.** Tests byte-match perl 5.44: creation + tie (r=1, both ends
+defined), syswrite/sysread round-trip, bidirectional stream, SOCK_DGRAM,
+bad-domain → undef, multiple sequential transfers, a 1024-byte transfer with
+partial-read accumulation, two independent pairs (no cross-talk), handle
+lifetime across a sub return, and a bare call (no `use Socket`). NOTE: the
+tests use syswrite/sysread — perl's `print $fh` to a socket BUFFERS by default
+and would deadlock a print-then-read test (a test-design trap hit while
+probing, not a perlc issue). Gates: `make test-all` + `make test-opt2`. Tests:
+`tests/d355_socketpair_{smoke,deep}.pl`.

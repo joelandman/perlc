@@ -1402,6 +1402,7 @@ void CodeGen::declareRuntime() {
     RT("perl_umask_val",         pv, pv);
     RT("perl_pipe_fh",           pv, pv, pv);
     RT("perl_socket_fh",         pv, pv, pv, pv, pv);
+    RT("perl_socketpair_fh",     pv, pv, pv, pv, pv, pv);
     RT("perl_bind_fh",           pv, pv, pv);
     RT("perl_setsockopt_fh",     pv, pv, pv, pv, pv);
     RT("perl_listen_fh",         pv, pv, pv);
@@ -27729,6 +27730,16 @@ Value *CodeGen::emitCall(const Node &n) {
         Value *t  = n.args.size() > 2 ? emitExpr(*n.args[2]) : perlInt(0);
         Value *p  = n.args.size() > 3 ? emitExpr(*n.args[3]) : perlInt(0);
         return callRT("perl_socket_fh", {fh, d, t, p});
+    }
+    /* socketpair(A, B, DOMAIN, TYPE, PROTO) — same builtin-name dispatch as
+       socket()/pipe(); the two ends attach in place via fhLValue (D330). */
+    if (n.name == "socketpair") {
+        Value *a = n.args.size() > 0 ? fhLValue(*n.args[0]) : perlUndef();
+        Value *b = n.args.size() > 1 ? fhLValue(*n.args[1]) : perlUndef();
+        Value *d = n.args.size() > 2 ? emitExpr(*n.args[2]) : perlInt(0);
+        Value *t = n.args.size() > 3 ? emitExpr(*n.args[3]) : perlInt(0);
+        Value *p = n.args.size() > 4 ? emitExpr(*n.args[4]) : perlInt(0);
+        return callRT("perl_socketpair_fh", {a, b, d, t, p});
     }
     /* D332: setsockopt is a perl parser keyword, not a CV — without this
        builtin case a bare `setsockopt $fh, ...` fell through to the
