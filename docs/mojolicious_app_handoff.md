@@ -504,7 +504,8 @@ saturation (no drift).
    = ...`, `@{$p}[0] = ...`) had NO autovivification at all — a plain
    `perl_deref_array(emitExpr(base))` throwaway for undef; it now walks the
    chain too (found while reproducing item 3, same defect class).
-4. **Slice string interpolation** (found while fixing D352, confirmed
+4. ~~**Slice string interpolation**~~ — **DONE, D354 (§12.12).** Originally
+   (found while fixing D352, confirmed
    pre-existing at HEAD). Inside a double-quoted string, `@{$s->{st}}{qw(m n)}`
    (deref-form hash slice with a `qw` key list) interpolates as EMPTY in
    perlc vs the slice's values in perl (`"[@{$s->{st}}{qw(m n)}]"` → perl
@@ -909,3 +910,41 @@ arg_forward_deep / rmw_ops_deep re-run clean. Gates: `make test-all` and
 `tests/d353_slice_autoviv_write_{smoke,deep}.pl` — they deliberately EXCLUDE the
 defined-non-ref base case (perl dies on it, so it cannot be byte-matched; perlc
 is lenient and non-destructive there).
+
+### 12.12 D354 — qw key list in a deref-form hash slice string interpolation
+
+**Defect.** Inside a double-quoted string, a deref-form hash slice with a
+`qw(...)` key list interpolated as EMPTY: `"@{$s->{st}}{qw(m n)}"` gave perlc
+`[]` vs perl `[1 2]`. The named form `@h{qw(m n)}` worked. Cause: the
+interpolation scanner's `parseSubscriptGroup` (which handles `@{EXPR}{keys}` and
+`$$name{keys}`) comma-splits the hash-key content and re-lexes only `$`/`@`-
+prefixed parts, treating everything else as a literal string key — so `qw(m n)`
+became ONE literal key "qw(m n)" and the slice read one nonexistent key (undef →
+empty string). The comma-split is deliberate (a bareword handed to
+`parseExprListFromTokens` would be a parse error — the token parser has no
+in-key bareword-quoting context).
+
+**Fix** (`src/parser.cpp`, one site). In `parseSubscriptGroup`'s hash-key branch:
+when the `{...}` content is qw-LEADING (`qw` + a delimiter — a non-alnum,
+non-underscore, non-space char), hand the WHOLE content to
+`Lexer + parseExprListFromTokens`, exactly like the named `@h{qw(...)}` path
+already does, so qw expands to the individual keys (commas inside qw and qw
+mixed with `$`/`@` keys included). `$`/`@`/bareword-leading content keeps the
+comma-split unchanged (bareword keys are literalized there — perlc's existing
+lenient behavior; perl itself rejects bareword keys inside a string slice). A qw
+NOT leading (e.g. `{$x, qw(a b)}`) still hits the comma-split and its qw part
+stays literal — a rare mix, left as-is. The expansion is gated to the exprRef/slice form: the nameRef `$$name{qw(...)}` form (D120 single-deref) keeps the comma-split, its single-element ArrowDeref not mapping to a qw slice.
+
+**Verification.** Probes + tests byte-match perl 5.44: the item shape, qw with
+`[`/`!` delimiters, qw + a `$var` key, a nested deref base (`@{$obj->{a}{b}}{qw(x
+y)}`), single-key qw, a slice on a hash ref held in a scalar, two slices in one
+string, string values, and the named-form / `@array`-key / `$var`-key /
+array-slice regression shapes. 17 interpolation + slice regression tests re-run
+clean (d73, d107, d108, d109, d120, d244, d262, d316, D352, D353, d114, d346b).
+Gates: `make test-all` and `make test-opt2` green. Regression tests:
+`tests/d354_slice_str_interp_{smoke,deep}.pl`. Two shapes are deliberately
+EXCLUDED (neither byte-matchable): bareword keys (`{m,n}` — a perl compile
+error, "Search pattern not terminated") and comma-separated qw (`{qw(m,n)}` —
+perl warns "Possible attempt to separate words with commas" + "Use of
+uninitialized value in join" and yields `[]`; perlc emits neither warning, a
+pre-existing warning-coverage gap).

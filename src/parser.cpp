@@ -7842,9 +7842,36 @@ NodePtr Parser::parseSubscriptGroup(const std::string &raw, size_t &i, int line,
                for bare text and only re-lexes $/@-prefixed parts; mirror
                that (a bareword handed to parseExprListFromTokens would be
                a hard "String found where operator expected" parse error,
-               since the token parser has no in-key context). */
-            size_t b = 0;
-            while (b <= inner.size()) {
+               since the token parser has no in-key context).
+
+               D354: EXCEPT a qw(...) key list — "@{$r}{qw(a b)}" /
+               "@{$r}{qw(a b), $x}" — which the manual comma-split below
+               would treat as ONE literal key ("qw(a b)", so the slice read
+               one nonexistent key and interpolated empty).  When the
+               content is qw-LEADING, hand the whole inner to the lexer +
+               parseExprListFromTokens exactly like the named @h{qw(a b)}
+               path does (the lexer turns qw into a list token that expands
+               to the individual keys, commas inside qw and all).  $/@/
+               bareword-leading content keeps the comma-split (bareword
+               keys are literalized there — this path's existing lenient
+               behavior; perl itself rejects bareword keys inside a string
+               slice).  A qw NOT leading (e.g. "{$x, qw(a b)}") still hits
+               the comma-split and its qw part stays literal — a rare mix,
+               left as-is. */
+            size_t qs = 0;
+            while (qs < inner.size() && (inner[qs]==' '||inner[qs]=='\t')) qs++;
+            bool qwLeading = inner.size() - qs >= 3 &&
+                             inner[qs]=='q' && inner[qs+1]=='w' &&
+                             !isalnum((unsigned char)inner[qs+2]) &&
+                             inner[qs+2] != '_' && inner[qs+2] != ' ' &&
+                             inner[qs+2] != '\t';
+            if (isExprRef && qwLeading) {   /* slice form only — $$name{qw(..)} (nameRef) keeps the comma-split below */
+                Lexer ql(inner);
+                auto qtoks = ql.tokenize();
+                group = Parser::parseExprListFromTokens(std::move(qtoks));
+            } else {
+             size_t b = 0;
+             while (b <= inner.size()) {
                 size_t e = inner.find(',', b);
                 if (e == std::string::npos) e = inner.size();
                 std::string part = inner.substr(b, e - b);
@@ -7864,6 +7891,7 @@ NodePtr Parser::parseSubscriptGroup(const std::string &raw, size_t &i, int line,
                 }
                 if (e >= inner.size()) break;
                 b = e + 1;
+             }
             }
         }
         auto n = std::make_unique<Node>();
