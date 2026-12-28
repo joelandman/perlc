@@ -13,6 +13,18 @@ AOT compiler for a large Perl 5 subset. C++17 + LLVM 22 (`clang-22` /
 
 ## Open (2026-12-21)
 
+**IMPORTANT deferred item — D349 (block-scope match-variable restore).** Real
+perl saves/restores the match state (`$1`..`$n`, `$&`, `%+`, the pre/post
+strings) at EVERY block-scope exit; perlc (D348) only at sub/eval boundaries,
+so a match inside a block body LEAKS past it where perl restores the outer
+state. Confirmed real against perl 5.44. Deferred 2026-12-28 by decision:
+invasive (two code paths, ~10 emission sites, special If paths,
+expression-context `last`/`next`/`redo`) AND a perf-design sub-problem
+(per-block deep-clone `perl_match_save` would regress loops). Full research,
+scope map, design sketch, perf mitigations, test plan, and EMBEDDED oracle
+probes: `docs/d349_block_scope_match_design.md`; also the first row of
+TESTS.md "Open". Pick it up from there.
+
 `make test-all` is 963/963 (and `make test-opt2` 963/963), then `D271_OK`, `D276_OK`, `D259_OK`, and `USE_IF_WARN_OK`
 (eval check `SLICE1_EVAL_INLINE_OK` first). The full list is TESTS.md,
 "Open". Fixed 2026-12-21: `each %{...}` returned from a sub lost its

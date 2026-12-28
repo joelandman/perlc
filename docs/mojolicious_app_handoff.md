@@ -566,7 +566,15 @@ saturation (no drift).
   cases t1–t11: a match inside an `if` block does not leak to the code after
   it; `$&`/`` $` ``/`$'`/`%+` included). D348 covers sub/eval boundaries
   only; block-scope restore is a separate, self-consistent gap (no block
-  snapshots exist on the stack, so nothing double-restores). Candidate D349.
+  snapshots exist on the stack, so nothing double-restores). **DEFERRED —
+  marked IMPORTANT (2026-12-28):** full research, the confirmed perl semantics
+  (incl. the `last`/`next`-to-loop-body-depth rule), the complete scope map
+  (2 code paths, ~10 emission sites, special If paths, expression-context
+  control flow), a design sketch, the performance sub-problem (per-block
+  deep-clone `perl_match_save` would regress loops — the codebase's own
+  bare-block vectorizer warning applies), and the oracle probes EMBEDDED
+  (the `/tmp` probe is volatile) are all in
+  `docs/d349_block_scope_match_design.md`. Pick it up from there.
 - **Same-sub recursion `$1` leak (accepted divergence, D348):** perl
   propagates the deepest same-sub recursion frame's match outward to the
   outermost same-sub caller (probe `p_sem8.pl` P1–P3: `leaf|after[q1]|
