@@ -513,15 +513,23 @@ saturation (no drift).
    (and perl rejects the bareword-key form `@h{m,n}` inside a string
    outright — "Search pattern not terminated"). This is the interpolation
    scanner's domain, not the slice-base code D352 touched.
-5. **Scalar-context anon-array slice** (found while characterizing D352's
-    boundaries, confirmed pre-existing — HEAD identical). `scalar(@{[5,6]}[1])`
-    gives perlc `2` vs perl `6` (the list-context forms `@{[5,6]}[1]` and
-    `@{[5,6]}[0,1]` are correct). Anon/temporary slice bases are deliberately
-    NOT autovivified by D352 (they have no slot; `isSliceAutovivRoot` keeps
-    them on the plain read path), so this is a separate scalar-context slice
-    value bug, not an autoviv one. Related parse observation from the same
-    probe: `scalar(@na[1])` (a NAMED slice inside `scalar(...)`) is a hard
-    "expected ) but got '['" parse error — parser domain, pre-existing.
+5. ~~**Scalar-context anon-array slice**~~ — **SKIPPED by decision
+   (2026-12-28); the original note was INACCURATE.** Re-verified:
+   `scalar(@{[5,6]}[1])` is NOT a "gives perlc `2`" value bug — it is a hard
+   PARSE ERROR ("expected ) but got '['"), and so is the named form
+   `scalar(@na[1])`. (The bare list-context slices `@{[5,6]}[1]`,
+   `@{[5,6]}[0,1]` and `@name{...}` are correct; only the `scalar(...)`-
+   wrapped slice fails to parse.) Root cause: the parser's `scalar` handling
+   (parser.cpp, the `KW_SCALAR` case) special-cases `scalar @arr` /
+   `scalar(@arr)` / `scalar @{expr}` / `scalar @$ref` but has NO slice arm —
+   it consumes `@name` then expects `)`, failing on the `[`. perl's
+   `scalar(<slice>)` returns the LAST element of the slice and WARNS it is an
+   anti-pattern ("Scalar value @an[1] better written as $an[1]"). Skipped:
+   low value (a deprecated-shape anti-pattern) for non-trivial, delicate
+   parser work. The "gives perlc 2 vs perl 6" claim did not reproduce
+   (2026-12-28). Unrelated to D352's autoviv (anon bases stay on the plain
+   read path via `isSliceAutovivRoot`; this is purely the `scalar(...)`-slice
+   parse gap).
 6. ~~**Slice read through a DEFINED NON-REF base replaces it**~~ — **DONE,
    fixed alongside D352 (§12.10).** `@{$o{x}}{qw(k)}` when `$o{x}` holds a
    plain scalar: real perl **dies** ("Not a HASH reference"); HEAD's read path
