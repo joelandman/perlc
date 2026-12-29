@@ -1609,15 +1609,63 @@ static std::vector<Token> inlineModules(
 
     /* #11: `BEGIN { unshift @INC, '/dir' }` / `push (@INC, "/dir")` runs
        before the `use` lines below it, so a literal directory joins the
-       module search path (automake, aclocal, autoscan, ifnames). */
+       module search path (automake, aclocal). D358 ALSO resolves a dir the
+       same BEGIN block assigns from an env-or-literal expression
+       (`my $pkgdatadir = $ENV{'autom4te_perllibdir'} || '/usr/share/autoconf';
+       unshift @INC, $pkgdatadir;` — autoscan/ifnames), reading the env with
+       plain getenv() — no runtime primitives, so no runtime-state risk. */
+    auto stripDirMarker = [](const std::string &s) {
+        return (!s.empty() && s[0] == '\x01') ? s.substr(1) : s;
+    };
+    /* D358: evaluate a simple @INC-dir expression at tokens[p]:
+         'literal'  |  $ENV{'X'} || 'literal'  |  $ENV{'X'} // 'literal'
+       On success sets `out` and advances `p` past the expression (onto its
+       SEMI). false for anything not statically resolvable. */
+    auto tryEvalDirExpr = [&](size_t &p, std::string &out) -> bool {
+        if (p >= tokens.size()) return false;
+        if (tokens[p].kind == TK::STRING) {
+            std::string d = stripDirMarker(tokens[p].text);
+            if (d.find('$') != std::string::npos || d.find('@') != std::string::npos) return false;
+            out = d; p += 1; return true;
+        }
+        if (p + 3 < tokens.size() && tokens[p].kind == TK::SCALAR &&
+            tokens[p+1].kind == TK::IDENT && tokens[p+1].text == "ENV" &&
+            tokens[p+2].kind == TK::LBRACE && tokens[p+3].kind == TK::STRING) {
+            std::string envname = stripDirMarker(tokens[p+3].text);
+            size_t r = p + 4;
+            if (r < tokens.size() && tokens[r].kind == TK::RBRACE) r++;
+            if (r + 1 < tokens.size() &&
+                (tokens[r].kind == TK::OR2 || tokens[r].kind == TK::DEFINED_OR) &&
+                tokens[r+1].kind == TK::STRING) {
+                std::string lit = stripDirMarker(tokens[r+1].text);
+                const char *ev = getenv(envname.c_str());
+                out = (ev && *ev) ? std::string(ev) : lit;
+                p = r + 2; return true;
+            }
+        }
+        return false;
+    };
     for (size_t i = 0; i + 1 < tokens.size(); i++) {
         if (tokens[i].kind != TK::KW_BEGIN || tokens[i + 1].kind != TK::LBRACE) continue;
+        std::map<std::string, std::string> beginVars;   /* D358: this block's dir vars */
         int depth = 0;
         size_t j = i + 1;
         for (; j < tokens.size(); j++) {
             TK k = tokens[j].kind;
             if (k == TK::LBRACE) depth++;
             else if (k == TK::RBRACE) { if (--depth == 0) break; }
+            else if (k == TK::KW_MY && j + 3 < tokens.size() &&
+                     tokens[j+1].kind == TK::SCALAR && tokens[j+2].kind == TK::IDENT &&
+                     tokens[j+3].kind == TK::ASSIGN) {
+                /* D358: `my $var = <dir-expr>;` — record a resolvable dir so a
+                   later `unshift @INC, $var` in this block can use it. */
+                std::string val;
+                size_t q = j + 4;
+                if (tryEvalDirExpr(q, val)) {
+                    beginVars[tokens[j+2].text] = val;
+                    j = q - 1;   /* the loop's j++ lands on the SEMI */
+                }
+            }
             else if ((k == TK::KW_UNSHIFT || k == TK::KW_PUSH) && j + 2 < tokens.size()) {
                 bool front = k == TK::KW_UNSHIFT;
                 size_t q = j + 1;
@@ -1626,13 +1674,22 @@ static std::vector<Token> inlineModules(
                     tokens[q + 1].kind != TK::IDENT || tokens[q + 1].text != "INC") continue;
                 q += 2;
                 std::vector<std::string> dirs;
-                while (q + 1 < tokens.size() && tokens[q].kind == TK::COMMA &&
-                       tokens[q + 1].kind == TK::STRING) {
-                    std::string d = tokens[q + 1].text;
-                    if (!d.empty() && d[0] == '\x01') d = d.substr(1);
-                    if (d.find('$') != std::string::npos || d.find('@') != std::string::npos) break;
+                while (q + 1 < tokens.size() && tokens[q].kind == TK::COMMA) {
+                    std::string d;
+                    size_t adv;
+                    if (tokens[q+1].kind == TK::STRING) {
+                        d = stripDirMarker(tokens[q+1].text);
+                        if (d.find('$') != std::string::npos || d.find('@') != std::string::npos) break;
+                        adv = 2;
+                    } else if (tokens[q+1].kind == TK::SCALAR &&
+                               q + 2 < tokens.size() && tokens[q+2].kind == TK::IDENT) {
+                        auto it = beginVars.find(tokens[q+2].text);
+                        if (it == beginVars.end()) break;   /* unresolvable var */
+                        d = it->second;
+                        adv = 3;
+                    } else break;
                     dirs.push_back(d);
-                    q += 2;
+                    q += adv;
                 }
                 for (size_t di = 0; di < dirs.size(); di++) {
                     const std::string &d = front ? dirs[dirs.size() - 1 - di] : dirs[di];

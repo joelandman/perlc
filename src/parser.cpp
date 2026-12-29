@@ -188,7 +188,12 @@ NodePtr Parser::parseExprFromTokens(std::vector<Token> tokens,
    untagged/synthetic tokens keep the exact legacy "Parse error line N: "
    format, which existing tests and tooling match on. */
 std::string Parser::parseErrPrefix(int line) const {
-    const Token &t = toks_[pos_];
+    /* D360: bounds-check like cur() — a parse error reported at the very end
+       of the token stream (pos_ == size) must not index toks_ out of bounds
+       and abort. Reached while compiling the autoconf modules once D358
+       resolved their @INC (the underlying parse error was being masked by
+       this crash). */
+    const Token &t = pos_ < toks_.size() ? toks_[pos_] : toks_.back();
     if (t.file && t.file != mainFileTag_)
         return "Parse error in " + std::string(t.file) + " line " +
                std::to_string(line) + ": ";

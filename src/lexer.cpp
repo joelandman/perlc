@@ -1293,7 +1293,24 @@ std::vector<Token> Lexer::tokenize() {
                   (v == '=' && nx != '=' && nx != '~' && nx != '>') ||
                   (v == '-' && nx != '[' && nx != '>' && nx != '{') ||
                   (v == ':' && nx != ':');
-      if (fuse && !(toks.size() >= 2 && toks[toks.size() - 2].kind == TK::ARROW)) {
+      /* D359: do NOT fuse a `$X` special variable when this `$` is a bare
+         sigil in a prototype / sigil list — `sub f ($%)`, `($$%)`
+         (Autom4te/Channels.pm `_format_message ($$%)`). There `$`/`%` are
+         parameter sigils; fusing `$%` into the format variable swallowed the
+         `%`, so parsePrototype saw SCALAR (not HASH) and a `($$%)`/`($%)`
+         prototype lost its hash param (false "Too many arguments" at the
+         call site). Sigil-list context = the token before this `$` is `(`,
+         another sigil, `,`/`;` (prototype separator), or `\`. */
+      bool sigilList = toks.size() >= 2 &&
+          (toks[toks.size() - 2].kind == TK::LPAREN    ||
+           toks[toks.size() - 2].kind == TK::SCALAR    ||
+           toks[toks.size() - 2].kind == TK::ARRAY     ||
+           toks[toks.size() - 2].kind == TK::HASH      ||
+           toks[toks.size() - 2].kind == TK::SEMI      ||
+           toks[toks.size() - 2].kind == TK::COMMA     ||
+           toks[toks.size() - 2].kind == TK::BACKSLASH);
+      if (fuse && !sigilList &&
+          !(toks.size() >= 2 && toks[toks.size() - 2].kind == TK::ARROW)) {
         pos_++;
         toks.back().text = std::string(1, v);
         continue;
