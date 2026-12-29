@@ -1059,6 +1059,7 @@ PerlValue *perl_posix_ceil(PerlValue *v);
 PerlValue *perl_posix_fmod(PerlValue *a, PerlValue *b);
 PerlValue *perl_posix_strftime(PerlArray *args); /* (fmt, sec,min,hour,mday,mon,year,...) */
 PerlValue *perl_posix_errno(void);
+PerlValue *perl_posix_getcwd(void);
 PerlValue *perl_posix_setlocale(PerlValue *category, PerlValue *locale);
 PerlValue *perl_posix_localeconv(void);
 PerlValue *perl_posix_wifexited(PerlValue *status);

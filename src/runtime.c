@@ -19668,6 +19668,16 @@ PerlValue *perl_posix_strftime(PerlArray *args) {
 PerlValue *perl_posix_errno(void) {
     return perl_alloc_int(errno);
 }
+PerlValue *perl_posix_getcwd(void) {
+    /* POSIX::getcwd returns the cwd, or undef on failure — it does not die
+       (unlike Cwd::getcwd). getcwd(NULL,0) is the POSIX.1-2008 growable
+       buffer; the caller frees it. */
+    char *buf = getcwd(NULL, 0);
+    if (!buf) return perl_alloc_undef();
+    PerlValue *r = perl_alloc_string(buf);
+    free(buf);
+    return r;
+}
 PerlValue *perl_posix_setlocale(PerlValue *category, PerlValue *locale) {
     int cat = (int)perl_to_int(category);
     char *loc = (locale && locale->tag != PERL_UNDEF) ? perl_to_string_dup(locale) : NULL;

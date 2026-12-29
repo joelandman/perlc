@@ -1700,6 +1700,7 @@ RT("perl_clear_named_captures", voidTy);
     RT("perl_posix_fmod",       pv, pv, pv);
     RT("perl_posix_strftime",   pv, av);
     RT("perl_posix_errno",      pv);
+    RT("perl_posix_getcwd",     pv);
     RT("perl_posix_setlocale",  pv, pv, pv);
     RT("perl_posix_localeconv", pv);
     RT("perl_posix_wifexited",  pv, pv);
@@ -25910,6 +25911,12 @@ Value *CodeGen::emitCall(const Node &n) {
     }
     if (n.name == "POSIX::strftime" || n.name == "strftime") {
         return callRT("perl_posix_strftime", {buildArgArray()});
+    }
+    /* POSIX::getcwd — qualified only; bare getcwd stays routed to Cwd's
+       perl_getcwd further down (POSIX::getcwd returns undef on failure where
+       Cwd::getcwd dies), so the two must not share a dispatch arm. */
+    if (n.name == "POSIX::getcwd") {
+        return callRT("perl_posix_getcwd", {});
     }
     /* D162: POSIX::errno/setlocale/localeconv and the sys_wait_h status
        macros — found missing via real dpkg-genchanges/dpkg-buildpackage
