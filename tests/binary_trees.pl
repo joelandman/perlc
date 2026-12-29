@@ -5,6 +5,30 @@
 # contributed by Emanuele Zeppieri
 # *reset* by A. Sinan Unur
 # thread and depth tweaks by Richard Leach
+#
+# perlc note — SAFE (locked) variant of this benchmark.
+#
+# The original Computer Language Benchmarks Game version accumulates with
+#   $checks[$depth] += $check
+# and grabs work with
+#   ( shift @tasks, shift @tasks )
+# Both are NON-ATOMIC on `: shared` data — in real perl's threads::shared too,
+# not just perlc (perl locks individual reads/writes, never a read-modify-write;
+# its own docs say to wrap one in an explicit `lock`). A tight-loop micro-test
+# (`$acc[0] += 1` from 8 threads) loses ~2/3 of the updates in perl and ~half in
+# perlc. So the original's check values are racy: it prints stable numbers only
+# by scheduling luck (coarse tasks make the `+=` rare, and perl's scheduler
+# happens to dodge the race), and it flakes under a parallel worker pool.
+#
+# This variant wraps the work-pair grab in `lock(@tasks)` and the accumulation in
+# `lock(@checks)`, making both atomic and the output deterministic. Verified
+# byte-identical between real perl and perlc, standalone and under heavy CPU
+# load. The two locks are taken in disjoint scopes (never held at once), so no
+# lock-ordering deadlock is possible.
+#
+# The racy original is preserved in git history. Full analysis, the micro-test,
+# and when the unsafe (non-atomic) semantics are the intended behaviour:
+#   docs/shared_rmw_atomicity_design.md
 
 use threads;
 my @threads;
@@ -44,12 +68,25 @@ sub num_cpus {
 
 sub depth_iteration {
     until ($phase) { sleep 1; }
-    while ( scalar(@tasks) > 0 ) {
-        my ( $depth, $iterations, $check ) = ( shift @tasks, shift @tasks, 0 );
+    while ( 1 ) {
+        my ( $depth, $iterations, $got );
+        {
+            lock(@tasks);                 # grab the (depth,iterations) pair atomically
+            $got = 1 if @tasks;
+            if ($got) {
+                $depth      = shift @tasks;
+                $iterations = shift @tasks;
+            }
+        }
+        last unless $got;
+        my $check = 0;
         foreach ( 1 .. $iterations ) {
             $check += check_tree( bottomup_tree($depth) );
         }
-        $checks[$depth] += $check;
+        {
+            lock(@checks);                # accumulate atomically
+            $checks[$depth] += $check;
+        }
     }
 }
 

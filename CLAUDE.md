@@ -38,8 +38,21 @@ compiling) if the oracle perl is below 5.44.0 or the clang/LLVM majors drift
 from their pins; `$PERL` selects the oracle, LLVM `-I` is derived from
 `llvm-config-22`, optional perl modules SKIP instead of FAIL, and
 `docs/environment.md` documents the minimum viable environment. Also
-confirmed `binary_trees.pl` flakes under the parallel pool (benign float
-rounding / scheduling, not a perlc regression).
+confirmed `binary_trees.pl` used to flake under the parallel pool — NOT float
+rounding (there are no floats in the check; the old note misdiagnosed the
+mechanism). RESOLVED 2026-12-28: the gated `tests/binary_trees.pl` is now a
+safe (locked) variant — it wraps the work-pair `shift @tasks, shift @tasks`
+grab in `lock(@tasks)` and the `$checks[$depth] += $check` accumulate in
+`lock(@checks)`, making both atomic and the output deterministic (byte-identical
+perl vs perlc, standalone and under 24-way load). The original was racy by
+design: a compound `+=` on `: shared` data is non-atomic in real perl too (a
+tight-loop `$acc[0] += 1` micro-test: real perl loses ~2/3 of the updates,
+perlc ~half), so its stable output was scheduling luck, not a perlc
+threads::shared regression. The racy original is preserved in git history; the
+full analysis, the safe/unsafe notes, and the still-deferred runtime atomic-RMW
+proposal are in `docs/shared_rmw_atomicity_design.md`. Do not re-add the unsafe
+version as a second `tests/*.pl` — the harness globs every `tests/*.pl`, so it
+would be gated and re-flake.
  Closed 2026-11-30: scalar `tie` FETCH/STORE (D277), undeclared
 package `@name`/`%name` (D278), the method-call argument leak (D279),
 `return @arr` corrupting `@arr` plus the list-context temporaries leak

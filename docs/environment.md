@@ -184,16 +184,28 @@ changed between builds is caught immediately.
 
 ## 6. Environment sensitivity (known flakiness)
 
-A passing gate is not byte-stable run-to-run for two benign reasons — do not
-treat these as regressions:
+A passing gate is not byte-stable run-to-run for one benign reason — do not
+treat it as a regression:
 
-- **`binary_trees.pl`** is a recursive benchmark whose perl output varies with
-  float rounding / scheduling; it passes most runs but flakes under the
-  parallel worker pool. Run `./tests/harness.sh tests/binary_trees.pl` a couple
-  of times to confirm a MISS is a flake, not a perlc regression.
 - **`each` / hash ordering** is randomized per perl process, so tests that
   print hash keys in `each` order differ in sequence (never in set). The gate
   tolerates this within tolerance; do not chase it.
+
+**`binary_trees.pl` used to flake** under the parallel worker pool (NOT float
+rounding — the old note here misdiagnosed the mechanism; there are no floats in
+the check). RESOLVED 2026-12-28: the gated `tests/binary_trees.pl` is now a
+safe (locked) variant — `lock(@tasks)` around the `shift @tasks, shift @tasks`
+work-pair grab and `lock(@checks)` around the `$checks[$depth] += $check`
+accumulate — so both shared operations are atomic and the output is
+deterministic (byte-identical perl vs perlc, standalone and under 24-way load).
+The original was racy by design: a compound `+=` on `: shared` data is
+non-atomic in real perl too (micro-test: perl loses ~2/3 of the updates, perlc
+~half), so its stable output was scheduling luck. The racy original is
+preserved in git history; the full analysis, the safe/unsafe notes, and the
+still-deferred runtime atomic-RMW proposal are in
+`docs/shared_rmw_atomicity_design.md`. Do not re-add the unsafe version as a
+second `tests/*.pl` — the harness globs every `tests/*.pl`, so it would be
+gated and re-flake.
 
 ---
 
