@@ -8302,6 +8302,22 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line, bool regexMo
                 }
                 auto isIdStart = [](char c){ return isalpha((unsigned char)c) || c == '_'; };
                 auto isIdChar  = [](char c){ return isalnum((unsigned char)c) || c == '_'; };
+                /* ${name{key}} / ${name[idx]}: an identifier (optionally
+                   ::-qualified) immediately followed by { or [ — a subscripted
+                   hash/array element, not a bare name and not an expression to
+                   deref. */
+                auto subscriptedElem = [&](const std::string &s) {
+                    size_t p = 0, n = s.size();
+                    if (p + 1 < n && s[p] == ':' && s[p+1] == ':') p += 2;
+                    if (p >= n || !isIdStart(s[p])) return false;
+                    while (p < n && isIdChar(s[p])) p++;
+                    while (p + 1 < n && s[p] == ':' && s[p+1] == ':') {
+                        p += 2;
+                        if (p >= n || !isIdStart(s[p])) return false;
+                        while (p < n && isIdChar(s[p])) p++;
+                    }
+                    return p < n && (s[p] == '{' || s[p] == '[');
+                };
                 bool simple = true;
                 {
                     size_t p = 0, n = t.size();
@@ -8327,6 +8343,22 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line, bool regexMo
                        literal text ("${termpat}[:|]"), unlike $name[idx] and
                        ${name[idx]}. */
                     parts.push_back(makeScalar(t, line));
+                } else if (subscriptedElem(t)) {
+                    /* ${name{key}} / ${name[idx]} — a subscripted hash/array
+                       element: perl interpolates $name{key} / $name[idx] (the
+                       element's value), NOT a deref. The content is not a bare
+                       identifier so it misses the `simple` arm; re-parse "$"+t
+                       so the token parser builds the same HashElem / ArrayElem
+                       it builds for the equivalent code spelling. Without this
+                       the content fell to the ${EXPR} arm, which evaluated
+                       "name{key}" as the call name({key}) — "Undefined
+                       subroutine &main::name" + "odd number of elements in
+                       anonymous hash". (linux-version's
+                       eval("$sign ${op_map{$op}} 0").) */
+                    std::string withSigil = "$" + t;
+                    Lexer elemLex(withSigil);
+                    auto elemToks = elemLex.tokenize();
+                    parts.push_back(Parser::parseExprFromTokens(std::move(elemToks)));
                 } else {
                     /* ${EXPR} — evaluate EXPR, deref the SCALAR ref it yields
                        (same NK::DerefScalar shape the $$word path builds). */
