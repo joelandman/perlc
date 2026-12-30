@@ -1256,8 +1256,9 @@ NodePtr Parser::parseStmtInner() {
             if (match(TK::ASSIGN)) n->left = parseLowNot();
             return parseModifier(std::move(n), line);
         }
-        std::string fusedTxt = cur().text;   /* D299f/h: $| $~ $^ $% $= $- $: are one token */
-        bool fusedBar = fusedTxt.size() == 1 && strchr("|~^%=-:", fusedTxt[0]);
+        std::string fusedTxt = cur().text;   /* D299f/h: $| $~ $^ $% $= $- $: are one token
+                                                D365: $\" too */
+        bool fusedBar = fusedTxt.size() == 1 && strchr("|~^%=-\":", fusedTxt[0]);
         consume(TK::SCALAR, "$");
         std::string varName;
         if (fusedBar) varName = fusedTxt;
@@ -5105,6 +5106,12 @@ NodePtr Parser::parsePrimary() {
             advance();
             return makeScalar("|", line);
         }
+        if (cur().text == "\"") {  /* D365: $" (single token) — input field
+                                       separator; without this the fused SCALAR
+                                       falls to the two-token `skip $` path. */
+            advance();
+            return makeScalar("\"", line);
+        }
         if (cur().text == ")" || cur().text == "(" || cur().text == "<" || cur().text == ">") {   /* #11: $) $( $< $> */
             std::string v = cur().text;
             advance();
@@ -7932,7 +7939,7 @@ NodePtr Parser::parseSubscriptGroup(const std::string &raw, size_t &i, int line,
         if (n->kind == NK::ArraySlice || n->kind == NK::HashSlice) {
             auto jn = std::make_unique<Node>();
             jn->kind = NK::JoinFunc;
-            jn->left = makeStr(" ", line);
+            jn->left = makeScalar("\"", line);   /* D365: $" separator, not a literal */
             jn->args.push_back(std::move(n));
             jn->line = line;
             node = std::move(jn);
@@ -8729,12 +8736,12 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line, bool regexMo
             auto derefNode = std::make_unique<Node>();
             derefNode->kind = NK::DerefArray; derefNode->left = std::move(exprNode); derefNode->line = line;
             auto joinNode = std::make_unique<Node>();
-            joinNode->kind = NK::JoinFunc; joinNode->left = makeStr(" ", line);
+            joinNode->kind = NK::JoinFunc; joinNode->left = makeScalar("\"", line);   /* D365: $" */
             joinNode->args.push_back(std::move(derefNode)); joinNode->line = line;
             parts.push_back(std::move(joinNode));
             continue;
         }
-        /* @$ref — deref scalar ref as array, join with space */
+        /* @$ref — deref scalar ref as array, join with $" (D365) */
         if (raw[i] == '@' && i + 1 < raw.size() && raw[i+1] == '$') {
             flush(); i += 2;
             std::string vname;
@@ -8750,7 +8757,7 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line, bool regexMo
                 continue;
             }
             auto joinNode = std::make_unique<Node>();
-            joinNode->kind = NK::JoinFunc; joinNode->left = makeStr(" ", line);
+            joinNode->kind = NK::JoinFunc; joinNode->left = makeScalar("\"", line);   /* D365: $" */
             joinNode->args.push_back(std::move(derefNode)); joinNode->line = line;
             parts.push_back(std::move(joinNode));
             continue;
@@ -8841,7 +8848,7 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line, bool regexMo
                 n->name = vname; n->line = line;
                 listNode = std::move(n);
             }
-            auto sepNode2  = makeStr(" ", line);
+            auto sepNode2  = makeScalar("\"", line);   /* D365: $" */
             auto joinNode2 = std::make_unique<Node>(); joinNode2->kind = NK::JoinFunc;
             joinNode2->left = std::move(sepNode2);
             joinNode2->args.push_back(std::move(listNode));
@@ -8900,8 +8907,8 @@ NodePtr Parser::parseStringInterp(const std::string &raw, int line, bool regexMo
                 n->name = vname; n->line = line;
                 listNode = std::move(n);
             }
-            /* join the (whole-array or slice) list with space */
-            auto sepNode  = makeStr(" ", line);
+            /* join the (whole-array or slice) list with $" (D365) */
+            auto sepNode  = makeScalar("\"", line);
             auto joinNode = std::make_unique<Node>(); joinNode->kind = NK::JoinFunc;
             joinNode->left = std::move(sepNode);
             joinNode->args.push_back(std::move(listNode));

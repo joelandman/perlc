@@ -1594,6 +1594,7 @@ void CodeGen::declareRuntime() {
     /* special globals */
     RT("perl_get_input_sep",    pv);
     RT("perl_get_dollar_pipe",  pv);
+    RT("perl_get_dollar_quote", pv);   /* D365: $" */
     RT("perl_get_fmt_name", pv);  RT("perl_get_fmt_top", pv);   /* D299h: $~ $^ */
     RT("perl_get_fmt_page", pv);  RT("perl_get_fmt_len", pv);   /* $% $= */
     RT("perl_get_fmt_left", pv);  RT("perl_get_fmt_chop", pv);  /* $- $: */
@@ -17581,6 +17582,7 @@ void CodeGen::emitStmtInner(const Node &n) {
         else if (n.name == "^POSTMATCH") pv = callRT("perl_get_dollar_postmatch", {});
         else if (n.name == "?") pv = callRT("perl_get_dollar_question", {});
         else if (n.name == "|") pv = callRT("perl_get_dollar_pipe", {});
+        else if (n.name == "\"") pv = callRT("perl_get_dollar_quote", {});  /* D365: $" */
         else if (n.name == "~") pv = callRT("perl_get_fmt_name", {});   /* D299h */
         else if (n.name == "^") pv = callRT("perl_get_fmt_top", {});
         else if (n.name == "%") pv = callRT("perl_get_fmt_page", {});
@@ -18161,6 +18163,7 @@ Value *CodeGen::emitExpr(const Node &n) {
         if (n.name == "!")  return callRT("perl_get_dollar_bang",  {});
         if (n.name == "/")  return callRT("perl_get_input_sep",    {});
         if (n.name == "|")  return callRT("perl_get_dollar_pipe",  {});
+        if (n.name == "\"") return callRT("perl_get_dollar_quote", {});   /* D365: $" */
         if (n.name == "^X") return callRT("perl_get_dollar_caret_x", {});   /* #11: $^X */
         if (n.name == "^O") return callRT("perl_get_os_name", {});
         if (n.name == "<") return callRT("perl_getuid_val", {});    /* #11: $< */
@@ -24235,6 +24238,7 @@ Value *CodeGen::emitLValue(const Node &n) {
             {"&",   "perl_get_dollar_amp"},
             {"?",   "perl_get_dollar_question"},
             {"|",   "perl_get_dollar_pipe"},
+            {"\"",  "perl_get_dollar_quote"},   /* D365: $" */
             {"~",   "perl_get_fmt_name"}, {"^", "perl_get_fmt_top"},   /* D299h */
             {"%",   "perl_get_fmt_page"}, {"=", "perl_get_fmt_len"},
             {"-",   "perl_get_fmt_left"}, {":", "perl_get_fmt_chop"},

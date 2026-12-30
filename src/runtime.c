@@ -1009,12 +1009,30 @@ static PerlValue s_dollar_bsl   = { .tag = PERL_UNDEF };
 static __thread PerlValue s_dollar_amp   = { .tag = PERL_UNDEF };
 /* $? — last wait(2)/system status word */
 static PerlValue s_dollar_question = { .tag = PERL_INT, .ival = 0 };
+/* $" — input field separator / subscript separator: joins @arr when it is
+   interpolated into a string ("@arr").  Defaults to " " (real perl).  It is
+   seeded lazily on first read (perl_get_dollar_quote) so the static can
+   start UNDEF — a string literal is not a heap sval, and perl_assign frees
+   dst's old payload on the first `$" = ...`. */
+static PerlValue s_dollar_quote = { .tag = PERL_UNDEF };
 
 PerlValue *perl_get_dollar_dot(void)   { return &s_dollar_dot;   }
 PerlValue *perl_get_dollar_comma(void) { return &s_dollar_comma; }
 PerlValue *perl_get_dollar_bsl(void)   { return &s_dollar_bsl;   }
 PerlValue *perl_get_dollar_amp(void)   { return &s_dollar_amp;   }
 PerlValue *perl_get_dollar_question(void) { return &s_dollar_question; }
+/* D365: $" — lazily seed the perl default " " on first access. The seen
+   flag distinguishes "never touched" (seed the default) from an explicit
+   `$" = undef` (perl then joins with "" — the cell must stay UNDEF). */
+static int s_dollar_quote_seen = 0;
+PerlValue *perl_get_dollar_quote(void) {
+    if (!s_dollar_quote_seen) {
+        s_dollar_quote_seen = 1;
+        PerlValue nv = { .tag = PERL_STRING, .sval = (char *) " ", .slen = 1 };
+        perl_assign(&s_dollar_quote, &nv);
+    }
+    return &s_dollar_quote;
+}
 
 /* D343: $` (prematch) / $' (postmatch) and their ${^PREMATCH} / ${^MATCH} /
    ${^POSTMATCH} caret forms. Mojolicious::Routes::Pattern::match_partial does

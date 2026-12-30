@@ -1337,6 +1337,13 @@ std::vector<Token> Lexer::tokenize() {
       toks.back().text = "|";
       continue;
     }
+    /* D365: $" (input field separator) as one token, so `$" = "/"` is not
+       `$` followed by a string (CPAN::Distribution's `local($") = "/"`). */
+    if (c == '$' && pos_ < src_.size() && src_[pos_] == '"') {
+      pos_++;
+      toks.back().text = "\"";
+      continue;
+    }
              /* ${^NAME} special lexical "control" scalar (encoding.pm's
                 ${^ENCODING}, ${^E_NCODING}, ${^GLOBAL_PERIOD}). Multi-char
                 caret-form control vars must use the brace form because

@@ -1048,6 +1048,7 @@ PerlValue *perl_get_dollar_amp(void);      /* $&  — last successful regex matc
 PerlValue *perl_get_dollar_prematch(void); /* D343: $` / ${^PREMATCH} */
 PerlValue *perl_get_dollar_postmatch(void);/* D343: $' / ${^POSTMATCH} */
 PerlValue *perl_get_dollar_question(void); /* $?  — last wait/system status    */
+PerlValue *perl_get_dollar_quote(void);    /* D365: $"  — input field separator */
 void       perl_print_sep(void);           /* print $, if defined              */
 void       perl_print_sep_fh(PerlValue *fh);
 void       perl_print_ors(void);           /* print $\ if defined              */

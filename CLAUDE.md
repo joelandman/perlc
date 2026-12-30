@@ -125,6 +125,18 @@ and D305 (File::Basename suffixes as patterns). Still open:
   next separate defect (a parse error at `CPAN/Distribution.pm:1435`, and a
   giant-STRING mis-lex of `CPAN::FirstTime.pm`) — the next item. Self-
   verifying test `tests/d364_unterminated_use_in_module_crash.sh`.
+- D365 FIXED 2026-12-30 (MVP #11, cpan; see TESTS.md): `$"` (input field
+  separator / list-interpolation separator) was not supported at all — it
+  lexed as `$` + a string start, so `CPAN::Distribution`'s `local($") = "/"`
+  (line 1435) was a hard parse error. The lexer now fuses `$"` into one SCALAR
+  token (like `$|`); the parser/codegen/runtime resolve it on the read, local,
+  and write paths; the runtime lazily seeds perl's default `" "` (an explicit
+  `$" = undef` stays UNDEF, which perl joins with ""); and the five
+  array-join sites in string interpolation now use a runtime `$"` separator
+  instead of a hardcoded `" "`, so `local $"` / `$" = ...` affect `"@arr"`.
+  `/usr/bin/cpan` now clears `Distribution.pm:1435`; the next cpan failure is
+  `Distribution.pm:2664` (a trailing comma after a `map {BLOCK} LIST` inside a
+  call) — the next item. Tests: `tests/d365_dollar_quote_{smoke,deep}.pl`.
 - MVP blocker #11 (2026-12-05): real scripts that compile often run
   wrong. `tests/realworld/survey/survey.sh` (perl vs perlc binary, same
   args/stdin/fixtures) passed 20 of 80 cases; 38 differ, 21 fail to compile.
