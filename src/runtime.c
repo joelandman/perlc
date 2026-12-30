@@ -11253,6 +11253,40 @@ PerlValue *perl_dispatch_method_super(PerlValue *obj, const char *caller_pkg,
         if (strcmp(method, "new") == 0 &&
             perl_isa_dfs_match(caller_pkg, "Mojo::Base", 0))
             return perl_mojo_base_new(obj, args);
+        /* D362: native methods are dispatched by the direct-call block
+           (perl_dispatch_method runs perl_io_method / perl_digest_method /
+           perl_wave45_method first) but are NOT in the method table this
+           SUPER resolution searches, so a Perl subclass of a native class
+           (Autom4te::XFile of IO::File) died "Can't locate SUPER method" on
+           SUPER::new/open/close/getline. Fall through to the same native
+           blocks here.
+           - a CLASS method (obj is the invocant class-name string, "new"):
+             the native IO dispatch keys on the class, so present each @ISA
+             parent in turn (a non-IO parent returns NULL; the IO parent runs
+             its ctor). Real perl blesses SUPER::new into the invocant, not
+             the native parent it was built under, so re-bless a "new".
+           - an INSTANCE method (obj is the object): hand it straight to the
+             native blocks, exactly as the direct dispatch does. */
+        {
+            PerlValue *r = NULL;
+            if (obj && obj->tag == PERL_STRING && obj->sval) {
+                for (int i = 0; i < np && !r; i++) {
+                    PerlValue *cls_pv = perl_alloc_string(parents[i]);
+                    r = perl_io_method(cls_pv, method, args);
+                    perl_free(cls_pv);
+                }
+                if (r && strcmp(method, "new") == 0 && r->blessed_class) {
+                    PerlValue *inv = perl_alloc_string(obj->sval);
+                    perl_bless(r, inv);
+                    perl_free(inv);
+                }
+            } else {
+                r = perl_io_method(obj, method, args);
+                if (!r) r = perl_digest_method(obj, method, args);
+                if (!r) r = perl_wave45_method(obj, method, args);
+            }
+            if (r) return r;
+        }
         fprintf(stderr, "Can't locate SUPER method \"%s\" starting from \"%s\"\n",
                 method, caller_pkg);
         exit(255);
