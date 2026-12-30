@@ -101,7 +101,17 @@ interpolation and its implicit LIMIT, `undef` in `my (...)`), and D301
 (native functions as code values, `return NATIVE(...)` in list context),
 and D305 (File::Basename suffixes as patterns). Still open:
 
-- No D-numbered defect is open.
+- D361 FIXED 2026-12-30: a parenless bareword call with a hash-deref arg
+  (`f %{$h}`) mis-lexed — the `%` of `%{` became a modulus operator instead
+  of a hash sigil, so the call was never built; `%{` after a standalone
+  bareword is now always a hash sigil (`%$` deliberately left: `$v` is a
+  valid modulo operand, so `%$` would regress `CONST % $v`). TESTS.md. The
+  #11 blocker right after it: `Autom4te::XFile` `SUPER::new` — perlc's
+  native IO::File/IO::Handle methods are handled by the direct-call dispatch
+  block (native_stdlib.c) but are NOT registered in the method table that
+  SUPER resolution searches, so a subclass's `SUPER::new` dies "Can't locate
+  SUPER method" (direct `IO::File->new` works; IO::Zlib's
+  `perl_register_method` pattern, runtime.c, is the model to follow).
 - MVP blocker #11 (2026-12-05): real scripts that compile often run
   wrong. `tests/realworld/survey/survey.sh` (perl vs perlc binary, same
   args/stdin/fixtures) passed 20 of 80 cases; 38 differ, 21 fail to compile.

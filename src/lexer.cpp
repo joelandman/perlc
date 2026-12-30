@@ -1415,6 +1415,18 @@ std::vector<Token> Lexer::tokenize() {
                         size_t q = pos_ + 1;               /* char after '%' */
                         while (q < src_.size() && (src_[q] == ' ' || src_[q] == '\t')) q++;
                         char n = (q < src_.size()) ? src_[q] : 0;
+                        /* D361: `%{` is a hash deref, never a modulo — `{`
+                           cannot be a modulo operand, so a parenless bareword
+                           call flattening a deref'd hash (`f %{$h}`, the
+                           Autom4te/Channels.pm `_merge_options
+                           %{$channels{$name}}, %opts` shape) is unambiguously
+                           a hash sigil. Without this the identifier-start test
+                           below reads `{` as "not identifier-start" and says
+                           modulo, so the bareword auto-quotes and the call is
+                           never built. (`%$` is deliberately NOT added here:
+                           `$v` is a valid modulo operand, so routing `%$` to
+                           HASH would regress `CONST % $v`.) */
+                        if (n == '{') return false;
                         return !(isalpha((unsigned char)n) || n == '_' ||
                                  (unsigned char)n >= 0x80);
                     }
