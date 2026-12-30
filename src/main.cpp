@@ -199,7 +199,8 @@ static std::string stripExportSigil(const std::string &w) {
 }
 
 static std::vector<std::string> extractQw(
-        const std::vector<Token> &toks, size_t pos, size_t end)
+        const std::vector<Token> &toks, size_t pos, size_t end,
+        const std::map<std::string, std::vector<std::string>> &arrDefs = {})
 {
     std::vector<std::string> words;
     /* look for QWORDS token or bare LPAREN IDENT... RPAREN */
@@ -213,6 +214,19 @@ static std::vector<std::string> extractQw(
         if (toks[pos].kind == TK::LPAREN) {
             pos++;
             while (pos < end && toks[pos].kind != TK::RPAREN) {
+                /* D363: `@arrayname` — a reference to another array in the
+                   same module (Autom4te::General's
+                   `@EXPORT = (@export_vars, @export_subs, ...)`). Resolve it
+                   to that array's qw contents instead of collecting the
+                   array's own name as an export. */
+                if (toks[pos].kind == TK::ARRAY && pos + 1 < end &&
+                    toks[pos + 1].kind == TK::IDENT) {
+                    auto it = arrDefs.find(toks[pos + 1].text);
+                    if (it != arrDefs.end())
+                        words.insert(words.end(), it->second.begin(), it->second.end());
+                    pos += 2;
+                    continue;
+                }
                 if (toks[pos].kind == TK::IDENT || toks[pos].kind == TK::STRING) {
                     std::string w = stripExportSigil(toks[pos].text);
                     if (!w.empty() && w[0] == '\x01') w = w.substr(1);
@@ -400,6 +414,30 @@ static std::map<std::string, std::vector<std::string>>
 scanExports(const std::vector<Token> &toks)
 {
     std::map<std::string, std::vector<std::string>> result;
+    /* D363 pre-pass: capture `my/our @arrayname = qw(...)` definitions so a
+       computed `@EXPORT = (@a, @b, ...)` list (Autom4te::General) can be
+       resolved by extractQw's @arrayname arm. Only a direct qw RHS is
+       captured; other RHS forms leave the array unresolved (as before). */
+    std::map<std::string, std::vector<std::string>> arrDefs;
+    for (size_t i = 0; i + 2 < toks.size(); i++) {
+        size_t base = i;
+        if (toks[base].kind == TK::KW_MY || toks[base].kind == TK::KW_OUR) base++;
+        if (base >= toks.size() || toks[base].kind != TK::ARRAY) continue;
+        if (base + 1 >= toks.size()) continue;
+        std::string arrName = toks[base + 1].text;
+        if (arrName == "EXPORT" || arrName == "EXPORT_OK") continue;
+        size_t j = base + 2;
+        while (j < toks.size() && toks[j].kind != TK::ASSIGN && toks[j].kind != TK::SEMI) j++;
+        if (j >= toks.size() || toks[j].kind != TK::ASSIGN) continue;
+        j++;
+        if (j < toks.size() && toks[j].kind == TK::QWORDS) {
+            std::istringstream ss(toks[j].text);
+            std::string w;
+            std::vector<std::string> names;
+            while (ss >> w) names.push_back(stripExportSigil(w));
+            arrDefs[arrName] = names;
+        }
+    }
     for (size_t i = 0; i + 2 < toks.size(); i++) {
         /* pattern: [our] @EXPORT[_OK] = qw(...) */
         size_t base = i;
@@ -444,7 +482,7 @@ scanExports(const std::vector<Token> &toks)
             result[arrName] = names;
             continue;
         }
-        result[arrName] = extractQw(toks, j, end);
+        result[arrName] = extractQw(toks, j, end, arrDefs);
     }
     /* Exporter mechanism, phase 1b: %EXPORT_TAGS = (tag => [...], ...).
        Real modules (Pod::Usage, File::Path, ...) declare tag → ref-array

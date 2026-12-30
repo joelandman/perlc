@@ -101,17 +101,20 @@ interpolation and its implicit LIMIT, `undef` in `my (...)`), and D301
 (native functions as code values, `return NATIVE(...)` in list context),
 and D305 (File::Basename suffixes as patterns). Still open:
 
-- D361 + D362 FIXED 2026-12-30 (MVP #11 autoscan/ifnames; see TESTS.md):
+- D361 + D362 + D363 FIXED 2026-12-30 (MVP #11 autoscan/ifnames; see TESTS.md):
   D361 — `%{` after a bareword mis-lexed as a modulus operator, now a hash
   sigil (`%$` deliberately left: `$v` is a valid modulo operand). D362 —
   `SUPER::method` from a Perl subclass of a native class (`Autom4te::XFile`
   of `IO::File`) died "Can't locate SUPER method" because the native methods
   aren't in the method table SUPER searches; `perl_dispatch_method_super` now
   falls through to the native dispatch blocks (and re-blesses `SUPER::new`
-  into the invocant). The #11 blocker right after: `Autom4te::General`'s
-  computed `@EXPORT = (@export_vars, @export_subs, @export_forward_subs)` is
-  not imported — `Undefined subroutine &main::shell_quote` at autoscan line
-  654.
+  into the invocant). D363 — `Autom4te::General`'s computed
+  `@EXPORT = (@export_vars, @export_subs, @export_forward_subs)` was not
+  imported (`Undefined subroutine &main::shell_quote` at autoscan line 654):
+  a `scanExports` pre-pass now captures `my/our @arr = qw(...)` definitions
+  and `extractQw` resolves `@arr` refs inside a computed list (only a direct
+  `qw(...)` RHS is captured; other forms stay unresolved, as before). The
+  autoscan and ifnames survey cases now pass end-to-end.
 - MVP blocker #11 (2026-12-05): real scripts that compile often run
   wrong. `tests/realworld/survey/survey.sh` (perl vs perlc binary, same
   args/stdin/fixtures) passed 20 of 80 cases; 38 differ, 21 fail to compile.
