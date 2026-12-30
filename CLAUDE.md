@@ -115,6 +115,16 @@ and D305 (File::Basename suffixes as patterns). Still open:
   and `extractQw` resolves `@arr` refs inside a computed list (only a direct
   `qw(...)` RHS is captured; other forms stay unresolved, as before). The
   autoscan and ifnames survey cases now pass end-to-end.
+- D364 FIXED 2026-12-30 (MVP #11, cpan; see TESTS.md): `inlineModules`'
+  four backward scans indexed `tokens[useEnd]` out of bounds and aborted
+  (std::vector assertion) when an INLINED module's last statement was an
+  unterminated `use` — the inlined-module stream has its EOF_TOK sentinel
+  stripped, so the semicolon scan ran to `useEnd == tokens.size()`. Each
+  scan's start is now clamped to `tokens.size()-1` (the bounds-complement of
+  D170). `/usr/bin/cpan` no longer aborts; it now fails gracefully on the
+  next separate defect (a parse error at `CPAN/Distribution.pm:1435`, and a
+  giant-STRING mis-lex of `CPAN::FirstTime.pm`) — the next item. Self-
+  verifying test `tests/d364_unterminated_use_in_module_crash.sh`.
 - MVP blocker #11 (2026-12-05): real scripts that compile often run
   wrong. `tests/realworld/survey/survey.sh` (perl vs perlc binary, same
   args/stdin/fixtures) passed 20 of 80 cases; 38 differ, 21 fail to compile.

@@ -2103,7 +2103,9 @@ static std::vector<Token> inlineModules(
             /* Actually: we already have useEnd (SEMI) and we know use starts at ~i-something.
                The tokens between 'constant' (tokens[useIdx+1]) and SEMI are the definition. */
             /* Re-derive: walk backwards from useEnd to find 'use' token */
-            size_t ui = useEnd;
+            /* D364: clamp — useEnd can be tokens.size() (no EOF sentinel in an
+               inlined-module stream); tokens[useEnd] would be OOB. */
+            size_t ui = useEnd < tokens.size() ? useEnd : tokens.size() - 1;
             while (ui > 0 && tokens[ui].kind != TK::KW_USE) ui--;
             /* tokens[ui] = 'use', tokens[ui+1] = 'constant', tokens[ui+2..useEnd-1] = definition */
             size_t defStart = ui + 2;
@@ -2282,7 +2284,9 @@ static std::vector<Token> inlineModules(
             for (int ti = 0; tmNames[ti]; ti++)
                 importMap[""][tmNames[ti]] = std::string("Test::More::") + tmNames[ti];
 
-            size_t mnIdx = useEnd;
+            /* D364: clamp — useEnd can be tokens.size() (no EOF sentinel in an
+               inlined-module stream); tokens[mnIdx] would be OOB. */
+            size_t mnIdx = useEnd < tokens.size() ? useEnd : tokens.size() - 1;
             while (mnIdx > 0 && tokens[mnIdx].text != modName) mnIdx--;
             size_t afterMod = mnIdx + 1;
             for (size_t p = afterMod; p < useEnd; p++) {
@@ -2319,7 +2323,15 @@ static std::vector<Token> inlineModules(
                unquoted form so the walk-back lands on the real module
                token instead of collapsing to index 0 (which would make
                explicitImports garbage and skip default export). */
-            size_t mnIdx = useEnd;
+            /* D364: useEnd is the index of the terminating SEMI (or EOF_TOK),
+               but the inlined-module token stream (the recursive
+               inlineModules call) has NO trailing EOF_TOK sentinel, so an
+               unterminated `use` at the very end lets the semicolon scan run
+               to j == tokens.size(). useEnd is then used as an EXCLUSIVE bound
+               (correct) AND as an INCLUSIVE index by the backward scans below
+               (tokens[useEnd] == OOB -> abort). Clamp the scan's start so it
+               stays in bounds; the exclusive-bound uses are unaffected. */
+            size_t mnIdx = useEnd < tokens.size() ? useEnd : tokens.size() - 1;
             while (mnIdx > 0) {
                 std::string t = tokens[mnIdx].text;
                 if (!t.empty() && t[0] == '\x01') t = t.substr(1);
@@ -3224,7 +3236,9 @@ static std::vector<Token> inlineModules(
                    SEMI to its `use` keyword for the line. */
                 int useLine = 0;
                 {
-                    size_t ui = useEnd;
+                    /* D364: clamp — useEnd can be tokens.size() (no EOF
+                       sentinel in an inlined-module stream); tokens[ui] OOB. */
+                    size_t ui = useEnd < tokens.size() ? useEnd : tokens.size() - 1;
                     while (ui > 0 && tokens[ui].kind != TK::KW_USE) ui--;
                     if (ui < tokens.size() && tokens[ui].kind == TK::KW_USE)
                         useLine = tokens[ui].line;
