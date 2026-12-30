@@ -137,6 +137,16 @@ and D305 (File::Basename suffixes as patterns). Still open:
   `/usr/bin/cpan` now clears `Distribution.pm:1435`; the next cpan failure is
   `Distribution.pm:2664` (a trailing comma after a `map {BLOCK} LIST` inside a
   call) — the next item. Tests: `tests/d365_dollar_quote_{smoke,deep}.pl`.
+- D366 FIXED 2026-12-30 (MVP #11, cpan; see TESTS.md): a trailing comma before
+  the `)` closing an enclosing call, after a `map`/`grep` block list or a
+  `reverse` list, was a hard parse error — the list loop consumed the separator
+  comma then parsed the `)` as an element. CPAN::Distribution's
+  `join(" ", map {Cls->m($_)} @list, )` (line 2664, via /usr/bin/cpan). Both
+  list loops now break on `)` after a separator comma (post-comma only, so a
+  list-less `map {B} )` still errors like perl); `sort` and the statement-level
+  `;` form were already fine. cpan clears 2664 and compiles much further — the
+  next cpan failure is `B.pm:284` (`\%$fullname`). Tests:
+  `tests/d366_map_trailing_comma_{smoke,deep}.pl`.
 - MVP blocker #11 (2026-12-05): real scripts that compile often run
   wrong. `tests/realworld/survey/survey.sh` (perl vs perlc binary, same
   args/stdin/fixtures) passed 20 of 80 cases; 38 differ, 21 fail to compile.

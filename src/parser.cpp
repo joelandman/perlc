@@ -6771,6 +6771,7 @@ NodePtr Parser::parsePrimary() {
             if (!hp && check(TK::RBRACE)) break; /* D190 */
             n->args.push_back(parseListOpArg(hp));
             if (!match(TK::COMMA)) break;
+            if (check(TK::RPAREN)) break;   /* D366: trailing comma before the enclosing ')' */
         }
         if (hp) consume(TK::RPAREN, ")");
         return n;
@@ -6814,7 +6815,15 @@ NodePtr Parser::parsePrimary() {
                is a valid LIST separator here the same way COMMA is —
                `map {..} split m// => shift @ARGV`. A bare COMMA match alone
                left the `=>` dangling (parse error "unexpected '=>'"). */
-            if (match(TK::COMMA) || match(TK::FATARROW)) continue;
+            if (match(TK::COMMA) || match(TK::FATARROW)) {
+                /* D366: a trailing comma before the enclosing ')' — e.g.
+                   `join(",", map {..} @x, )` (CPAN::Distribution's
+                   `join(" ", map {Cls->m($_)} @list, )`) — ends the LIST; the
+                   ')' belongs to the caller. Only the post-comma case breaks
+                   here, so a list-less `map {B} )` still errors like perl. */
+                if (check(TK::RPAREN)) break;
+                continue;
+            }
             break;
         }
         if (hp) consume(TK::RPAREN, ")");
