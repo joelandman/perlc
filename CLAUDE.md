@@ -183,6 +183,19 @@ and D305 (File::Basename suffixes as patterns). Still open:
   The LWP:167 pattern is verified; a full cpan compile takes ~414s (past the
   survey's 300s timeout — a survey limitation). Tests:
   `tests/d369_comma_condition_{smoke,deep}.pl`.
+- D370 FIXED 2026-12-31 (MVP #11, cpan; see TESTS.md): `goto &$var` (goto
+  through a scalar code ref) and `goto` in expression context were
+  unsupported — Module/Load.pm:96's `goto &$import` (a frame-replacement tail
+  call that is the LAST operand of a comma expression in an `and`-chain,
+  reached at runtime via /usr/bin/cpan's `do LWP/UserAgent.pm`). The new
+  `Parser::parseGotoBody()` (shared by parseStmtInner + parsePrimary) routes a
+  non-bareword `&$var` target to the existing coderedir path
+  (`perl_call_code_ref`); a parsePrimary `KW_GOTO` case + an emitExpr
+  `NK::Goto` case (mirroring `NK::Return`) make `goto` a valid comma-expression
+  operand. `goto &NAME`/`LABEL`/`&{EXPR}` unchanged. Pre-existing note (NOT a
+  D370 regression): coderedir with a HASH-DEREF target (`goto &{ $h->{fn} }`)
+  segfaults — the braced coderedir path is untouched by D370. Tests:
+  `tests/d370_goto_coderef_{smoke,deep}.pl`.
 - MVP blocker #11 (2026-12-05): real scripts that compile often run
   wrong. `tests/realworld/survey/survey.sh` (perl vs perlc binary, same
   args/stdin/fixtures) passed 20 of 80 cases; 38 differ, 21 fail to compile.

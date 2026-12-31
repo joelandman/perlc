@@ -229,6 +229,7 @@ private:
     NodePtr parseOrRhs();  /* rhs of low-precedence or/and — may be a stmt */
     NodePtr parseDieWarnBody(bool isDie, int line);  /* die/warn body without leading KW or trailing `;` */
     NodePtr parseLastNextRedoBody(NK kind, int line);  /* last/next/redo body without leading KW or trailing `;` */
+    NodePtr parseGotoBody(int line);  /* D370: goto target body (KW_GOTO already consumed); no trailing `;`/modifier */
     NodePtr parseAssign();
     NodePtr parseTernary();
     NodePtr parseRange();

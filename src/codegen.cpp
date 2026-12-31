@@ -18923,6 +18923,22 @@ Value *CodeGen::emitExpr(const Node &n) {
         builder_.SetInsertPoint(dead);
         return perlUndef();
     }
+    case NK::Goto: {
+        /* D370: `goto &$import` as a comma-expression operand (Module/Load.pm's
+           load(), via /usr/bin/cpan). goto replaces the current frame — emitStmt
+           emits the tail call and a `return` — so it never yields a usable
+           value. The sub/coderedir/label cases leave the insert point in a
+           fresh dead BB (no terminator); the `expr` computed-label case
+           terminates without one. Guarantee a valid insert point, then yield
+           an unusable value (the jump is unreachable past the return). */
+        emitStmt(n);
+        if (builder_.GetInsertBlock()->getTerminator()) {
+            auto *dead = BasicBlock::Create(ctx_, "goto.expr.dead",
+                                            builder_.GetInsertBlock()->getParent());
+            builder_.SetInsertPoint(dead);
+        }
+        return perlUndef();
+    }
     case NK::Last:
     case NK::Next:
         emitLoopJump(n, n.kind == NK::Last);

@@ -1395,31 +1395,7 @@ NodePtr Parser::parseStmtInner() {
     }
     if (check(TK::KW_GOTO)) {
         advance();
-        auto n = std::make_unique<Node>(); n->kind = NK::Goto; n->line = line;
-        if (check(TK::AND) && pos_ + 1 < toks_.size() &&
-            toks_[pos_ + 1].kind == TK::LBRACE) {
-            /* goto &{EXPR} — redirect to a code reference computed at runtime
-               (Compress::Raw::Bzip2's AUTOLOAD: `goto &{$AUTOLOAD}` right
-               after `*{$AUTOLOAD} = sub { $val };`). Same frame-replacement
-               as `goto &NAME`, but the callee is a runtime code ref. */
-            advance(); /* & */
-            advance(); /* { */
-            auto inner = parseExpr();
-            consume(TK::RBRACE, "}");
-            n->sval = "coderedir";
-            n->left = std::move(inner);
-        } else if (check(TK::AND)) {
-            advance();
-            n->sval = "sub";
-            n->name = cur().text; advance();
-        } else if (check(TK::IDENT) && peek(1).kind != TK::LPAREN) {
-            n->sval = "label";
-            n->name = cur().text; advance();
-        } else {
-            n->sval = "expr";
-            n->left = parseExpr();
-        }
-        return parseModifier(std::move(n), line);
+        return parseModifier(parseGotoBody(line), line);
     }
     /* `s{pat}{repl}flags` / `s|pat|repl|flags` — substitution on `$_`.
        The lexer produces a TK::SUBST token for this (including optional
@@ -1625,6 +1601,52 @@ NodePtr Parser::parseCondExpr() {
         seq->args.push_back(parseExpr());
     }
     return seq;
+}
+
+/* D370: parse a `goto` target (the KW_GOTO token is already consumed).
+   Returns an NK::Goto node; no trailing `;`/modifier is attached (the
+   statement-level dispatch appends parseModifier, parsePrimary returns the
+   node as-is as an expression). Targets:
+     &{EXPR}      a runtime-computed code ref (Compress::Raw::Bzip2's
+                  AUTOLOAD `goto &{$AUTOLOAD}`), resolved via
+                  perl_call_code_ref.
+     &$var/&EXPR  D370: a code ref held in a scalar (or any non-bareword
+                  expr) — `goto &$import` (Module/Load.pm's load(), reached
+                  via /usr/bin/cpan). Semantically identical to `goto &{$var}`:
+                  both deref a code ref. A bareword after `&` is a named sub;
+                  a scalar sigil (or other expr) is a code ref.
+     &NAME        a named sub (frame replacement: call NAME with current @_).
+     LABEL        a lexical goto label.
+     EXPR         a computed label (runtime string; not wired, yields undef). */
+NodePtr Parser::parseGotoBody(int line) {
+    auto n = std::make_unique<Node>(); n->kind = NK::Goto; n->line = line;
+    if (check(TK::AND) && pos_ + 1 < toks_.size() &&
+        toks_[pos_ + 1].kind == TK::LBRACE) {
+        advance(); /* & */
+        advance(); /* { */
+        auto inner = parseExpr();
+        consume(TK::RBRACE, "}");
+        n->sval = "coderedir";
+        n->left = std::move(inner);
+    } else if (check(TK::AND)) {
+        advance(); /* & */
+        /* D370: `&$var` (and other non-bareword targets) are code refs,
+           not named subs — resolve like `goto &{EXPR}` (coderedir). */
+        if (check(TK::SCALAR) || check(TK::ARRAY) || check(TK::HASH)) {
+            n->sval = "coderedir";
+            n->left = parseExpr();
+        } else {
+            n->sval = "sub";
+            n->name = cur().text; advance();
+        }
+    } else if (check(TK::IDENT) && peek(1).kind != TK::LPAREN) {
+        n->sval = "label";
+        n->name = cur().text; advance();
+    } else {
+        n->sval = "expr";
+        n->left = parseExpr();
+    }
+    return n;
 }
 
 NodePtr Parser::parseIf() {
@@ -6385,6 +6407,11 @@ NodePtr Parser::parsePrimary() {
        own) — the AST node it returns is identical either way. */
     if (check(TK::KW_LAST))  { advance(); return parseLastNextRedoBody(NK::Last, line); }
     if (check(TK::KW_NEXT))  { advance(); return parseLastNextRedoBody(NK::Next, line); }
+    /* D370: `goto &$import` as a comma-expression operand (Module/Load.pm's
+       load(), reached via /usr/bin/cpan) — a position parsePrimary must also
+       handle, mirroring last/next above. Reuses parseGotoBody (the
+       statement-level dispatch calls the same helper). */
+    if (check(TK::KW_GOTO))  { advance(); return parseGotoBody(line); }
     if (check(TK::KW_RETURN) && !inKeyContext_) return parseReturn();   /* #11: `X or f(), return` */
     /* #11: `readline FH` — a bareword handle operand */
     if (!inKeyContext_ && check(TK::IDENT) && cur().text == "readline" &&
