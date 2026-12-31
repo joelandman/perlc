@@ -222,6 +222,7 @@ private:
     NodePtr consumeLowOrChain(NodePtr init);  /* consume or/and/xor statement separators, folding onto init; returns the chain (or init) */
 
     NodePtr parseExpr();
+    NodePtr parseCondExpr();  /* D369: control-flow condition; a comma expr becomes an ArrayLit (scalar ctx = last element, all evaluated) */
     NodePtr parseLowOr();
     NodePtr parseLowAnd();
     NodePtr parseLowNot();

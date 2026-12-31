@@ -171,6 +171,18 @@ and D305 (File::Basename suffixes as patterns). Still open:
   a separate `Opcode::opset_to_ops` gap. cpan's compile now runs past the
   survey's 300s timeout (a deep chain — progress). Tests:
   `tests/d368_symbolic_scalar_arrayref_{smoke,deep}.pl`.
+- D369 FIXED 2026-12-31 (MVP #11, cpan; see TESTS.md): comma expressions in
+  control-flow conditions (while/if/unless/elsif/until/do-while) were a hard
+  parse error — the condition parsers used `parseExpr()` (a single expression)
+  and stopped at a top-level comma. LWP/Protocol.pm:167's
+  `while ($content = &$collector, length $$content)` (via /usr/bin/cpan). The
+  new `Parser::parseCondExpr()` collects the comma elements into an ArrayLit
+  (perlc's comma-expression repr: boolean context = LAST element, all elements
+  evaluated for side effects) and is used by parseWhile/parseIf(+elsif)/until/
+  do-while. `parseExpr` itself is untouched (a non-comma condition is unchanged).
+  The LWP:167 pattern is verified; a full cpan compile takes ~414s (past the
+  survey's 300s timeout — a survey limitation). Tests:
+  `tests/d369_comma_condition_{smoke,deep}.pl`.
 - MVP blocker #11 (2026-12-05): real scripts that compile often run
   wrong. `tests/realworld/survey/survey.sh` (perl vs perlc binary, same
   args/stdin/fixtures) passed 20 of 80 cases; 38 differ, 21 fail to compile.

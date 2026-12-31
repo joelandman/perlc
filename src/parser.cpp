@@ -1448,7 +1448,7 @@ NodePtr Parser::parseStmtInner() {
     if (check(TK::KW_UNTIL)) {
         advance();
         consume(TK::LPAREN, "(");
-        auto cond = makeUnary("!", parseExpr(), line);
+        auto cond = makeUnary("!", parseCondExpr(), line);   /* D369 */
         consume(TK::RPAREN, ")");
         auto body = parseBlock();
         auto n = std::make_unique<Node>(); n->kind = NK::While; n->line = line;
@@ -1472,7 +1472,7 @@ NodePtr Parser::parseStmtInner() {
         if (check(TK::KW_WHILE) || check(TK::KW_UNTIL)) {
             bool negate = check(TK::KW_UNTIL);
             advance();
-            auto cond = parseExpr();
+            auto cond = parseCondExpr();   /* D369 */
             match(TK::SEMI);
             if (negate) cond = makeUnary("!", std::move(cond), line);
             auto n = std::make_unique<Node>(); n->kind = NK::DoWhile; n->line = line;
@@ -1607,12 +1607,32 @@ NodePtr Parser::parseStmtInner() {
     return parseModifier(std::move(n), line);
 }
 
+/* D369: parse a control-flow condition that may be a comma expression
+   (`while ($content = &$collector, length $$content)`, LWP/Protocol.pm).
+   A comma expression is an ArrayLit in perlc — scalar/boolean context yields
+   the LAST element with all elements evaluated (side effects), exactly perl's
+   comma-operator semantics. Stops at the condition's terminator: `)` for the
+   parenthesized forms, `;`/end-of-statement for the unparenthesized do-while. */
+NodePtr Parser::parseCondExpr() {
+    int line = cur().line;
+    NodePtr e = parseExpr();
+    if (!check(TK::COMMA)) return e;
+    auto seq = std::make_unique<Node>(); seq->kind = NK::ArrayLit; seq->line = line;
+    seq->args.push_back(std::move(e));
+    while (match(TK::COMMA)) {
+        if (check(TK::RPAREN) || check(TK::SEMI) || check(TK::EOF_TOK) ||
+            check(TK::RBRACE) || isModifier()) break;
+        seq->args.push_back(parseExpr());
+    }
+    return seq;
+}
+
 NodePtr Parser::parseIf() {
     int line = cur().line;
     bool isUnless = check(TK::KW_UNLESS);
     advance(); /* if / unless */
     consume(TK::LPAREN, "(");
-    auto cond = parseExpr();
+    auto cond = parseCondExpr();   /* D369: comma-expression condition */
     consume(TK::RPAREN, ")");
     if (isUnless) cond = makeUnary("!", std::move(cond), line);
     auto body = parseBlock();
@@ -1627,7 +1647,7 @@ NodePtr Parser::parseIf() {
     while (check(TK::KW_ELSIF)) {
         advance();
         consume(TK::LPAREN, "(");
-        auto ec = parseExpr();
+        auto ec = parseCondExpr();   /* D369 */
         consume(TK::RPAREN, ")");
         auto eb = parseBlock();
         n->branches.push_back({std::move(ec), std::move(eb)});
@@ -1645,7 +1665,9 @@ NodePtr Parser::parseWhile() {
     consume(TK::KW_WHILE);
     consume(TK::LPAREN, "(");
     /* #11: `while () { ... }` loops forever (Benchmark.pm) */
-    auto cond = check(TK::RPAREN) ? makeInt(1, line) : parseExpr();
+    /* D369: parseCondExpr handles a comma-expression condition (`while
+       ($content = &$collector, length $$content)`, LWP/Protocol.pm). */
+    auto cond = check(TK::RPAREN) ? makeInt(1, line) : parseCondExpr();
     /* while (<FH>) without explicit assignment → while ($_ = <FH>) */
     if (cond->kind == NK::Readline) {
         auto assign = std::make_unique<Node>(); assign->kind = NK::Assign;
