@@ -147,6 +147,18 @@ and D305 (File::Basename suffixes as patterns). Still open:
   `;` form were already fine. cpan clears 2664 and compiles much further — the
   next cpan failure is `B.pm:284` (`\%$fullname`). Tests:
   `tests/d366_map_trailing_comma_{smoke,deep}.pl`.
+- D367 FIXED 2026-12-31 (MVP #11, cpan; see TESTS.md): symbolic hash refs
+  (`\%$scalar`, `\%{EXPR}`) were unsupported — `\%$n` grabbed the `$` sigil as
+  the hash name (parse error in call-arg position, silently-empty ref in
+  assignment) and `\%{EXPR}` was a parse error. B.pm's
+  `walksymtable(\%$fullname, ...)` (line 284, via /usr/bin/cpan). The parser
+  now routes `\%$scalar`/`\%{EXPR}` to a RefHash carrying a runtime name expr;
+  a new runtime `perl_ref_hash_symbolic` strips the `*` typeglob marker,
+  qualifies a bare name in the current package (`::`-names are absolute), and
+  resolves through the glob registry — perl's deprecated `no strict 'refs'`
+  semantics. `use B` now compiles AND runs; cpan clears 284 (next:
+  `Safe.pm:300`). Tests: `tests/d367_symbolic_hashref_{smoke,deep}.pl`.
+  Symbolic ARRAY refs (`\@`) remain unsupported (symmetric follow-up).
 - MVP blocker #11 (2026-12-05): real scripts that compile often run
   wrong. `tests/realworld/survey/survey.sh` (perl vs perlc binary, same
   args/stdin/fixtures) passed 20 of 80 cases; 38 differ, 21 fail to compile.

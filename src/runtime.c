@@ -10281,6 +10281,34 @@ PerlArray *perl_array_deref_target(PerlValue *v) {
     return perl_deref_array(v);
 }
 
+/* D367: \%$name / \%{EXPR} — a symbolic hash reference (perl's deprecated
+   `no strict 'refs'` symbolic reference). The operand is a string naming a
+   hash: a leading '*' (typeglob marker — B.pm builds "*main::Foo") is
+   stripped; a name containing '::' is ABSOLUTE (resolved from the root) and a
+   bare name resolves in the current package (curPkg) — perl's rules, verified
+   directly (in `package B`, `\%$fullname` with "*main::Foo" -> %main::Foo,
+   "main::Bar" -> %main::Bar, bare "Foo" -> %B::Foo). Symbolic refs never see
+   `my` lexicals, so this resolves through the glob registry exactly like
+   perl_glob_slot's HASH slot. A non-string operand (a real hashref, or an
+   odd/empty value) is cloned so the caller can always free the input. */
+PerlValue *perl_ref_hash_symbolic(PerlValue *v, const char *curPkg) {
+    if (v && v->tag == PERL_STRING && v->sval && v->sval[0]) {
+        const char *name = v->sval;
+        while (*name == '*') name++;            /* strip the typeglob marker */
+        if (*name) {
+            char buf[512];
+            const char *fn = name;
+            if (!strstr(name, "::") && curPkg && *curPkg &&
+                strcmp(curPkg, "main") != 0) {
+                snprintf(buf, sizeof(buf), "%s::%s", curPkg, name);
+                fn = buf;
+            }
+            return perl_ref_hash(perl_glob_get_hash(fn));
+        }
+    }
+    return v ? perl_clone(v) : perl_ref_hash(perl_hash_new());
+}
+
 /* The glob's own array/hash slot. s_glob_table is static, so the address
    is stable for the life of the process: codegen caches it per module
    for undeclared package @name/%name, and `local @name` saves/restores

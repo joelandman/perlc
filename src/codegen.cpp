@@ -1537,6 +1537,7 @@ void CodeGen::declareRuntime() {
     RT("perl_glob_get_hash",   av, i8p); /* returns PerlHash* as ptr */
     RT("perl_glob_array_slot", i8p, i8p); /* PerlArray** */
     RT("perl_array_deref_target", av, pv);
+    RT("perl_ref_hash_symbolic", pv, pv, i8p); /* D367: \%$name / \%{EXPR} */
     RT("perl_array_free_except", voidTy, av, pv);
     RT("perl_array_extend_take", voidTy, av, av);
     RT("perl_mortal_mark",       Type::getInt32Ty(ctx_));
@@ -21961,6 +21962,21 @@ Value *CodeGen::emitExpr(const Node &n) {
     }
 
     case NK::RefHash: {
+        if (n.left) {
+            /* D367: symbolic hash reference — \%$name / \%{EXPR}. The name is a
+               runtime value: resolve it (strip a leading '*' typeglob marker,
+               qualify a bare name in the current package, treat a '::'-name as
+               absolute) through the glob registry. Mirrors emitSymbolicDeref's
+               ownership: emit the name, hand it to the runtime, free the temp. */
+            int savedCtx = callCtx_;
+            callCtx_ = -1;
+            Value *namePv = emitExpr(*n.left);
+            callCtx_ = savedCtx;
+            Value *pkgPtr = builder_.CreateGlobalStringPtr(currentPackage_, "d367.pkg");
+            Value *ref = callRT("perl_ref_hash_symbolic", {namePv, pkgPtr});
+            freeIfOwned(namePv);
+            return ref;
+        }
         Value *hv = lookupHash(n.name);
         if (!hv) hv = callRT("perl_hash_new", {});
         return callRT("perl_ref_hash_counted", {hv});

@@ -4903,6 +4903,25 @@ NodePtr Parser::parsePrimary() {
         }
         if (check(TK::HASH)) {
             advance();
+            /* D367: \%$scalar / \%{EXPR} — a symbolic hash reference. The name
+               is a runtime value, so it must be handled BEFORE reading
+               cur().text as a bareword name: for `\%$n` that grabbed the `$`
+               sigil as the name and left `n` dangling (a parse error in
+               call-arg position — CPAN::Distribution/B.pm's `\%$fullname` —
+               and a silently-empty ref in assignment). */
+            if (check(TK::SCALAR) || check(TK::LBRACE)) {
+                NodePtr inner;
+                if (check(TK::SCALAR)) {
+                    inner = parsePrimary();              /* $n */
+                } else {
+                    advance();                            /* { */
+                    inner = parseExpr();
+                    consume(TK::RBRACE, "}");
+                }
+                auto n = std::make_unique<Node>(); n->kind = NK::RefHash;
+                n->left = std::move(inner); n->line = line;   /* left set = symbolic */
+                return n;
+            }
             std::string nm = cur().text; advance();
             auto n = std::make_unique<Node>(); n->kind = NK::RefHash;
             n->name = nm; n->line = line;
