@@ -158,7 +158,19 @@ and D305 (File::Basename suffixes as patterns). Still open:
   resolves through the glob registry — perl's deprecated `no strict 'refs'`
   semantics. `use B` now compiles AND runs; cpan clears 284 (next:
   `Safe.pm:300`). Tests: `tests/d367_symbolic_hashref_{smoke,deep}.pl`.
-  Symbolic ARRAY refs (`\@`) remain unsupported (symmetric follow-up).
+  Symbolic ARRAY refs (`\@`) were left to D368.
+- D368 FIXED 2026-12-31 (MVP #11, cpan; see TESTS.md): completed the symbolic
+  ref family — symbolic SCALAR + ARRAY refs. `\${EXPR}` and `\@{EXPR}` were
+  parse errors and `\@$scalar` silently empty. Safe.pm's `share_from`
+  (lines 300-301, via /usr/bin/cpan). The parser routes `\${EXPR}` to
+  RefScalar(SymbolicDeref) (reuses W22; the ref aliases the stable glob cell —
+  what Safe.pm's `*slot = \${...}` glob-aliasing needs) and `\@$scalar` /
+  `\@{EXPR}` to a RefArray with a runtime name → the new
+  `perl_ref_array_symbolic` (mirrors D367's hash helper). `use Safe` now
+  COMPILES (`use B` already did via D367) though it still fails at runtime on
+  a separate `Opcode::opset_to_ops` gap. cpan's compile now runs past the
+  survey's 300s timeout (a deep chain — progress). Tests:
+  `tests/d368_symbolic_scalar_arrayref_{smoke,deep}.pl`.
 - MVP blocker #11 (2026-12-05): real scripts that compile often run
   wrong. `tests/realworld/survey/survey.sh` (perl vs perlc binary, same
   args/stdin/fixtures) passed 20 of 80 cases; 38 differ, 21 fail to compile.

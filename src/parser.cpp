@@ -4846,6 +4846,20 @@ NodePtr Parser::parsePrimary() {
         advance();
         if (check(TK::SCALAR)) {
             advance();
+            /* D368: \${EXPR} — a ref to a symbolically-dereferenced scalar
+               (Safe.pm's `share_from`). A `{` immediately after the `$` means
+               this is \${...}: a SymbolicDeref (W22) wrapped in a RefScalar,
+               NOT a \$bareword name. */
+            if (check(TK::LBRACE)) {
+                advance();                        /* { */
+                auto inner = parseExpr();
+                consume(TK::RBRACE, "}");
+                auto sd = std::make_unique<Node>(); sd->kind = NK::SymbolicDeref;
+                sd->left = std::move(inner); sd->line = line;
+                auto n = std::make_unique<Node>(); n->kind = NK::RefScalar;
+                n->left = std::move(sd); n->line = line;
+                return n;
+            }
             std::string nm = cur().text; advance();
             auto n = std::make_unique<Node>(); n->kind = NK::RefScalar;
             n->left = makeScalar(nm, line); n->line = line;
@@ -4896,6 +4910,24 @@ NodePtr Parser::parsePrimary() {
         }
         if (check(TK::ARRAY)) {
             advance();
+            /* D368: \@{EXPR} / \@scalar — a symbolic ARRAY reference (the
+               array twin of D367's \%{EXPR}). The name is a runtime value,
+               so handle it before reading cur().text as a bareword: that
+               grabbed `{` (leaving EXPR dangling — a parse error) or the `$`
+               sigil (a silently-empty ref). */
+            if (check(TK::SCALAR) || check(TK::LBRACE)) {
+                NodePtr inner;
+                if (check(TK::SCALAR)) {
+                    inner = parsePrimary();              /* $n */
+                } else {
+                    advance();                            /* { */
+                    inner = parseExpr();
+                    consume(TK::RBRACE, "}");
+                }
+                auto n = std::make_unique<Node>(); n->kind = NK::RefArray;
+                n->left = std::move(inner); n->line = line;   /* left set = symbolic */
+                return n;
+            }
             std::string nm = cur().text; advance();
             auto n = std::make_unique<Node>(); n->kind = NK::RefArray;
             n->name = nm; n->line = line;

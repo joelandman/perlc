@@ -1538,6 +1538,7 @@ void CodeGen::declareRuntime() {
     RT("perl_glob_array_slot", i8p, i8p); /* PerlArray** */
     RT("perl_array_deref_target", av, pv);
     RT("perl_ref_hash_symbolic", pv, pv, i8p); /* D367: \%$name / \%{EXPR} */
+    RT("perl_ref_array_symbolic", pv, pv, i8p); /* D368: \@{EXPR} / \@scalar */
     RT("perl_array_free_except", voidTy, av, pv);
     RT("perl_array_extend_take", voidTy, av, av);
     RT("perl_mortal_mark",       Type::getInt32Ty(ctx_));
@@ -21955,6 +21956,21 @@ Value *CodeGen::emitExpr(const Node &n) {
     }
 
     case NK::RefArray: {
+        if (n.left) {
+            /* D368: symbolic array reference — \@{EXPR} / \@scalar. The name is
+               a runtime value: resolve it (strip a leading '*' typeglob marker,
+               qualify a bare name in the current package, '::'-names absolute)
+               through the glob registry. Mirrors RefHash's symbolic branch
+               (D367) and emitSymbolicDeref's ownership. */
+            int savedCtx = callCtx_;
+            callCtx_ = -1;
+            Value *namePv = emitExpr(*n.left);
+            callCtx_ = savedCtx;
+            Value *pkgPtr = builder_.CreateGlobalStringPtr(currentPackage_, "d368.pkg");
+            Value *ref = callRT("perl_ref_array_symbolic", {namePv, pkgPtr});
+            freeIfOwned(namePv);
+            return ref;
+        }
         /* a counted lexical (D288) gives the ref its own share */
         Value *av = lookupArray(n.name);
         if (!av) av = callRT("perl_array_new", {});

@@ -10309,6 +10309,30 @@ PerlValue *perl_ref_hash_symbolic(PerlValue *v, const char *curPkg) {
     return v ? perl_clone(v) : perl_ref_hash(perl_hash_new());
 }
 
+/* D368: \@{EXPR} / \@scalar — a symbolic ARRAY reference, the array twin of
+   D367's \%{EXPR}. Same rules: strip a leading '*' typeglob marker, a
+   '::'-name is ABSOLUTE, a bare name resolves in the current package
+   (curPkg); resolved through the glob registry (perl_glob_get_array, the
+   ARRAY twin of perl_glob_slot's HASH). A non-string operand (a real arrayref,
+   or an odd/empty value) is cloned so the caller can always free the input. */
+PerlValue *perl_ref_array_symbolic(PerlValue *v, const char *curPkg) {
+    if (v && v->tag == PERL_STRING && v->sval && v->sval[0]) {
+        const char *name = v->sval;
+        while (*name == '*') name++;            /* strip the typeglob marker */
+        if (*name) {
+            char buf[512];
+            const char *fn = name;
+            if (!strstr(name, "::") && curPkg && *curPkg &&
+                strcmp(curPkg, "main") != 0) {
+                snprintf(buf, sizeof(buf), "%s::%s", curPkg, name);
+                fn = buf;
+            }
+            return perl_ref_array(perl_glob_get_array(fn));
+        }
+    }
+    return v ? perl_clone(v) : perl_ref_array(perl_array_new());
+}
+
 /* The glob's own array/hash slot. s_glob_table is static, so the address
    is stable for the life of the process: codegen caches it per module
    for undeclared package @name/%name, and `local @name` saves/restores

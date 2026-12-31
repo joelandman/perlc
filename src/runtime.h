@@ -1405,6 +1405,7 @@ PerlValue *perl_glob_get_scalar(const char *name);
 PerlArray *perl_glob_get_array(const char *name);
 PerlHash  *perl_glob_get_hash(const char *name);
 PerlValue *perl_ref_hash_symbolic(PerlValue *v, const char *curPkg); /* D367: \%$name / \%{EXPR} */
+PerlValue *perl_ref_array_symbolic(PerlValue *v, const char *curPkg); /* D368: \@{EXPR} / \@scalar */
 PerlArray **perl_glob_array_slot(const char *name);
 PerlHash  **perl_glob_hash_slot(const char *name);
 void       perl_glob_copy(const char *dst, const char *src);
