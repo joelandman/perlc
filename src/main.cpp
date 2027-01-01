@@ -1623,7 +1623,7 @@ static std::vector<Token> inlineModules(
         "DynaLoader","XSLoader",
         "Cwd","Sys::Hostname","Time::Local","File::Which",
         "File::Spec","File::Spec::Unix","File::Spec::Functions",
-        "File::Copy","File::Path","File::Find","File::Temp","Text::Wrap",
+        "File::Copy","File::Path","File::Find","File::Glob","File::Temp","Text::Wrap",
         "Storable","JSON::PP","JSON","Cpanel::JSON::XS","Time::Piece","Time::Seconds",
         "Text::CSV","Text::CSV_PP","Text::CSV_XS","Hash::Util","Hash::Util::FieldHash",
         "Try::Tiny","List::MoreUtils","Term::ANSIColor","Encode",

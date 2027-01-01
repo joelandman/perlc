@@ -202,6 +202,22 @@ and D305 (File::Basename suffixes as patterns). Still open:
   isOwnedTemp treats as fresh. Now freed AFTER the call via perl_free_unless_returned
   (mirrors NK::CallCodeRef). Found via D370 testing; pre-existing. Tests:
   `tests/d371_goto_coderedir_{smoke,deep}.pl`.
+- D372 FIXED 2027-01-01 (MVP #11, cpan; see TESTS.md): `require File::Glob`
+  inlined the real XS-dependent `File/Glob.pm` and died at its line 66
+  (`$DEFAULT_FLAGS = GLOB_CSH();` — an XS call) — File::Glob was missing from
+  `inlineModules`' PRAGMAS set (main.cpp), the one native File::* module
+  (alongside File::Spec/Path/Find/Temp) not there. The runtime side was
+  already correct (File::Glob is in `perl_native_module`, so
+  `perl_runtime_require` short-circuits it); the fix is adding "File::Glob"
+  to PRAGMAS, so `require File::Glob` (bare + string) is a native no-op and
+  `File::Glob::bsd_glob`/`GLOB_CSH` stay callable; `use File::Glob
+  ':bsd_glob'` imports unaffected. Reached via `/usr/bin/cpan`'s runtime
+  `do LWP/UserAgent.pm` after D370/D371 cleared Module/Load.pm; pre-existing
+  (those runs died earlier). Known narrow divergence left as-is:
+  `defined &File::Glob::bsd_glob` after a bare require is false in perlc
+  (native stub registers no subs) vs true in perl — a general native-stub
+  limitation, not File::Glob-specific. Tests:
+  `tests/d372_require_file_glob_{smoke,deep}.pl`.
 - MVP blocker #11 (2026-12-05): real scripts that compile often run
   wrong. `tests/realworld/survey/survey.sh` (perl vs perlc binary, same
   args/stdin/fixtures) passed 20 of 80 cases; 38 differ, 21 fail to compile.
