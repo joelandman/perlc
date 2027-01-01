@@ -196,6 +196,12 @@ and D305 (File::Basename suffixes as patterns). Still open:
   D370 regression): coderedir with a HASH-DEREF target (`goto &{ $h->{fn} }`)
   segfaults — the braced coderedir path is untouched by D370. Tests:
   `tests/d370_goto_coderef_{smoke,deep}.pl`.
+- D371 FIXED 2026-12-31 (MVP #11; see TESTS.md): `goto &{ EXPR }` (coderedir)
+  with an OWNED (hash/array-deref) target segfaulted — a use-after-free: emitStmt's
+  coderedir case ran `freeIfOwned(ref)` BEFORE perl_call_code_ref, freeing a target
+  isOwnedTemp treats as fresh. Now freed AFTER the call via perl_free_unless_returned
+  (mirrors NK::CallCodeRef). Found via D370 testing; pre-existing. Tests:
+  `tests/d371_goto_coderedir_{smoke,deep}.pl`.
 - MVP blocker #11 (2026-12-05): real scripts that compile often run
   wrong. `tests/realworld/survey/survey.sh` (perl vs perlc binary, same
   args/stdin/fixtures) passed 20 of 80 cases; 38 differ, 21 fail to compile.

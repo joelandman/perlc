@@ -17232,12 +17232,20 @@ void CodeGen::emitStmtInner(const Node &n) {
             Value *argsArr = lookupArray("_");
             if (!argsArr) argsArr = callRT("perl_array_new", {});
             Value *ref = emitExpr(*n.left);
-            freeIfOwned(ref);
             auto *i32Ty = Type::getInt32Ty(ctx_);
             Value *ctxVal = currentSubNeedsWantarray_
                 ? callRT("perl_current_wantarray_ctx", {})
                 : ConstantInt::get(i32Ty, 0);
             Value *retVal = callRT("perl_call_code_ref", {ref, argsArr});
+            /* D371: an OWNED target ref (e.g. a hash-deref `$h->{fn}`, which
+               isOwnedTemp treats as a fresh value) must be freed only AFTER
+               perl_call_code_ref has used it. The old `freeIfOwned(ref)` ran
+               BEFORE the call, freeing an owned target that the call then
+               dereferenced — a use-after-free segfault (found via
+               `goto &{ $h->{fn} }`). Mirrors NK::CallCodeRef's after-call
+               `perl_free_unless_returned` (which also spares the ref when the
+               callee returned it). */
+            if (isOwnedTemp(ref)) callRT("perl_free_unless_returned", {ref, retVal});
             if (currentSubNeedsWantarray_) callRT("perl_pop_wantarray", {});
             if (localDepthAlloca_) {
                 Value *depth = builder_.CreateLoad(i32Ty, localDepthAlloca_);
