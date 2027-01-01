@@ -2576,6 +2576,337 @@ static PerlValue *nst_encoding_get_locale_encoding(PerlArray *args) {
     return ret;
 }
 
+/* ── D375: HTML::Entities — the subs HTML::Parser's XS provides ──────────
+   HTML/Entities.pm is inlined (encode_entities, the %entity2char /
+   %char2entity tables and Version are pure Perl and work as-is), but
+   decode_entities / _decode_entities / UNICODE_SUPPORT are NOT in the
+   .pm: its line 159 `require HTML::Parser; # for fast XS implemented
+   decode_entities` — HTML::Parser's XS (Parser.so) provides them, and
+   perlc does not run XS (real perl: all three exist only after that XS
+   loads; UNICODE_SUPPORT returns 1). Implemented natively here, the
+   same shape as the Compress::Raw::Zlib dispatch in perl_stdlib_method.
+
+   Semantics matched against real HTML::Entities 3.86 on perl 5.44:
+   - decode_entities(STR, ...): each argument decoded independently;
+     list context returns the decoded list, scalar context decodes the
+     FIRST argument only (extras ignored — verified: not the last).
+     `decode` is the alias Entities.pm installs (`*decode = \&
+     decode_entities`, line 509) — HTML::HeadParser calls
+     HTML::Entities::decode. A bare call after `use HTML::Entities`
+     reaches the qualified name through the import alias, so one
+     dispatch covers both forms.
+   - The trailing ';' of a reference is OPTIONAL and consumed on a
+     successful decode (verified: "&lt" -> "<", "&#65" -> "A",
+     "&#65x" -> "Ax").
+   - Numeric refs &#NNN; / &#xHH; / &#XHH;: codepoints 1..0x10FFFF
+     decode (surrogates become U+FFFD); 0 and out-of-range values are
+     left verbatim. KNOWN DIVERGENCE: real perl also maps 0x10FFFE /
+     0x10FFFF to U+FFFD (its exact rule there is opaque); perlc decodes
+     them as valid codepoints — two codepoints at the very top of the
+     Unicode range, unreachable in real HTML.
+   - Named refs &name: exact case-sensitive %entity2char lookup (the
+     module's own 253-entry HTML 4.01 table — verified: HTML5-only
+     names like &CenterDot; are left verbatim, unlike Mojo::Util's
+     HTML5 set in html_entities.h); the greedy name must be a key
+     exactly (&ltX is verbatim even though &lt is known). With
+     _decode_entities' $expand_prefix a failed exact match falls back
+     to the LONGEST table key that is a prefix of the name (&foobar
+     with {fo,foo} -> foo's value + "bar"). A failed match emits the
+     '&' and rescans, so the reference text passes through verbatim.
+   - The default table is the inlined module's own
+     %HTML::Entities::entity2char (glob registry, D110 — the same
+     registration a qualified %HTML::Entities::entity2char read uses);
+     a program calling the sub without loading the module degrades to
+     numeric-only decoding (real perl would have no sub at all).
+   - _decode_entities(STR, \%tbl[, $expand]): decodes its first
+     argument IN PLACE (the XS modifies the string and returns undef)
+     and dies "2nd argument must be hash reference" on a non-hash-ref
+     table.
+   - The result follows perl's encoding rule (the same model as
+     Mojo::Util's html_unescape below): a flagged input keeps its flag
+     (the XS propagates it — verified), and any output code point
+     > 0xFF makes the result UTF-8 encoded + PV_FLAG_UTF8-flagged,
+     promoting every 0x80-0xFF byte to its 2-byte UTF-8 form; an
+     unflagged input with no wide output stays a single-byte Latin-1
+     string (verified: &#230; alone -> the raw byte e6 unflagged;
+     &#230; alongside &#8364; -> c3 a6 flagged). */
+
+/* Code-point array (the same model as Mojo::Util's util_html_unesc_pv
+   further down this file): entity decoding operates on perl code
+   points — the input is UTF-8 decoded when it carries PV_FLAG_UTF8,
+   otherwise each raw byte is a Latin-1 code point — and the result is
+   UTF-8 encoded + PV_FLAG_UTF8-flagged iff any output code point
+   exceeds 255, otherwise a single-byte Latin-1 string. */
+
+typedef struct { long long *v; long long len, cap; } NstCpArr;
+
+static void nst_cp_push(NstCpArr *a, long long cp) {
+    if (a->len + 1 > a->cap) {
+        a->cap = a->cap ? a->cap * 2 : 64;
+        a->v = (long long *)realloc(a->v, (size_t)a->cap * sizeof *a->v);
+    }
+    a->v[a->len++] = cp;
+}
+
+static long long pu_utf8_decode(const unsigned char **pp, const unsigned char *end);
+static int pu_utf8_encode(unsigned char *buf, long long cp);
+
+/* Decode a byte buffer into code points (UTF-8 when flagged, else
+   Latin-1 bytes) and append them to `out`. */
+static void nst_html_input_cps(NstCpArr *out, const char *s, long long n,
+                               int flagged) {
+    long long p = 0;
+    if (flagged) {
+        while (p < n) {
+            const unsigned char *q = (const unsigned char *)s + p;
+            long long cp = pu_utf8_decode(&q, (const unsigned char *)s + n);
+            nst_cp_push(out, cp < 0 ? 0xFFFD : cp);
+            p = (long long)(q - (const unsigned char *)s);
+        }
+    } else {
+        for (; p < n; p++)
+            nst_cp_push(out, (unsigned char)s[p]);
+    }
+}
+
+/* Append a table value's code points (UTF-8 when flagged, Latin-1
+   bytes otherwise). */
+static void nst_html_value_cps(NstCpArr *out, PerlValue *v) {
+    if (!v) return;
+    long long n = 0;
+    char *s = perl_to_string_dup_len(v, &n);
+    if (!s) return;
+    if (n > 0)
+        nst_html_input_cps(out, s, n,
+                           (v->tag == PERL_STRING && (v->flags & PV_FLAG_UTF8)));
+    free(s);
+}
+
+static int nst_html_is_name_cp(long long c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9');
+}
+
+static int nst_html_has_wide(const NstCpArr *a) {
+    for (long long i = 0; i < a->len; i++)
+        if (a->v[i] > 0xFF) return 1;
+    return 0;
+}
+
+/* Encode the output code points. `wide` (the caller seeds it with the
+   input's flag OR-ed with nst_html_has_wide): UTF-8 + PV_FLAG_UTF8 when
+   set (perl's promotion rule — a flagged input keeps its flag, the XS
+   propagates it), single Latin-1 bytes otherwise. */
+static PerlValue *nst_html_encode_cps(const NstCpArr *out, int wide) {
+    char *buf = (char *)malloc((size_t)out->len * 4 + 1);
+    long long o = 0;
+    for (long long i = 0; i < out->len; i++) {
+        long long c = out->v[i];
+        if (wide) o += pu_utf8_encode((unsigned char *)buf + o, c);
+        else buf[o++] = (char)(c & 0xFF);
+    }
+    buf[o] = '\0';
+    PerlValue *r = perl_alloc_string_len(buf, o);
+    free(buf);
+    if (wide) perl_pv_flag_utf8(r);
+    return r;
+}
+
+/* The scanner. tbl may be NULL (numeric refs only). The trailing ';' of
+   a reference is OPTIONAL and consumed on a successful decode (verified:
+   decode_entities("&lt") -> "<", decode_entities("&#65") -> "A",
+   decode_entities("&#65x") -> "Ax"); a failed match (unknown name,
+   invalid numeric value, no digits) emits the '&' and rescans from the
+   next character, so the reference text passes through verbatim. */
+static void nst_html_decode_cps(NstCpArr *out, const NstCpArr *in,
+                                PerlHash *tbl, int expand) {
+    const long long *s = in->v;
+    long long len = in->len;
+    long long i = 0;
+    while (i < len) {
+        long long c = s[i];
+        if (c != 0x26) { nst_cp_push(out, c); i++; continue; }
+        /* numeric character reference: &#NNN / &#xHH / &#XHH; */
+        if (i + 2 < len && s[i + 1] == '#') {
+            long long j = i + 2;
+            int hex = 0;
+            if (j < len && (s[j] == 'x' || s[j] == 'X')) { hex = 1; j++; }
+            unsigned long val = 0;
+            int overflow = 0, ndigit = 0;
+            unsigned long base = hex ? 16 : 10;
+            while (j < len) {
+                long long ch = s[j];
+                int d = (ch >= '0' && ch <= '9') ? (int)(ch - '0')
+                      : (hex && ch >= 'a' && ch <= 'f') ? (int)(ch - 'a' + 10)
+                      : (hex && ch >= 'A' && ch <= 'F') ? (int)(ch - 'A' + 10)
+                      : -1;
+                if (d < 0) break;
+                if (val > (0x7FFFFFFFUL - (unsigned long)d) / base) overflow = 1;
+                else val = val * base + (unsigned long)d;
+                ndigit++;
+                j++;
+            }
+            if (ndigit > 0) {
+                long long k = j;
+                if (k < len && s[k] == ';') k++;   /* ';' optional */
+                if (!overflow && val >= 1 && val <= 0x10FFFFUL) {
+                    long long cp = (long long)val;
+                    if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+                    nst_cp_push(out, cp);
+                    i = k;
+                    continue;
+                }
+            }
+            /* invalid value (0, out of range, overflow): verbatim */
+            nst_cp_push(out, c); i++;
+            continue;
+        }
+        /* named character reference: &name[0-9]* (case-sensitive; the
+           greedy name must be a table key exactly — &ltX is verbatim
+           even though &lt is known) */
+        if (i + 1 < len &&
+            ((s[i + 1] >= 'a' && s[i + 1] <= 'z') ||
+             (s[i + 1] >= 'A' && s[i + 1] <= 'Z'))) {
+            long long j = i + 1;
+            while (j < len && nst_html_is_name_cp(s[j])) j++;
+            long long nlen = j - (i + 1);
+            if (tbl) {
+                char nm[64];
+                int found = 0;
+                if (nlen > 0 && nlen < (long long)sizeof nm) {
+                    for (long long k = 0; k < nlen; k++)
+                        nm[k] = (char)s[i + 1 + k];
+                    nm[nlen] = '\0';
+                    /* perl_hash_get_str_ref returns the undef sentinel (a
+                       non-NULL static) for a MISSING key — check existence
+                       first, or every unknown entity would "decode" to
+                       nothing instead of staying verbatim */
+                    PerlValue *kv = perl_alloc_string_len(nm, nlen);
+                    if (perl_hash_exists_sv(tbl, kv)) {
+                        found = 1;
+                        nst_html_value_cps(out, perl_hash_get_str_ref(tbl, nm));
+                        i = j;
+                        if (i < len && s[i] == ';') i++;   /* ';' consumed */
+                    }
+                    perl_free(kv);
+                }
+                if (found) continue;
+                if (expand) {
+                    /* longest table key that is a prefix of the name
+                       (&foobar with {fo,foo} -> foo's value + "bar") */
+                    PerlHashEntry *best = NULL;
+                    long long bestlen = 0;
+                    for (int bi = 0; bi < PERL_HASH_BUCKETS; bi++)
+                        for (PerlHashEntry *e = tbl->buckets[bi]; e; e = e->next) {
+                            long long klen = (long long)strlen(e->key);
+                            if (klen > bestlen && klen <= nlen) {
+                                int m = 1;
+                                for (long long k = 0; k < klen; k++)
+                                    if ((unsigned char)e->key[k] !=
+                                        (unsigned char)s[i + 1 + k]) { m = 0; break; }
+                                if (m) { best = e; bestlen = klen; }
+                            }
+                        }
+                    if (best) {
+                        nst_html_value_cps(out, best->val);
+                        i = i + 1 + bestlen;
+                        continue;
+                    }
+                }
+            }
+            /* unknown entity: emit the '&' and rescan (verbatim) */
+            nst_cp_push(out, c); i++;
+            continue;
+        }
+        nst_cp_push(out, c); i++;
+    }
+}
+
+/* Decode one argument value into a fresh string PerlValue. */
+static PerlValue *nst_html_pv_decode(PerlValue *v, PerlHash *tbl, int expand) {
+    long long n = 0;
+    char *s = perl_to_string_dup_len(v, &n);
+    NstCpArr in = { NULL, 0, 0 };
+    nst_html_input_cps(&in, s, n,
+                       (v && v->tag == PERL_STRING && (v->flags & PV_FLAG_UTF8)));
+    free(s);
+    NstCpArr out = { NULL, 0, 0 };
+    nst_html_decode_cps(&out, &in, tbl, expand);
+    free(in.v);
+    PerlValue *r = nst_html_encode_cps(&out,
+        (v && v->tag == PERL_STRING && (v->flags & PV_FLAG_UTF8)) ||
+        nst_html_has_wide(&out));
+    free(out.v);
+    return r;
+}
+
+static PerlValue *nst_html_entities(const char *method, PerlArray *args) {
+    if (strcmp(method, "UNICODE_SUPPORT") == 0)
+        return perl_alloc_int(1);   /* real perl's value (HTML::Parser XS) */
+    if (strcmp(method, "decode_entities") == 0 || strcmp(method, "decode") == 0) {
+        PerlHash *tbl = perl_glob_get_hash("HTML::Entities::entity2char");
+        long long n = (args && args->len) ? args->len : 0;
+        if (n == 0) return perl_alloc_string("");
+        if (perl_current_wantarray_ctx() == 1 && n > 1) {
+            PerlArray *av = perl_array_new();
+            for (long long i = 0; i < n; i++)
+                perl_array_push_nc(av, nst_html_pv_decode(args->elems[i], tbl, 0));
+            return perl_array_to_list_return(av);
+        }
+        /* scalar (or void) context: the FIRST argument only, extras
+           ignored — real perl's XS behaviour (verified) */
+        return nst_html_pv_decode(args->elems[0], tbl, 0);
+    }
+    if (strcmp(method, "_decode_entities") == 0) {
+        long long n = (args && args->len) ? args->len : 0;
+        if (n < 1) {
+            perl_die_croak("insufficient number of arguments for HTML::Entities::_decode_entities");
+            return NULL;
+        }
+        PerlHash *tbl = NULL;
+        if (n >= 2) {
+            tbl = nst_href(args->elems[1]);
+            if (!tbl)
+                perl_die_croak("2nd argument must be hash reference");
+        }
+        int expand = (n >= 3 && args->elems[2] && perl_is_true(args->elems[2])) ? 1 : 0;
+        PerlValue *sv = args->elems[0];
+        long long slen = 0;
+        char *s = perl_to_string_dup_len(sv, &slen);
+        NstCpArr in = { NULL, 0, 0 };
+        nst_html_input_cps(&in, s, slen,
+                           (sv && sv->tag == PERL_STRING && (sv->flags & PV_FLAG_UTF8)));
+        free(s);
+        NstCpArr out = { NULL, 0, 0 };
+        nst_html_decode_cps(&out, &in, tbl, expand);
+        free(in.v);
+        /* in-place write-back: the XS modifies the string and returns
+           undef (the substr-lvalue idiom in runtime.c). The rebuilt
+           content decides the encoding: UTF-8 + flag when any code
+           point exceeds 255 (or the source was flagged — the XS
+           propagates it), single Latin-1 bytes otherwise. */
+        int wide = (sv && sv->tag == PERL_STRING && (sv->flags & PV_FLAG_UTF8)) ||
+                   nst_html_has_wide(&out);
+        char *buf = (char *)malloc((size_t)out.len * 4 + 1);
+        long long o = 0;
+        for (long long k = 0; k < out.len; k++) {
+            long long c = out.v[k];
+            if (wide) o += pu_utf8_encode((unsigned char *)buf + o, c);
+            else buf[o++] = (char)(c & 0xFF);
+        }
+        buf[o] = '\0';
+        free(out.v);
+        if (sv->tag == PERL_STRING) free(sv->sval);
+        sv->tag = PERL_STRING;
+        sv->sval = buf;
+        sv->slen = o;
+        if (wide) sv->flags |= PV_FLAG_UTF8;
+        else sv->flags &= ~PV_FLAG_UTF8;
+        return perl_alloc_undef();
+    }
+    return NULL;   /* not handled → user sub / normal error path */
+}
+
 /* Compress::Raw::Zlib native XS layer — implemented below (needs zlib.h,
    included with the Mojo::Util gzip section). Dispatched from
    perl_stdlib_method for any "Compress::Raw::Zlib*" class; returns NULL for
@@ -2597,6 +2928,13 @@ PerlValue *perl_stdlib_method(PerlValue *obj, const char *method, PerlArray *arg
        PERL_XS_PTR (mirroring Digest); status returns are dualvars. */
     if (cls && strncmp(cls, "Compress::Raw::Zlib", 19) == 0)
         return nst_zlib_dispatch(obj, method, args);
+
+    /* D375: HTML::Entities — the .pm is inlined but decode_entities /
+       _decode_entities / UNICODE_SUPPORT (and the `decode` alias) come
+       from HTML::Parser's XS, which perlc does not run; implemented
+       natively here (see the section above). */
+    if (cls && strcmp(cls, "HTML::Entities") == 0)
+        return nst_html_entities(method, args);
 
     if (cls && strcmp(cls, "CGI") == 0) {
         if (obj && obj->tag == PERL_STRING && strcmp(method, "new") == 0)

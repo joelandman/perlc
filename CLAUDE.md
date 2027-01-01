@@ -251,6 +251,43 @@ and D305 (File::Basename suffixes as patterns). Still open:
   is not NULL by `do` time); the test verifies the fix's mechanism on the
   emitted .so instead. Tests: `tests/d374_do_lib_bsymbolic.sh` (self-verifying;
   in make test-all).
+- D375 FIXED 2027-01-01 (MVP #11, cpan; see TESTS.md):
+  `HTML::Entities::UNICODE_SUPPORT` / `decode_entities` /
+  `_decode_entities` were undefined — HTML/Entities.pm does NOT define
+  them (its line 159 `require HTML::Parser; # for fast XS implemented
+  decode_entities` — HTML::Parser's XS provides them, and perlc does not
+  run XS); HeadParser.pm:276's BEGIN-block `unless
+  HTML::Entities::UNICODE_SUPPORT` died (reached via /usr/bin/cpan after
+  D374). Fix: a native `HTML::Entities` dispatch in `perl_stdlib_method`
+  (native_stdlib.c, the Compress::Raw::Zlib precedent), reached via
+  `try_named_sub`'s qualified-name functional form (bare imported calls
+  resolve to the qualified name). `UNICODE_SUPPORT` -> 1;
+  `decode_entities`/`decode` (the Entities.pm:509 alias HeadParser:166
+  calls, result discarded — as in real perl) decode each arg (list ctx
+  -> list, scalar ctx -> FIRST arg only); `_decode_entities($s, \%tbl[,
+  $expand])` decodes IN PLACE (returns undef; dies "2nd argument must be
+  hash reference" on a non-ref table). Semantics verified byte-for-byte
+  vs real HTML::Entities 3.86: trailing `;` OPTIONAL (consumed on
+  success); numeric `&#NNN`/`&#xHH`/`&#XHH` 1..0x10FFFF (surrogates ->
+  U+FFFD; 0/out-of-range/overflow verbatim); named = exact
+  case-sensitive lookup in the module's OWN 253-entry `%entity2char`
+  (glob registry; HTML5-only names verbatim; `&ltX` verbatim even though
+  `&lt` is known); `$expand_prefix` falls back to the LONGEST table key
+  that is a prefix of the name; failed matches pass through verbatim.
+  Encoding rule (the Mojo::Util model): flagged input keeps its flag;
+  any output cp > 0xFF promotes the whole result to UTF-8 + flag, else
+  single-byte Latin-1. Two implementation notes: `perl_hash_get_str_ref`
+  returns the undef SENTINEL for a missing key (check
+  `perl_hash_exists_sv` first); codegen's `callAliasesArgs` now treats
+  `HTML::Entities::_decode_entities` (bare + qualified) as aliasing so
+  its first arg arrives as the caller's own cell (D292
+  `perl_array_push_borrow`) — else the in-place effect lands on a copy.
+  Known divergences: real perl maps 0x10FFFE/0x10FFFF to U+FFFD (opaque
+  rule) vs perlc decodes them (two codepoints, unreachable in real
+  HTML); `defined &HTML::Entities::UNICODE_SUPPORT` false in perlc (the
+  native-stdlib functional form is not in the `defined &` name set —
+  same limitation as D372's `File::Glob::bsd_glob`). Tests:
+  `tests/d375_html_entities_{smoke,deep}.pl`.
 - MVP blocker #11 (2026-12-05): real scripts that compile often run
   wrong. `tests/realworld/survey/survey.sh` (perl vs perlc binary, same
   args/stdin/fixtures) passed 20 of 80 cases; 38 differ, 21 fail to compile.

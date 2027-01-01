@@ -311,7 +311,19 @@ static bool forwardsArgsIn(const Node &n) {
     return false;
 }
 static bool callAliasesArgs(const Node &n) {
-    if (n.kind == NK::Call) return s_aliasSubs.count(aliasKey(n.name)) != 0;
+    if (n.kind == NK::Call) {
+        if (s_aliasSubs.count(aliasKey(n.name))) return true;
+        /* D375: HTML::Entities::_decode_entities (native — the
+           HTML::Parser XS semantics it stands in for) modifies its
+           first argument IN PLACE, so its scalar argument must arrive
+           as the caller's own cell (perl_array_push_borrow) or the
+           in-place effect is lost on the copy. Bare (imported) and
+           qualified call forms both; a user sub of the same name is
+           compiled and never reaches the named-call path. */
+        if (n.name == "HTML::Entities::_decode_entities" ||
+            n.name == "_decode_entities") return true;
+        return false;
+    }
     if (n.kind == NK::MethodCall) return s_aliasMethods.count(n.sval) != 0;
     if (n.kind == NK::CallCodeRef) return s_aliasCodeRefs;
     return false;
