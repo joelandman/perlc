@@ -1732,6 +1732,8 @@ RT("perl_clear_named_captures", voidTy);
     /* Carp */
     RT("perl_carp_croak",       voidTy, av);
     RT("perl_carp_carp",        voidTy, av);
+    /* D373: Exporter::export_ok_tags — pkg baked in by codegen, args array */
+    RT("perl_exporter_export_ok_tags", pv, i8p, av);
     /* Getopt::Long */
     RT("perl_getopt_long",      pv, av, av);
     /* Data::Dumper */
@@ -28190,6 +28192,32 @@ Value *CodeGen::emitCall(const Node &n) {
         return retVal;
     }
     if (n.name.find("::") != std::string::npos) {
+        /* D373: Exporter::export_ok_tags(@tags) — real Exporter delegates
+           to Exporter::Heavy's heavy_export_ok_tags, which pushes the
+           CALLER package's %EXPORT_TAGS members onto its @EXPORT_OK (the
+           invocant is irrelevant in real perl — only (caller)[0] matters).
+           perlc's runtime has no current-package state, so the call site's
+           package (currentPackage_, set by the enclosing `package` stmt) is
+           baked in here; the runtime implements _push_tags. Without this
+           the qualified named call fell to perl_call_named_sub_checked and
+           died "Undefined subroutine &Exporter::export_ok_tags" (real
+           trigger: /usr/bin/cpan's IO/Uncompress/RawInflate.pm:25, MVP #11).
+           Only the function-call form is intercepted; the method form
+           (`Exporter->export_ok_tags`) and \&-taken refs are not. */
+        if (n.name == "Exporter::export_ok_tags") {
+            Value *argsArr = callRT("perl_array_new", {});
+            bool alias = callAliasesArgs(n);
+            bool savedAlias = aliasArgs_;
+            aliasArgs_ = alias;
+            fillCallArgs(argsArr, n);
+            aliasArgs_ = savedAlias;
+            callCtx_ = 0;
+            Value *pkgStr = builder_.CreateGlobalStringPtr(
+                currentPackage_.empty() ? "main" : currentPackage_);
+            Value *retVal = callRT("perl_exporter_export_ok_tags", {pkgStr, argsArr});
+            retVal = releaseCallArgs(argsArr, retVal, n, false, alias);
+            return retVal;
+        }
         Value *argsArr = callRT("perl_array_new", {});
         bool alias = callAliasesArgs(n);
         bool savedAlias = aliasArgs_;

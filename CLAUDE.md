@@ -218,6 +218,25 @@ and D305 (File::Basename suffixes as patterns). Still open:
   (native stub registers no subs) vs true in perl — a general native-stub
   limitation, not File::Glob-specific. Tests:
   `tests/d372_require_file_glob_{smoke,deep}.pl`.
+- D373 FIXED 2027-01-01 (MVP #11, cpan; see TESTS.md):
+  `Exporter::export_ok_tags(@tags)` was a hard runtime die — perlc's native
+  Exporter has no runtime subs. Real trigger: cpan's
+  `IO/Uncompress/RawInflate.pm:25`, after D372 cleared File::Glob. Real
+  semantics (Exporter::Heavy `_push_tags((caller)[0], "EXPORT_OK", ...)`,
+  the invocant irrelevant): tag args push the CALLER package's
+  `%EXPORT_TAGS` members onto its `@EXPORT_OK`; non-keys push literally +
+  Carp; no args walks every tag key. Fix: runtime
+  `perl_exporter_export_ok_tags(pkg, args)` + a codegen interception of the
+  function-call form that bakes in `currentPackage_` (placed after
+  compile-time sub resolution so a user-defined sub still wins). Only the
+  function-call form is intercepted. Narrow divergences left as-is: the
+  non-tag carp is ungated by `$^W` and has no location suffix (cpan uses a
+  valid tag, never hits it); the no-arg tag-walk order follows each
+  runtime's hash order. Also observed (PRE-EXISTING, unrelated to
+  export_ok_tags): real perl resolves a BARE package variable after a
+  file-scope `package T; ... package main;` switch to the PREVIOUS
+  package's variable — perlc resolves it correctly; not chased. Tests:
+  `tests/d373_exporter_export_ok_tags_{smoke,deep}.pl`.
 - MVP blocker #11 (2026-12-05): real scripts that compile often run
   wrong. `tests/realworld/survey/survey.sh` (perl vs perlc binary, same
   args/stdin/fixtures) passed 20 of 80 cases; 38 differ, 21 fail to compile.

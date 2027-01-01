@@ -9673,6 +9673,87 @@ static void perl_runtime_import(const char *cls, PerlArray *args) {
     }
 }
 
+/* D373: Exporter::export_ok_tags(@tags). Real Exporter (5.73+) delegates
+   to Exporter::Heavy::heavy_export_ok_tags, which is
+   _push_tags((caller)[0], "EXPORT_OK", \@tags): for each argument, a key
+   of %<caller-pkg>::EXPORT_TAGS pushes that tag's members onto
+   @<caller-pkg>::EXPORT_OK; anything else pushes the literal name itself
+   AND records it as a non-tag; with no arguments every %EXPORT_TAGS key
+   is processed (each is a tag by construction). Non-tags are Carp'd as
+   "a, b are not tags of PKG" (real perl gates the carp on $^W; perlc's
+   native Carp carries no location suffix — both narrow divergences,
+   documented in TESTS.md). Found via /usr/bin/cpan (MVP #11):
+   IO/Uncompress/RawInflate.pm:25's `Exporter::export_ok_tags('all');`
+   was a hard runtime die ("Undefined subroutine
+   &Exporter::export_ok_tags") — perlc's native Exporter has no runtime
+   subs. The invocant is irrelevant in real perl (only the CALLER's
+   package matters), and the runtime has no current-package state, so
+   codegen bakes the call site's package (currentPackage_) in and passes
+   it here. Returns the new @EXPORT_OK length (push's return value, which
+   the real tail call chain propagates). */
+PerlValue *perl_exporter_export_ok_tags(const char *pkg, PerlArray *args) {
+    if (!pkg || !pkg[0]) pkg = "main";
+    char tagsKey[512], okKey[512];
+    snprintf(tagsKey, sizeof tagsKey, "%s::EXPORT_TAGS", pkg);
+    snprintf(okKey, sizeof okKey, "%s::EXPORT_OK", pkg);
+    PerlHash *tags = perl_glob_get_hash(tagsKey);
+    PerlArray *ok = perl_glob_get_array(okKey);
+    PerlArray *nontags = perl_array_new();
+    long long i;
+    if (args && args->len > 0) {
+        for (i = 0; i < args->len; i++) {
+            char *nm = perl_to_string_dup(args->elems[i]);
+            if (!nm) continue;
+            PerlValue *tv = perl_hash_get_str_ref(tags, nm);
+            if (tv && tv->tag == PERL_REF_ARRAY && tv->pval) {
+                PerlArray *members = (PerlArray *)tv->pval;
+                for (long long j = 0; j < members->len; j++)
+                    perl_array_push(ok, members->elems[j]); /* clones */
+            } else {
+                /* a non-tag: the literal name goes onto EXPORT_OK too
+                   (real perl's map returns it via scalar(push(...), $_)) */
+                perl_array_push(ok, perl_alloc_string(nm));
+                perl_array_push(nontags, perl_alloc_string(nm));
+            }
+            free(nm);
+        }
+    } else {
+        for (int b = 0; b < PERL_HASH_BUCKETS; b++)
+            for (PerlHashEntry *e = tags ? tags->buckets[b] : NULL; e; e = e->next) {
+                PerlValue *tv = e->val;
+                if (tv && tv->tag == PERL_REF_ARRAY && tv->pval) {
+                    PerlArray *members = (PerlArray *)tv->pval;
+                    for (long long j = 0; j < members->len; j++)
+                        perl_array_push(ok, members->elems[j]);
+                }
+            }
+    }
+    if (nontags->len > 0) {
+        /* Carp::carp(join(", ", @nontag)." are not tags of $pkg") */
+        char msg[1024];
+        size_t off = 0;
+        msg[0] = '\0';
+        for (i = 0; i < nontags->len; i++) {
+            const char *s = perl_to_string(nontags->elems[i]);
+            int w = snprintf(msg + off, sizeof msg - off, "%s%s",
+                             i ? ", " : "", s ? s : "");
+            if (w <= 0 || (size_t)w >= sizeof msg - off) break;
+            off += (size_t)w;
+        }
+        {
+            char tail[512];
+            snprintf(tail, sizeof tail, " are not tags of %s", pkg);
+            strncat(msg, tail, sizeof msg - strlen(msg) - 1);
+        }
+        PerlArray *margs = perl_array_new();
+        perl_array_push_nc(margs, perl_alloc_string(msg));
+        perl_carp_carp(margs);
+        perl_array_free(margs);
+    }
+    perl_array_free(nontags);
+    return perl_alloc_int(ok->len);
+}
+
 /* D192: latest-wins table for subs installed by *$name = sub {...}.
    The method table appends and lookups return the FIRST match, so a
    later perl_register_method cannot replace a compile-time sub. This
