@@ -3821,9 +3821,29 @@ int main(int argc, char **argv) {
                This is what makes the do'd file share the same runtime
                state (method dispatch table, $@, PV allocator, etc.) as
                the program that do'd it, instead of getting an isolated
-               second copy of every runtime global. */
+               second copy of every runtime global.
+
+               D374: -Bsymbolic binds THIS .so's internal references to its
+               OWN definitions. Without it, a perlsub_* fn-ptr slot for a
+               sub the host binary ALSO defines (the same module statically
+               inlined into the host — e.g. Encode::Alias via
+               ExtUtils::MakeMaker::Locale) carries an R_X86_64_GLOB_DAT
+               that the dynamic linker resolves through the global scope,
+               where the executable's symbol WINS — so the .so silently ran
+               the host's copy against the host's (possibly not-yet-
+               initialized — module global init runs at its `use` position)
+               unit globals: cpan's runtime `do LWP/UserAgent.pm` (which
+               inlines Encode::Locale -> Encode::Alias) crashed in the
+               host's define_alias on a NULL %Alias (segfault at NULL+0x220,
+               the ->tie field). Undefined perl_* runtime imports are
+               unaffected (they stay host-resolved by design); dlsym of
+               __perlc_do_run and the method registry (fn pointers passed
+               to perl_register_method) are unaffected too. The flag must be
+               -Wl,-Bsymbolic: the clang driver does NOT forward a bare
+               -Bsymbolic to the linker (verified: interposition still
+               happens with a bare flag). */
             std::string cmd = "clang-22 -O" + std::to_string(optLevel) +
-                               " -march=native -Wno-atomic-alignment -shared -fPIC";
+                               " -march=native -Wno-atomic-alignment -shared -fPIC -Wl,-Bsymbolic";
             if (debugSymbols) cmd += " -g";
             cmd += " " + tmpIR;
             cmd += " -o " + outputFile + " 2>&1";

@@ -237,6 +237,20 @@ and D305 (File::Basename suffixes as patterns). Still open:
   file-scope `package T; ... package main;` switch to the PREVIOUS
   package's variable — perlc resolves it correctly; not chased. Tests:
   `tests/d373_exporter_export_ok_tags_{smoke,deep}.pl`.
+- D374 FIXED 2027-01-01 (MVP #11, cpan; see TESTS.md): `do FILE`/`require` of
+  a unit that re-inlines a module the host binary ALSO has ran the HOST's copy
+  of the module's subs — the `--do-lib` .so's internal sub references were
+  R_X86_64_GLOB_DAT slots the dynamic linker resolves through the global scope,
+  where the host's same-named `perlsub_*` symbols (exported via -rdynamic) win.
+  Real trigger: cpan's runtime `do LWP/UserAgent.pm` (re-inlines Encode::Alias
+  via Encode::Locale) segfaulted in Encode::Alias's init_aliases against a NULL
+  %Alias, after D373 cleared export_ok_tags. Fix: -Wl,-Bsymbolic on the
+  --do-lib link (must be -Wl,-Bsymbolic — the clang driver does not forward a
+  bare -Bsymbolic). A behavioral crash repro is NOT minimally reachable (perlc
+  hoists top-level module global init to program start, so the host's container
+  is not NULL by `do` time); the test verifies the fix's mechanism on the
+  emitted .so instead. Tests: `tests/d374_do_lib_bsymbolic.sh` (self-verifying;
+  in make test-all).
 - MVP blocker #11 (2026-12-05): real scripts that compile often run
   wrong. `tests/realworld/survey/survey.sh` (perl vs perlc binary, same
   args/stdin/fixtures) passed 20 of 80 cases; 38 differ, 21 fail to compile.

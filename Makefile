@@ -171,6 +171,7 @@ test-all: $(TARGET)
 	@./tests/d276_debug_subprogram.sh
 	@./tests/d259_asset_sync.sh
 	@./tests/use_if_warn.sh
+	@./tests/d374_do_lib_bsymbolic.sh
 
 # Compile-only survey of real system scripts. Not part of test-all:
 # missing Debian modules and known non-goals (format/write) are reports,
