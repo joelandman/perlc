@@ -1934,6 +1934,34 @@ static std::vector<Token> inlineModules(
         if (tokens[i].kind == TK::KW_REQUIRE &&
             i + 1 < tokens.size() &&
             (tokens[i+1].kind == TK::IDENT || tokens[i+1].kind == TK::STRING)) {
+            /* D376: a `require` nested inside a sub body (or any block,
+               depth > 0) is LAZY in real perl — it runs when the sub
+               executes, and is often conditional (`unless (...) { require
+               X; }`). D246 eagerly inlined + hoisted such requires to the
+               front of the module's top-level code, so a lazily-required
+               module's top-level side effects ran at program start — before
+               the code that sets up its dependencies, and before real perl
+               would ever run them. CPAN's chain hit exactly this:
+               FirstTime.pm's `sub init { ... unless ($CPAN::VERSION) {
+               require CPAN::Nox; } }` hoisted Nox.pm's
+               `$CPAN::META->has_inst(...)` warmup calls to the front of
+               CPAN.pm's top-level code — before CPAN.pm:650
+               `$META ||= CPAN->new` set $CPAN::META — so Nox.pm:14 died
+               on an undef $CPAN::META (real perl never loads Nox there:
+               the require is conditional and CPAN.pm is loaded, so
+               $CPAN::VERSION is truthy). Fix: leave sub-nested requires as
+               runtime requires — the parser compiles `require X;` to
+               perl_runtime_require, which do-lib-loads the module on demand
+               (matching perl's lazy semantics and perlc's design for
+               dynamic requires). File-scope requires (depth 0) run at load
+               time like `use`, so they are still eagerly inlined. */
+            if (depthAt(i) > 0) {
+                size_t rj = i + 2;
+                while (rj < tokens.size() && tokens[rj].kind != TK::SEMI &&
+                       tokens[rj].kind != TK::EOF_TOK) rj++;
+                i = (rj < tokens.size()) ? rj + 1 : rj;
+                continue;
+            }
             std::string rawName = tokens[i+1].text;
             /* double-quoted STRING tokens have a leading \x01 marker — strip it */
             if (!rawName.empty() && rawName[0] == '\x01') rawName = rawName.substr(1);

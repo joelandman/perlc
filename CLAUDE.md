@@ -288,6 +288,38 @@ and D305 (File::Basename suffixes as patterns). Still open:
   native-stdlib functional form is not in the `defined &` name set —
   same limitation as D372's `File::Glob::bsd_glob`). Tests:
   `tests/d375_html_entities_{smoke,deep}.pl`.
+- D376 FIXED 2027-01-02 (MVP #11, cpan; see TESTS.md): a `require`
+  nested in a sub body (or any block) was eagerly inlined + hoisted to
+  the FRONT of the module's top-level code (D246: "a require nested in a
+  sub stays hoisted so the module body is not pasted into the sub"), so a
+  lazily-required module's top-level side effects ran at program start —
+  before the code that sets up its dependencies, and before real perl
+  would run them at all (a real perl in-sub `require` is lazy and often
+  conditional). CPAN's trigger: `FirstTime.pm`'s `sub init { ... unless
+  ($CPAN::VERSION) { require CPAN::Nox; } }` hoisted Nox.pm's
+  `$CPAN::META->has_inst(...)` warmup calls to the front of the whole
+  require chain (CPAN.pm:20 `use HandleConfig` → HandleConfig `sub load`'s
+  `require FirstTime` → FirstTime `sub init`'s `require Nox`) — before
+  CPAN.pm:650 `$META ||= CPAN->new` — so Nox.pm:14 died on an undef
+  `$CPAN::META` (real perl never loads Nox there: the condition is false
+  because CPAN.pm is loaded). Fix: inlineModules' require handler now
+  skips eager inlining when `depthAt(i) > 0` (require in a block),
+  leaving `require X;` as a runtime require — `perl_runtime_require`
+  do-lib-compiles (subprocess `perlc --do-lib` + clang) + dlopens the
+  module on demand (perl's lazy/conditional semantics; perlc's documented
+  design for dynamic requires). File-scope requires (depth 0) run at load
+  time like `use` and are still eagerly inlined; a leftover `require X;`
+  for an inlined/loaded module is a harmless no-op (`perl_req_lookup`
+  state 2). cpan clears the `has_inst` die and advances to the next
+  obstacle (`__accessor` / `name` on unblessed — follow-ups). Known
+  limitations (pre-existing do-lib behavior this fix surfaces; do NOT
+  affect the cpan chain): an `our` package variable declared in a
+  do-lib'd module is not visible to the host (a qualified / in-package
+  assignment in the same module IS, and the module's own subs see it) —
+  root cause not pinned down, follow-up candidate; and lazy requires now
+  do-lib-compile at run time instead of compile time (perf trade for
+  correctness). Tests: `tests/d376_lazy_require_{smoke,deep}.pl` +
+  `tests/lib/D376/{LazyMod,CondMod}.pm`.
 - MVP blocker #11 (2026-12-05): real scripts that compile often run
   wrong. `tests/realworld/survey/survey.sh` (perl vs perlc binary, same
   args/stdin/fixtures) passed 20 of 80 cases; 38 differ, 21 fail to compile.
